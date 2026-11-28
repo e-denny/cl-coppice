@@ -1563,8 +1563,24 @@ check that a frame drawn into one buffer was not flipped over another."
   (let ((line (vt:format-vt-frame-line
                :frame 13 :sequence 14 :buffer 0 :front-before 1 :front-after 1
                :damage nil :change nil :client nil :required nil :flip nil)))
-    (ok (search "dmg=empty chg=empty cli=empty req=empty flip=none" line)
-        (format nil "an empty frame is a line that says empty: ~A" line))))
+    (ok (search "dmg=empty chg=empty cli=empty req=empty t=" line)
+        (format nil "an empty frame is a line that says empty: ~A" line))
+    (ok (search "px=empty flip=none" line)
+        (format nil "and paints no pixels: ~A" line))))
+
+(deftest a-frame-line-says-how-many-pixels-it-painted
+  ;; The boxes are bounds, and bounds cannot tell one 3000x1800 repaint from two
+  ;; cursors in opposite corners -- so the line carries the area and the rectangle
+  ;; count, and a flash can be read against them (D72's follow-up).
+  (let ((line (vt:format-vt-frame-line
+               :frame 1 :sequence 1 :buffer 0 :front-before 1 :front-after 0
+               :damage '(10 10 100 100) :change '(10 10 100 100)
+               :client '(10 10 100 100) :required '(10 10 100 100)
+               :flip t :user-data 1 :expected-user-data 1 :wait-ms 16.6
+               :elapsed 12.5 :damage-area 10000 :damage-rectangles 2
+               :client-area 4096 :client-rectangles 1)))
+    (ok (search "t=12.5s px=10000/2 cli-px=4096/1" line)
+        (format nil "the area it painted and the area the client changed: ~A" line))))
 
 (deftest a-whole-repaint-says-full-and-not-a-box
   (let ((line (vt:format-vt-frame-line

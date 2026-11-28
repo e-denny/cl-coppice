@@ -59,6 +59,9 @@
    ;; What the frames are drawn with (D71): the reference renderer when NIL, or a GPU
    ;; renderer, whose targets are the same scanout buffers imported through dma-buf.
    (renderer :initarg :renderer :initform nil :reader vt-output-renderer)
+   ;; Monotonic seconds of the first logged frame: the log is read next to a person
+   ;; watching a screen, and "it flashed just now" needs a timestamp to meet.
+   (frame-log-start :initform nil :accessor vt-output-frame-log-start)
    ;; Frames, and what each of the two buffers may still be trusted to hold.  With
    ;; two buffers a buffer is at most two frames behind, so a buffer's age is the
    ;; number of frames it missed and the history needs those and no more (D50, D61).
@@ -749,7 +752,9 @@ would tear."
 
 (defun format-vt-frame-line (&key frame sequence buffer front-before front-after
                                   damage change required client flip kernel-sequence
-                                  user-data expected-user-data draw-ms wait-ms gap-ms)
+                                  user-data expected-user-data draw-ms wait-ms gap-ms
+                                  elapsed damage-area damage-rectangles
+                                  client-area client-rectangles)
   "One frame as one line; pure, so its shape is a test.
 
 FLIP is false for a frame that painted nothing and was not presented.  The two
@@ -766,6 +771,16 @@ buffers."
            frame sequence buffer front-before front-after
            (format-vt-frame-box damage) (format-vt-frame-box change)
            (format-vt-frame-box client) (format-vt-frame-box required))
+   ;; AREA is what matters for reading a flicker: bounds cannot tell one big repaint
+   ;; from two small ones far apart, and whether the frame painted much more than the
+   ;; client changed is the question a stutter or a flash asks.
+   (cond
+     ((null damage) (format nil " t=~,1Fs px=empty" (or elapsed 0.0)))
+     ((eql damage :full) (format nil " t=~,1Fs px=full" (or elapsed 0.0)))
+     (t (format nil " t=~,1Fs px=~D/~D cli-px=~D/~D"
+                (or elapsed 0.0)
+                (or damage-area 0) (or damage-rectangles 0)
+                (or client-area 0) (or client-rectangles 0))))
    (if (null flip)
        " flip=none"
        (format nil " flip=ud=~@[~D~]/~@[~D~] kseq=~@[~D~] draw=~,1Fms wait=~,1Fms ~
@@ -854,9 +869,25 @@ paints no pixels (D50)."
                                                   (vt-output-frame-log-last-flip output)))))
                         (setf (vt-output-frame-log-last-flip output) started)))
                     (when log
-                      (write-vt-frame-line
-                       log
-                       (format-vt-frame-line
+                      (let* ((start (or (vt-output-frame-log-start output)
+                                        (setf (vt-output-frame-log-start output)
+                                              (ffi:monotonic-seconds))))
+                             (client-region (headless:compositor-client-damage-region
+                                             compositor)))
+                        (multiple-value-bind (damage-area damage-rectangles)
+                            (if (or (eq damage :full) (null damage))
+                                (values nil nil)
+                                (render:region-area damage))
+                          (multiple-value-bind (client-area client-rectangles)
+                              (render:region-area client-region)
+                            (write-vt-frame-line
+                             log
+                             (format-vt-frame-line
+                              :elapsed (- (ffi:monotonic-seconds) start)
+                              :damage-area damage-area
+                              :damage-rectangles damage-rectangles
+                              :client-area client-area
+                              :client-rectangles client-rectangles
                         :frame frame
                         :sequence (vt-output-frame-sequence output)
                         :buffer (position (vt-output-current-buffer output)
@@ -877,4 +908,4 @@ paints no pixels (D50)."
                         (and event (drm:drm-device-flips
                                     (drm:drm-scanout-device scanout)))
                         :wait-ms wait-ms
-                        :gap-ms gap-ms))))))))))
+                        :gap-ms gap-ms)))))))))))))

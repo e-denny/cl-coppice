@@ -69,7 +69,8 @@ libpixman is this package's dependency and its only one: the seam draws nothing.
    #:region-set-rect
    #:region-translate
    #:region-rectangles
-   #:region-bounds))
+   #:region-bounds
+   #:region-area))
 
 (defpackage #:cf.render.pixman
   (:use #:cl)
@@ -109,6 +110,7 @@ libpixman is this package's dependency and its only one: the seam draws nothing.
                 #:region-translate
                 #:region-rectangles
                 #:region-bounds
+                #:region-area
                 #:transform-matrix
                 #:buffer-display-size)
   (:documentation
@@ -880,6 +882,7 @@ frame clock, and `read-pixels' for golden tests (docs/memory-and-rendering.md §
    #:output-damage-bounds
    #:compositor-frame-change
    #:compositor-client-damage
+   #:compositor-client-damage-region
    #:compositor-draw-ms
    #:compositor-renderer
    #:compositor-background-bounds
@@ -1131,6 +1134,7 @@ that, so a compositor chooses it by binding START-SWITCHER.")
                 #:output-damage-bounds
                 #:compositor-frame-change
                 #:compositor-client-damage
+                #:compositor-client-damage-region
                 #:compositor-renderer
                 #:compositor-draw-ms
                 #:compositor-background-bounds

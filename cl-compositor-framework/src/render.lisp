@@ -218,6 +218,21 @@ box struct to have been declared yet and cannot disagree with it about layout."
                               (- (cffi:mem-aref pointer :int32 (+ base 3))
                                  (cffi:mem-aref pointer :int32 (+ base 1)))))))))
 
+(defun region-area (region)
+  "The pixel area REGION covers and the number of rectangles it is made of.
+
+BOUNDS are not AREA: the bounds of \"the top-left corner and the bottom-right corner\"
+are the whole output, and a frame log that reports bounds cannot tell a background
+repaint from two cursors.  This is the honest number, and it is what the frame line
+prints."
+  (let ((area 0) (count 0))
+    (dolist (rect (region-rectangles region))
+      (destructuring-bind (x y width height) rect
+        (declare (ignore x y))
+        (incf area (* width height))
+        (incf count)))
+    (values area count)))
+
 (defun region-bounds (region)
   "The smallest rectangle containing REGION, as (X Y WIDTH HEIGHT); NIL when empty."
   (unless (region-empty-p region)
