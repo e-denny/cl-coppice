@@ -857,6 +857,12 @@ so they cannot disagree about what a frame contains (D48)."
   "The nodes of ITEMS, in order: what has to be equal for stacking not to change."
   (mapcar #'draw-item-node items))
 
+(defvar *visible-damage-scratch* nil
+  "One region for VISIBLE-CONTENT-DAMAGE, allocated on first use.
+
+Damage is computed once per frame, on the compositor's thread, and the rectangles are
+copied out before the next call -- the same discipline the clip pool follows.")
+
 (defun scene-damage-between (previous current into)
   "Union into INTO the pixels that differ between PREVIOUS and CURRENT; returns INTO.
 
@@ -870,28 +876,67 @@ Two sources of damage, and both are needed.  *Geometry* -- a node that is new,
 gone or somewhere else -- is the difference between the two lists, which is why
 moving a window, moving a popup or moving the pointer needs no bookkeeping at all.
 *Content* -- a client that repainted part of its window -- is the damage the client
-itself reported at commit, carried on the item.  A frame with no damage is a frame
-with nothing to draw (D48)."
+itself reported at commit, carried on the item.
+
+**A client's damage counts only where it can be seen** (D73).  An animating window
+under an opaque one repaints itself sixty times a second and none of it reaches the
+screen: counting that as a change would make every frame a whole-window composite of
+whatever sits on top, from a buffer that window may be painting in place at the time
+-- and that is a flash of the window above, one refresh long.  So each item's damage
+is intersected with what nothing opaque above it covers, which is the same subtraction
+that decides the item's clip, done in the same back-to-front order."
   (cond
     ((not (equal (item-order previous) (item-order current))) :full)
     (t
-     (dolist (item current)
-       (let ((old (find (draw-item-node item) previous :key #'draw-item-node)))
-         (cond
-           ((null old)
-            (render:region-add-box into (item-rect item)))
-           (t
-            (unless (same-rect-p old item)
-              (render:region-add-box into (item-rect old))
-              (render:region-add-box into (item-rect item)))
-            (unless (equal (draw-item-signature old) (draw-item-signature item))
-              (render:region-add-box into (item-rect item)))
-            (dolist (rect (draw-item-damage item))
-              (render:region-add-box into rect))))))
-     (dolist (old previous)
-       (unless (find (draw-item-node old) current :key #'draw-item-node)
-         (render:region-add-box into (item-rect old))))
-     into)))
+     (let ((covered (render:make-region)))
+       (unwind-protect
+            (progn
+              ;; Content, back to front, so "what is above this item" is known.
+              (loop for index from (1- (length current)) downto 0
+                    for item = (nth index current)
+                    for old = (find (draw-item-node item) previous
+                                    :key #'draw-item-node)
+                    do (progn
+                         (when old
+                           (dolist (rect (visible-content-damage item covered))
+                             (render:region-add-box into rect)))
+                         (dolist (rect (draw-item-opaque item))
+                           (render:region-add-box covered rect))))
+              ;; Geometry, front to back, and not culled: a rect that is painted
+              ;; where it cannot be seen costs a composite and is never wrong.  A
+              ;; stacking change is :FULL above, so order changes never reach here.
+              (dolist (item current)
+                (let ((old (find (draw-item-node item) previous :key #'draw-item-node)))
+                  (cond
+                    ((null old)
+                     (render:region-add-box into (item-rect item)))
+                    (t
+                     (unless (same-rect-p old item)
+                       (render:region-add-box into (item-rect old))
+                       (render:region-add-box into (item-rect item)))
+                     (unless (equal (draw-item-signature old) (draw-item-signature item))
+                       (render:region-add-box into (item-rect item)))))))
+              (dolist (old previous)
+                (unless (find (draw-item-node old) current :key #'draw-item-node)
+                  (render:region-add-box into (item-rect old))))
+              into)
+         (render:destroy-region covered))))))
+
+(defun visible-content-damage (item covered)
+  "ITEM's own damage as rectangles, minus what COVERED (the opaque items above) hides.
+
+A scratch region, reused per call: the caller adds the rectangles to the frame's
+change immediately, so nothing outlives the call."
+  (let ((region *visible-damage-scratch*))
+    (unless region
+      (setf region (setf *visible-damage-scratch* (render:make-region))))
+    (render:region-clear region)
+    (dolist (rect (draw-item-damage item))
+      (render:region-add-box region rect))
+    (render:region-intersect-rect region region (draw-item-x item) (draw-item-y item)
+                                  (draw-item-width item) (draw-item-height item))
+    (render:region-subtract region region covered)
+    (render:region-rectangles region)))
 
 (defun scene-consume-damage (items)
   "Clear the content damage ITEMS carried, after a frame has painted it.

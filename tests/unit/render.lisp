@@ -809,3 +809,53 @@ tests can read."
       (format nil "the kernel's dumb-buffer interface takes a depth, not a format, ~
 and every driver that implements it answers XRGB8888 -- so the fourcc is not a guess ~
 about the driver, it is the interface")))
+
+;;; ---------------------------------------------------------------------------
+;;; Only visible change is damage (D73)
+;;; ---------------------------------------------------------------------------
+;;
+;; A client that animates under an opaque window repaints itself sixty times a second
+;; and none of it reaches the screen.  Counting that as the frame's change is what
+;; made every frame a whole-window composite of the window on top -- taken from a
+;; buffer that window may be painting in place at the time, which is a flash of the
+;; window above, one refresh long.  The frame log found it (/tmp/frames3.log: 220
+;; frames painting a whole 806x563 window while the only client change was a 216x216
+;; box under it); these two tests are the rule.
+
+(defun damage-of (previous current)
+  (let ((region (render:make-region)))
+    (unwind-protect
+         (progn (scene:scene-damage-between previous current region)
+                (render:region-rectangles region))
+      (render:destroy-region region))))
+
+(deftest a-clients-damage-under-an-opaque-window-is-not-a-change
+  (let* ((lower-node (list :lower))
+         (upper-node (list :upper))
+         (lower (scene::%make-draw-item
+                 :node lower-node :kind :rect :x 10 :y 10 :width 20 :height 20
+                 :colour #xFF00FF00 :opaque '((10 10 20 20))
+                 :damage '((10 10 20 20))))
+         (upper (scene::%make-draw-item
+                 :node upper-node :kind :rect :x 0 :y 0 :width 40 :height 40
+                 :colour #xFF0000FF :opaque '((0 0 40 40)))))
+    (ok (null (damage-of (list lower upper) (list lower upper)))
+        "an animation nobody can see is not the frame's change")
+    (ok (equal (damage-of (list upper) (list upper))
+               nil)
+        "and the window on top, which changed nothing, contributes nothing either")))
+
+(deftest a-clients-damage-is-a-change-exactly-where-it-shows
+  (let* ((lower-node (list :lower))
+         (upper-node (list :upper))
+         (lower (scene::%make-draw-item
+                 :node lower-node :kind :rect :x 10 :y 10 :width 20 :height 20
+                 :colour #xFF00FF00 :opaque '((10 10 20 20))
+                 :damage '((10 10 20 20))))
+         ;; The top window covers the left half of the animation, so its right half
+         ;; is the part a person can see.
+         (upper (scene::%make-draw-item
+                 :node upper-node :kind :rect :x 0 :y 0 :width 20 :height 40
+                 :colour #xFF0000FF :opaque '((0 0 20 40)))))
+    (ok (equal '((20 10 10 20)) (damage-of (list lower upper) (list lower upper)))
+        "the visible half is the change: x 20..30 of the 10..30 animation")))
