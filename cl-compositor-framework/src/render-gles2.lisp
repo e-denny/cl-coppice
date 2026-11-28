@@ -74,6 +74,26 @@
 (defconstant +egl-extensions+ #x3055)
 (defconstant +egl-success+ #x3000)
 (defconstant +egl-none+ #x3038)
+(defconstant +egl-width+ #x3057)
+(defconstant +egl-height+ #x3056)
+
+;; EGL_EXT_image_dma_buf_import, and the modifier half of it.
+(defconstant +egl-linux-dma-buf-ext+ #x3270)
+(defconstant +egl-linux-drm-fourcc-ext+ #x3271)
+(defconstant +egl-dma-buf-plane0-fd-ext+ #x3272)
+(defconstant +egl-dma-buf-plane0-offset-ext+ #x3273)
+(defconstant +egl-dma-buf-plane0-pitch-ext+ #x3274)
+(defconstant +egl-dma-buf-plane0-modifier-lo-ext+ #x3443)
+(defconstant +egl-dma-buf-plane0-modifier-hi-ext+ #x3444)
+
+;; DRM_FORMAT_MOD_LINEAR: what a libdrm dumb buffer is, and the only modifier this
+;; stack asks for by default.
+(defconstant +drm-format-mod-linear+ 0)
+
+;; Four character codes, spelled the way the kernel spells them: DRM_FORMAT_ARGB8888
+;; is little-endian A,R,G,B, i.e. the word #x34325241.
+(defconstant +drm-format-argb8888+ #x34325241)   ; "AR24"
+(defconstant +drm-format-xrgb8888+ #x34325258)   ; "XR24"
 
 (defconstant +egl-no-config-khr+ (cffi:null-pointer)
   "EGL_NO_CONFIG_KHR: a context without a config, when the display allows it.
@@ -331,17 +351,29 @@ pixman's OVER produces."
           (/ (ldb (byte 8 0) argb) 255.0)
           (/ (ldb (byte 8 24) argb) 255.0)))
 
-(defun quad-positions (x y width height target-width target-height)
+(defun quad-positions (x y width height target-width target-height &key (flip-y t))
   "Eight floats: the corners of a device rectangle in GL clip space, as a strip.
 
 GL's clip space has y up and the compositor's device space has y down, so the
 top-left corner is the *first* pair and its y is flipped here, once, instead of in
-every draw.  The order is a triangle strip: (x,y) (x+w,y) (x,y+h) (x+w,y+h)."
+every draw.  The order is a triangle strip: (x,y) (x+w,y) (x,y+h) (x+w,y+h).
+
+FLIP-Y is not a style choice: whether clip-space +1 is the frame's top or its bottom
+depends on where the target's pixels *go next*.  A framebuffer object this renderer
+owns is read back with glReadPixels, which hands back the bottom row first, so the
+readback reverses it and clip +1 must be the frame's top.  A target over a dma-buf is
+read by the CRTC (or a client) as memory, whose first row is the frame's top and which
+GL calls window y = 0 -- so there clip -1 must be the frame's top.  Getting this
+backwards draws a working frame upside down, which is exactly what the scanout gate
+caught (D71)."
   (let ((left (- (* 2.0 (/ x target-width)) 1.0))
         (right (- (* 2.0 (/ (+ x width) target-width)) 1.0))
         (top (- 1.0 (* 2.0 (/ y target-height))))
         (bottom (- 1.0 (* 2.0 (/ (+ y height) target-height)))))
-    (vector left top right top left bottom right bottom)))
+    (if flip-y
+        (vector left top right top left bottom right bottom)
+        ;; The other way up: the top of the device rectangle is clip space -1.
+        (vector left (- top) right (- top) left (- bottom) right (- bottom)))))
 
 (defun quad-texcoords (width height buffer-width buffer-height transform)
   "Eight floats: texture coordinates for a WIDTH x HEIGHT destination rectangle.
@@ -369,7 +401,7 @@ top-down, so v needs no flip; the flip a reader might expect is in the positions
               (multiple-value-bind (u3 v3) (source width height)
                 (vector u0 v0 u1 v1 u2 v2 u3 v3)))))))))
 
-(defun scissor-rects (region target-width target-height)
+(defun scissor-rects (region target-width target-height &key (flip-y t))
   "REGION as (X Y WIDTH HEIGHT) rectangles clamped to the target, GL's y flipped.
 
 An empty clip answers an empty list, and the caller draws nothing: that is the same
@@ -380,7 +412,8 @@ answer pixman gives for an empty clip region, and the scene depends on it."
         for x2 = (min target-width (+ x width))
         for y2 = (min target-height (+ y height))
         when (and (< x1 x2) (< y1 y2))
-          collect (list x1 (- target-height y2) (- x2 x1) (- y2 y1))))
+          collect (list x1 (if flip-y (- target-height y2) y1)
+                        (- x2 x1) (- y2 y1))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Readback: GL's RGBA rows, bottom-up, to the compositor's ARGB words, top-down
@@ -626,7 +659,14 @@ without a round trip."))
   ((framebuffer :initform 0 :accessor target-framebuffer)
    (texture :initform 0 :accessor target-texture)
    (clip :initform nil :accessor target-clip)
-   (clipped-p :initform nil :accessor target-clipped-p))
+   (clipped-p :initform nil :accessor target-clipped-p)
+   ;; Set when the texture was made from a dma-buf (a scanout buffer, or a client's
+   ;; linux-dmabuf buffer): the EGLImage is ours to destroy.
+   (image :initform nil :accessor target-image)
+   (dmabuf-p :initform nil :accessor target-dmabuf-p)
+   ;; True when clip +1 is the frame's top: a target we read back ourselves.  False
+   ;; for a dma-buf target, whose memory the CRTC reads with its first row on top.
+   (flip-y :initform t :accessor target-flip-y))
   (:documentation
    "A framebuffer object with an RGBA8 colour texture, plus a copied clip region.
 
@@ -641,23 +681,83 @@ texture is created."))
   (%gl-viewport 0 0 (target-width target) (target-height target))
   target)
 
-(defmethod make-render-target ((renderer gles2-renderer) width height)
-  "A cleared WIDTH x HEIGHT target: a texture, a framebuffer, and a completeness check."
-  (let ((target (make-instance 'gles2-target
-                               :renderer renderer
-                               :width width :height height :stride (* width 4))))
+(defun make-egl-image (renderer fd width height stride fourcc modifier)
+  "Import FD as an EGLImage: the one call that turns a dma-buf into something GL draws.
+
+WIDTH, HEIGHT, STRIDE and FOURCC describe the pixels; MODIFIER says how they are laid
+out, and 0 is DRM_FORMAT_MOD_LINEAR -- which is what a libdrm dumb buffer is, and why
+a scanout buffer needs no copy to become a GL target.  A tiled client buffer passes the
+modifier its import was agreed on with (D69's format feedback is where it comes from)."
+  (let ((create-image (egl-proc "eglCreateImageKHR")))
+    (cffi:with-foreign-object (attributes :int 20)
+      (let ((index 0))
+        (macrolet ((put (key value)
+                     `(progn (setf (cffi:mem-aref attributes :int index) ,key)
+                             (incf index)
+                             (setf (cffi:mem-aref attributes :int index) ,value)
+                             (incf index))))
+          (put +egl-width+ width)
+          (put +egl-height+ height)
+          (put +egl-linux-drm-fourcc-ext+ fourcc)
+          (put +egl-dma-buf-plane0-fd-ext+ fd)
+          (put +egl-dma-buf-plane0-offset-ext+ 0)
+          (put +egl-dma-buf-plane0-pitch-ext+ stride)
+          (when (gles2-renderer-dmabuf-import-modifiers-p renderer)
+            (put +egl-dma-buf-plane0-modifier-lo-ext+
+                 (ldb (byte 32 0) modifier))
+            (put +egl-dma-buf-plane0-modifier-hi-ext+
+                 (ldb (byte 32 32) modifier)))
+          (setf (cffi:mem-aref attributes :int index) +egl-none+)
+          (incf index)
+          (let ((image (cffi:foreign-funcall-pointer create-image ()
+                         :pointer (gles2-renderer-display renderer)
+                         :pointer (cffi:null-pointer)
+                         :unsigned-int +egl-linux-dma-buf-ext+
+                         :pointer (cffi:null-pointer)
+                         :pointer attributes
+                         :pointer)))
+            (when (cffi:null-pointer-p image)
+              (error 'gles2-error
+                     :detail (format nil "eglCreateImageKHR(dma-buf ~Dx~D ~A stride ~D modifier #x~X) failed: ~A"
+                                     width height (fourcc-string fourcc) stride modifier
+                                     (egl-error-string (%egl-get-error)))))
+            image))))))
+
+(defun allocate-target (renderer width height &key image)
+  "A framebuffer object with a colour texture: from IMAGE, or allocated empty.
+
+One function, two sources of pixels -- a texture the renderer owns, or a dma-buf that
+became a texture through an EGLImage -- because everything after that point (attach,
+completeness, clear, the clip, the readback) is identical, and two copies of it would
+drift.
+  "
+  (let* ((target (make-instance 'gles2-target
+                                :renderer renderer
+                                :width width :height height :stride (* width 4)))
+         (imported-p (not (null image))))
+    (setf (target-flip-y target) (not imported-p))
     (cffi:with-foreign-object (ids :unsigned-int 1)
       (%gl-gen-textures 1 ids)
       (setf (target-texture target) (cffi:mem-aref ids :unsigned-int 0)))
     (%gl-bind-texture +gl-texture-2d+ (target-texture target))
+    (if imported-p
+        (let ((bind-image (egl-proc "glEGLImageTargetTexture2DOES")))
+          (setf (target-image target) image
+                (target-dmabuf-p target) t)
+          (cffi:foreign-funcall-pointer bind-image ()
+            :unsigned-int +gl-texture-2d+ :pointer image :void)
+          (when (plusp (%gl-get-error))
+            (destroy-target target)
+            (error 'gles2-error
+                   :detail "glEGLImageTargetTexture2DOES failed on an imported dma-buf")))
+        ;; RGBA8: GLES2 has no sized internal format, and GL_RGBA with unsigned bytes
+        ;; is what every driver implements as RGBA8.
+        (%gl-tex-image-2d +gl-texture-2d+ 0 +gl-rgba+ width height 0
+                          +gl-rgba+ +gl-unsigned-byte+ (cffi:null-pointer)))
     (%gl-tex-parameter-i +gl-texture-2d+ +gl-texture-min-filter+ +gl-nearest+)
     (%gl-tex-parameter-i +gl-texture-2d+ +gl-texture-mag-filter+ +gl-nearest+)
     (%gl-tex-parameter-i +gl-texture-2d+ +gl-texture-wrap-s+ +gl-clamp-to-edge+)
     (%gl-tex-parameter-i +gl-texture-2d+ +gl-texture-wrap-t+ +gl-clamp-to-edge+)
-    ;; RGBA8: GLES2 has no sized internal format, and GL_RGBA with unsigned bytes is
-    ;; what every driver implements as RGBA8.
-    (%gl-tex-image-2d +gl-texture-2d+ 0 +gl-rgba+ width height 0
-                      +gl-rgba+ +gl-unsigned-byte+ (cffi:null-pointer))
     (cffi:with-foreign-object (ids :unsigned-int 1)
       (%gl-gen-framebuffers 1 ids)
       (setf (target-framebuffer target) (cffi:mem-aref ids :unsigned-int 0)))
@@ -669,13 +769,34 @@ texture is created."))
       (destroy-target target)
       (error 'gles2-error
              :detail (format nil "framebuffer ~Dx~D is not complete" width height)))
-    (bind-target target)
-    (%gl-clear-color 0.0 0.0 0.0 0.0)
-    (%gl-clear +gl-color-buffer-bit+)
     (when (plusp (%gl-get-error))
       (destroy-target target)
       (error 'gles2-error :detail "a GL error was raised creating a target"))
+    ;; An imported buffer holds the scanout's or the client's pixels: it is not
+    ;; cleared, because clearing it would be drawing over somebody else's frame.
+    (unless imported-p
+      (bind-target target)
+      (%gl-clear-color 0.0 0.0 0.0 0.0)
+      (%gl-clear +gl-color-buffer-bit+))
+    (bind-target target)
     target))
+
+(defmethod make-render-target ((renderer gles2-renderer) width height)
+  "A cleared WIDTH x HEIGHT target: a texture, a framebuffer, and a completeness check."
+  (allocate-target renderer width height))
+
+(defun make-target-from-dmabuf (renderer fd width height stride fourcc
+                                &key (modifier +drm-format-mod-linear+))
+  "A target over an imported dma-buf: the GPU draws straight into somebody's buffer.
+
+This is the scanout path (a libdrm dumb buffer, linear) and, in the next slice, a
+client's linux-dmabuf buffer (whatever modifier the import agreed on).  Nothing is
+copied: the dma-buf becomes a texture through an EGLImage, and the framebuffer object
+points at it.  The caller keeps FD open and the memory alive for the target's life;
+closing the descriptor after import is safe, because EGL holds its own reference.
+  "
+  (let ((image (make-egl-image renderer fd width height stride fourcc modifier)))
+    (allocate-target renderer width height :image image)))
 
 (defmethod destroy-target ((target gles2-target))
   (unless (zerop (target-framebuffer target))
@@ -691,6 +812,25 @@ texture is created."))
   (when (target-clip target)
     (destroy-region (target-clip target))
     (setf (target-clip target) nil))
+  (when (target-image target)
+    (let ((destroy-image (egl-proc "eglDestroyImageKHR")))
+      (cffi:foreign-funcall-pointer destroy-image ()
+        :pointer (gles2-renderer-display (target-renderer target))
+        :pointer (target-image target) :unsigned-int)
+      (setf (target-image target) (cffi:null-pointer))))
+  nil)
+
+(defmethod flush-target ((target gles2-target))
+  "Wait for the GPU to finish writing TARGET: glFinish, not glFlush.
+
+glFlush only hands the commands to the driver, which is enough for another GL reader
+and not enough for a CRTC.  A scanout buffer imported as a dma-buf is read by the
+display engine, so `the frame is in memory' has to be true before the flip, and the
+cheapest honest way to know it is to wait.  Phase 7's explicit sync replaces this with
+a fence the kernel waits on; until then the frame's cost includes it."
+  (%gl-finish)
+  (when (plusp (%gl-get-error))
+    (error 'gles2-error :detail "a GL error was raised drawing a frame"))
   nil)
 
 (defmethod target-octets-copy ((target gles2-target))
@@ -705,6 +845,22 @@ exactly wrong for a frame: the render path never calls this."
     (cffi:with-foreign-object (pixels :unsigned-char (* width height 4))
       (%gl-read-pixels 0 0 width height +gl-rgba+ +gl-unsigned-byte+ pixels)
       (rgba-bytes-to-argb pixels width height))))
+
+(defmethod target-pixel ((target gles2-target) x y)
+  "One pixel, read back from the framebuffer: correct, and not a render path."
+  (bind-target target)
+  (%gl-pixel-store-i +gl-pack-alignment+ 1)
+  (cffi:with-foreign-object (pixel :unsigned-char 4)
+    (%gl-read-pixels x (if (target-flip-y target)
+                           (- (target-height target) 1 y)
+                           y)
+                     1 1 +gl-rgba+ +gl-unsigned-byte+ pixel)
+    ;; GL's rows are bottom-up and its bytes are R,G,B,A; the compositor's word is
+    ;; 0xAARRGGBB, which little-endian stores as B,G,R,A.
+    (logior (ash (cffi:mem-aref pixel :unsigned-char 0) 16)
+            (ash (cffi:mem-aref pixel :unsigned-char 1) 8)
+            (cffi:mem-aref pixel :unsigned-char 2)
+            (ash (cffi:mem-aref pixel :unsigned-char 3) 24))))
 
 (defmethod target-set-clip ((target gles2-target) region)
   "Copy REGION as the clip; NIL means everywhere.
@@ -727,9 +883,11 @@ this copies into a region the target owns."
 
 (defun clip-rects (target)
   "TARGET's clip as scissor rectangles; the whole target when nothing is clipped."
-  (if (target-clipped-p target)
-      (scissor-rects (target-clip target) (target-width target) (target-height target))
-      (list (list 0 0 (target-width target) (target-height target)))))
+  (let ((flip-y (target-flip-y target)))
+    (if (target-clipped-p target)
+        (scissor-rects (target-clip target) (target-width target) (target-height target)
+                       :flip-y flip-y)
+        (list (list 0 (if flip-y 0 0) (target-width target) (target-height target))))))
 
 (defun call-with-clip (target function)
   "Call FUNCTION once per scissor rectangle; draw nothing at all when the clip is empty.
@@ -781,7 +939,8 @@ on, so no draw can escape its clip."
     (unwind-protect
          (draw-quad program
                     (quad-positions x y width height
-                                    (target-width target) (target-height target))
+                                    (target-width target) (target-height target)
+                                    :flip-y (target-flip-y target))
                     nil)
       (%gl-disable +gl-blend+))))
 
@@ -801,7 +960,8 @@ on, so no draw can escape its clip."
       (%gl-uniform-1i (program-opaque-source program) (if opaque 1 0)))
     (draw-quad program
                (quad-positions x y width height
-                               (target-width target) (target-height target))
+                               (target-width target) (target-height target)
+                               :flip-y (target-flip-y target))
                (quad-texcoords width height buffer-width buffer-height transform))))
 
 (defun upload-scratch (renderer pointer width height)

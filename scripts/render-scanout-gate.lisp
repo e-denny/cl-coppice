@@ -1,0 +1,150 @@
+;;;; SPDX-FileCopyrightText: 2026 Edgar Denny
+;;;; SPDX-License-Identifier: GPL-3.0-or-later
+;;;;
+;;;; The phase-5 gate, third half (clause 28): the GPU renders into a *scanout*
+;;;; buffer (D71).
+;;;;
+;;;; Run by scripts/render-scanout-gate.sh.  A libdrm dumb buffer is the buffer this
+;;;; stack already scans out; a pixman target draws into its mapping, and a GL target
+;;;; draws into the same memory through a dma-buf import.  The same scene is drawn
+;;;; both ways and the *mapping* is compared -- which is the only check that matters
+;;;; for scanout: what reaches the screen is what the CRTC reads, not what a
+;;;; renderer thinks it drew.
+;;;;
+;;;; No master, no mode, no screen: creating and mapping a dumb buffer is allowed on
+;;;; a card another compositor owns (phase 4's first slice, D54), which is why this
+;;;; can run while the machine is in use.  A machine with no card, no permission or
+;;;; no GPU answers 77 and the clause skips.
+
+(asdf:load-system "cl-compositor-framework")
+
+(in-package #:cl-user)
+
+(defparameter *card* (or (uiop:getenv "CL_SCANOUT_CARD") "/dev/dri/card1"))
+(defparameter *failures* 0)
+(defparameter *checks* 0)
+(defparameter *background* #xFF101820)
+
+(defun check (value description &optional detail)
+  (incf *checks*)
+  (if value
+      (format t "  ok   ~A~@[ — ~A~]~%" description detail)
+      (progn (incf *failures*)
+             (format t "  FAIL ~A~@[ — ~A~]~%" description detail))))
+
+(defun word-at (octets index)
+  (logior (aref octets index) (ash (aref octets (1+ index)) 8)
+          (ash (aref octets (+ index 2)) 16) (ash (aref octets (+ index 3)) 24)))
+
+(defun draw-scene (target)
+  "One scene, drawn through the seam, that a scanout buffer can hold."
+  (cf.render:fill-target target *background*)
+  (cf.render:fill-rect target 8 8 60 40 #xFF00FF00)
+  (cf.render:fill-rect target 40 30 40 30 #xFF0000FF)
+  ;; A translucent veil over both: the blend is where a renderer's arithmetic shows.
+  (cf.render:fill-rect target 20 20 50 50 #x80808080)
+  target)
+
+(defun frame-octets (buffer)
+  "BUFFER's mapping as a Lisp octet vector, pitch and all."
+  (let* ((length (* (cf.backend.drm:dumb-buffer-pitch buffer)
+                    (cf.backend.drm:dumb-buffer-height buffer)))
+         (octets (make-array length :element-type '(unsigned-byte 8)))
+         (pointer (cf.backend.drm:dumb-buffer-mapping buffer)))
+    (dotimes (index length octets)
+      (setf (aref octets index) (cffi:mem-aref pointer :unsigned-char index)))))
+
+(defun main ()
+  (format t "render-scanout-gate: the GPU drawing into a scanout buffer (phase 5, D71)~%")
+  (let ((device nil) (gl nil) (reference nil) (gpu nil))
+    (handler-case
+        (setf device (cf.backend.drm:open-drm-device *card*))
+      (error (condition)
+        (format t "  SKIP no card at ~A: ~A~%" *card* condition)
+        (uiop:quit 77)))
+    (handler-case
+        (setf gl (cf.render.gles2:make-gles2-renderer))
+      (cf.render.gles2:gles2-error (condition)
+        (format t "  SKIP no GPU renderer: ~A~%"
+                (cf.render.gles2:gles2-error-detail condition))
+        (uiop:quit 77)))
+    (unwind-protect
+         (progn
+           (setf reference (cf.backend.drm:drm-create-dumb device 120 90)
+                 gpu (cf.backend.drm:drm-create-dumb device 120 90))
+           (cf.backend.drm:drm-map-dumb device reference)
+           (cf.backend.drm:drm-map-dumb device gpu)
+           (check t "two scanout-sized dumb buffers exist and are mapped"
+                  (format nil "pitch ~D" (cf.backend.drm:dumb-buffer-pitch gpu)))
+           (let ((fd (cf.backend.drm:drm-export-dmabuf device gpu)))
+             (check (and (integerp fd) (plusp fd))
+                    "the buffer exports as a dma-buf descriptor" (format nil "fd ~D" fd))
+             (check (= fd (cf.backend.drm:drm-export-dmabuf device gpu))
+                    "and exporting it twice gives the same descriptor, not a leak"))
+           ;; The reference renderer paints into its mapping; the GPU renders into the
+           ;; imported dma-buf.  The same scene, the same size, the same pitch.
+           (let* ((reference-target (cf.render:make-target-over-pointer
+                                     (cf.backend.drm:dumb-buffer-mapping reference)
+                                     (cf.backend.drm:dumb-buffer-width reference)
+                                     (cf.backend.drm:dumb-buffer-height reference)
+                                     :stride (cf.backend.drm:dumb-buffer-pitch reference)))
+                  (gpu-target (cf.render.gles2:make-target-from-dmabuf
+                               gl (cf.backend.drm:dumb-buffer-dmabuf-fd gpu)
+                               120 90 (cf.backend.drm:dumb-buffer-pitch gpu)
+                               (cf.backend.drm:dumb-buffer-fourcc gpu))))
+             (unwind-protect
+                  (progn
+                    (check (cf.render.gles2:gles2-target-p gpu-target)
+                           "the dma-buf imports as a render target")
+                    (draw-scene reference-target)
+                    (draw-scene gpu-target)
+                    ;; The GPU's writes have to be in the buffer's memory before the
+                    ;; mapping is read -- and, in a real session, before the flip.
+                    (cf.render:flush-target gpu-target)
+                    (let* ((a (frame-octets reference))
+                           (b (frame-octets gpu))
+                           ;; A dumb buffer is XRGB8888: the fourth byte is padding,
+                           ;; and the two renderers are entitled to differ in it --
+                           ;; pixman's ARGB target writes 255 there, the GPU's XRGB
+                           ;; import leaves it undefined, and the CRTC ignores it.  So
+                           ;; the comparison is of what a screen can show: RGB.
+                           (masked (lambda (octets)
+                                     (loop for index below (length octets)
+                                           unless (= 3 (mod index 4))
+                                             collect (aref octets index))))
+                           (pixels-a (funcall masked a))
+                           (pixels-b (funcall masked b))
+                           (index (loop for i below (min (length pixels-a) (length pixels-b))
+                                        when (/= (elt pixels-a i) (elt pixels-b i))
+                                          return i)))
+                      (check (null index)
+                             "the GPU's frame in the scanout buffer equals pixman's (RGB)"
+                             (if index
+                                 (format nil "first RGB byte ~D differs: pixman #x~2,'0X, gl #x~2,'0X"
+                                         index (elt pixels-a index) (elt pixels-b index))
+                                 (format nil "~D pixels, all equal" (floor (length a) 4))))
+                      ;; The scanout flips the mapping, so a correct frame in the
+                      ;; mapping is the whole claim.  One sample makes the point
+                      ;; concrete and would read background on a copy that never landed.
+                      ;; (12,12) is inside the green rectangle and outside the veil.
+                      (check (= #xFF00FF00
+                                (logior #xFF000000
+                                        (logand #x00FFFFFF
+                                                (word-at b (+ (* 12 (cf.backend.drm:dumb-buffer-pitch gpu))
+                                                              (* 12 4))))))
+                             "and a pixel the scene painted reads back through the mapping"
+                             (format nil "#x~8,'0X"
+                                     (word-at b (+ (* 12 (cf.backend.drm:dumb-buffer-pitch gpu))
+                                                   (* 12 4)))))))
+               (cf.render:destroy-target gpu-target)
+               (cf.render:destroy-target reference-target))))
+      (mapc (lambda (buffer)
+              (when buffer
+                (ignore-errors (cf.backend.drm:drm-destroy-dumb device buffer))))
+            (list reference gpu))
+      (when gl (cf.render.gles2:close-gles2-renderer gl))
+      (when device (ignore-errors (cf.backend.drm:close-drm-device device))))
+    (format t "  ---- ~D checks, ~D failed~%" *checks* *failures*)
+    (uiop:quit (if (and (zerop *failures*) (plusp *checks*)) 0 1))))
+
+(main)

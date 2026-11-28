@@ -353,6 +353,16 @@ and the caller keeps both valid for as long as the target is drawn into."))
   "A target over POINTER, in the reference renderer unless one is named."
   (make-render-target-over-mapping renderer pointer width height :stride stride))
 
+(defgeneric flush-target (target)
+  (:documentation
+   "Make everything drawn into TARGET visible to whatever reads it next.
+
+For a pixman target this is nothing: the pixels are memory and a fill wrote them.  For
+a GPU target it is a fence, because a driver may still be executing the frame when the
+call returns -- and a scanout buffer is read by the *CRTC*, not by us, so a frame that
+has not finished reaching the memory is a torn or stale screen.  A frame that is only
+read back through the renderer needs no flush; a frame that is flipped does."))
+
 (defgeneric destroy-target (target)
   (:documentation "Give TARGET's resources back.  A second call is a no-op."))
 
@@ -362,6 +372,18 @@ and the caller keeps both valid for as long as the target is drawn into."))
 
 For screenshots, thumbnails and tests -- never for the render path, which draws
 into the target's own memory."))
+
+(defgeneric target-pixel (target x y)
+  (:documentation
+   "The premultiplied 0xAARRGGBB pixel at X, Y of TARGET, and its SETF.
+
+A debugging and test accessor, not a render path: pixman reads the word out of memory
+and a GPU target answers with a one-pixel readback, which costs what a readback of one
+pixel costs.  It exists because a frame's correctness is judged in pixels, and
+`ask the target' is the same question of either renderer."))
+
+(defgeneric (setf target-pixel) (argb target x y)
+  (:documentation "Set one pixel of TARGET; see TARGET-PIXEL."))
 
 (defgeneric target-set-clip (target region)
   (:documentation

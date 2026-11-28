@@ -40,9 +40,11 @@ libpixman is this package's dependency and its only one: the seam draws nothing.
    #:make-target
    #:make-target-over-pointer
    #:destroy-target
+   #:flush-target
    #:target-octets-copy
    #:target-set-clip
    #:target-clear-clip
+   #:target-pixel
    #:fill-target
    #:fill-rect
    #:composite-buffer
@@ -81,9 +83,11 @@ libpixman is this package's dependency and its only one: the seam draws nothing.
                 #:make-render-target
                 #:make-render-target-over-mapping
                 #:destroy-target
+                #:flush-target
                 #:target-octets-copy
                 #:target-set-clip
                 #:target-clear-clip
+                #:target-pixel
                 #:fill-target
                 #:fill-rect
                 #:composite-buffer
@@ -119,7 +123,6 @@ wl_shm buffers, which are read in place: no copy, no texture, no upload.")
    #:pixman-target
    #:pixman-format-for-shm
    #:op-for-shm-format
-   #:target-pixel
    #:fill-boxes-with))
 
 (defpackage #:cf.render.gles2
@@ -135,9 +138,11 @@ wl_shm buffers, which are read in place: no copy, no texture, no upload.")
                 #:target-stride
                 #:make-render-target
                 #:destroy-target
+                #:flush-target
                 #:target-octets-copy
                 #:target-set-clip
                 #:target-clear-clip
+                #:target-pixel
                 #:fill-target
                 #:fill-rect
                 #:composite-buffer
@@ -177,6 +182,10 @@ needs, so libgbm's allocator buys nothing here and costs an API and a dependency
    #:gles2-renderer-dmabuf-formats
    #:fourcc-string
    #:check-gles2-renderer
+   #:make-target-from-dmabuf
+   #:+drm-format-argb8888+
+   #:+drm-format-xrgb8888+
+   #:+drm-format-mod-linear+
    ;; the pure geometry a golden comparison rests on, testable without a GPU
    #:premultiplied-components
    #:quad-positions
@@ -577,6 +586,10 @@ project keeps rather than works around.")
    #:dumb-buffer-size
    #:dumb-buffer-mapping
    #:dumb-buffer-framebuffer-id
+   #:dumb-buffer-fourcc
+   #:dumb-buffer-dmabuf-fd
+   #:drm-unexport-dmabuf
+   #:drm-export-dmabuf
    #:dumb-buffer-mapped-p
    #:dumb-buffer-framebuffer-p
    #:dumb-buffer-minimum-size
@@ -965,6 +978,7 @@ the compositor's (D58's DRM-SCANOUT-RENDER is what draws into the buffer).")
    #:vt-output-path
    #:vt-output-device
    #:vt-output-scanout
+   #:vt-output-renderer
    #:vt-output-connector-name
    #:vt-output-connector-explicit-p
    #:vt-output-connector-key
@@ -1028,6 +1042,7 @@ owns, and the presentation step is attach + damage + commit.")
    #:vt-output-width
    #:vt-output-height
    #:vt-output-scanout
+   #:vt-output-renderer
    #:vt-output-device
    #:make-vt-frame-hooks
    #:start-nested

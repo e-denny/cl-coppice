@@ -354,7 +354,8 @@ explicitly authorized step (it maps a window on the user's desktop).
 - [x] GLES2 entry points from libGLESv2, EGL extensions through `eglGetProcAddress` (5b)
 - [x] two shader programs: a solid colour and a premultiplied texture with an opaque flag (5b)
 - [x] texture upload from shm; FBO targets; damage scissor as scissor rectangles (5b)
-- [ ] targets over imported dma-bufs (the scanout path, and linux-dmabuf clients)
+- [x] targets over imported dma-bufs: the scanout buffer, drawn by the GPU (5c, D71)
+- [ ] imported dma-bufs from *clients* (the `linux-dmabuf` protocol, next)
 - [ ] atomic KMS: property enumeration, test/commit, rollback
 - [ ] planes: primary, cursor, overlay (cursor plane first)
 - [x] `EGL_EXT_image_dma_buf_import(_modifiers)` advertised and format/modifier lists queried (5a)

@@ -214,6 +214,13 @@ Semantics:
   compared byte for byte: `scripts/render-equivalence.sh` (gate clause 27) draws a client's
   buffer at five geometries and a scene with a veil and a cursor on both renderers and
   finds them identical.
+- **A target may be the scanout buffer itself** (D71).  `make-target-from-dmabuf` imports a
+  libdrm dumb buffer (linear modifier) as a texture through an EGLImage, so a VT session
+  draws into the memory the CRTC reads with nothing copied; `flush-target` is what makes
+  "the frame is in memory" true before the flip, and `target-flip-y` records whether clip
+  +1 is the frame's top (a target the renderer reads back) or its bottom (a target the
+  display reads).  Client `linux-dmabuf` buffers are the same import with the client's own
+  format and modifier.
 
 ## 7. The pixman renderer
 

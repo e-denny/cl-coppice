@@ -26,7 +26,7 @@ decomposition is the part worth copying.
 | `cf.session` | `wlr_session` (libseat) | 4 | seat availability, device open and close, acknowledging a disable, switching VT (D56), and a hook *list* so more than one module can want the same enable (D59) |
 | `cf.render` | `wlr_renderer` | 2, 5a | the renderer interface: renderer and target objects, the drawing generics, the shared transform geometry, and the regions every renderer clips with (D69) |
 | `cf.render.pixman` | `wlr_renderer_pixman` | 2 | CPU reference renderer: pixman images over foreign memory, the definition of correct |
-| `cf.render.gles2` | `wlr_renderer_gles2` | 5 | the GPU renderer: a surfaceless EGL context and dma-buf import (5a), FBO targets, shm textures, two shader programs, scissor clips — and the same frame as pixman, byte for byte (5b, D69, D70) |
+| `cf.render.gles2` | `wlr_renderer_gles2` | 5 | the GPU renderer: a surfaceless EGL context and dma-buf import (5a), FBO targets, shm textures, two shader programs, scissor clips — the same frame as pixman byte for byte (5b), and the scanout buffer as its target through a dma-buf import (5c, D69-D71) |
 | `cf.render.damage` | `wlr_damage_ring` | 2 | damage regions, buffer age — landed inside `cf.scene` and `cf.backend.*` (D48, D50) rather than as a module of its own: a region wrapper in the renderer, the diff in the scene, the buffer ring in the backend |
 | `cf.render.allocator`, `cf.render.swapchain`, `cf.render.dmabuf` | same names | 5 | GPU buffer lifecycle |
 | `cf.scene` | `wlr_scene` | 2, 5, 7 | retained node tree, output layers, hit testing, damage |

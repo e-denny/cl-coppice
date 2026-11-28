@@ -61,7 +61,7 @@ The scripts go through `wayland.test.runner`, which names the nineteen suites in
 Rove find them from the system. Rove's lookup maps each fasl back to its source, which only
 holds when the fasl is in ASDF's user cache; a build with a different output translation (a
 cold-cache check, a packager) would otherwise run zero suites and report success. The runner
-also fails when a named suite is missing or empty, so "green" always means 510 tests ran.
+also fails when a named suite is missing or empty, so "green" always means 512 tests ran.
 
 `wayland.test.data-device` is the newest suite and the reason it exists is worth a sentence:
 GDK binds `wl_seat` only after it has seen `wl_compositor` **and** `wl_data_device_manager`
@@ -413,7 +413,7 @@ Phase 2b (rendering) adds the nineteenth:
     120x90), at least one frame must be partial, and — the invariant the whole slice rests on —
     the incrementally painted frame must equal a full repaint of the same scene *pixel for
     pixel* (`cf:frame-octets` on both sides), with `cf:invalidate-output` producing exactly that
-    full repaint. Unit tests (`tests/unit/render.lisp`, suite 12, 30 tests) cover what the gate cannot
+    full repaint. Unit tests (`tests/unit/render.lisp`, suite 12, 32 tests) cover what the gate cannot
     isolate: region union/intersect/subtract/translate, the eight transform matrices as numbers,
     a scaled bitmap's blocks, a 64x32 buffer at scale 2 being a 32x16 *window* to hit testing,
     the damage a moved node reports, an opaque window uncovering what it hid, the blend of a
@@ -775,7 +775,26 @@ Phase 5's second slice adds the twenty-seventh:
     rectangles, and a readback that is reversed and byte-swapped to mean what a pixman
     target's octets mean.
 
-All twenty-seven clauses pass. Two details worth knowing: the protocol clause
+Phase 5's third piece adds the twenty-eighth:
+
+28. **The GPU drawing into a scanout buffer** (`scripts/render-scanout-gate.sh`,
+    `scripts/render-scanout-gate.lisp`).  The scanout path without a screen (D71): a
+    libdrm dumb buffer — the buffer this stack already flips — is exported as a dma-buf,
+    imported as a GL target, drawn through `cf.render`, and the buffer's **own mapping**
+    is compared against what the reference renderer puts in an identical buffer.  No
+    master and no mode, so it runs on a machine in use.  Six checks: two 120x90 dumb
+    buffers exist and are mapped; the buffer exports as a descriptor (`fd 9` here) and
+    exporting it twice returns the same descriptor rather than leaking one; the
+    descriptor imports as a `gles2-target`; the GPU's frame is the reference frame —
+    **11520 pixels all equal** — with the fourth byte masked, because an XRGB8888 dumb
+    buffer's alpha is padding that the CRTC ignores; and a pixel the scene painted reads
+    back green through the mapping.  The y orientation this found is D71's point 3: a
+    dma-buf target is read by the CRTC, not by a readback, so it is the other way up
+    from a target the renderer reads itself.  A machine with no card or no usable EGL
+    answers **77** and the clause skips.  `cl-tinywl --drm --gl` is the same session
+    with this path in it, and `--headless --gl` exercises it with no screen at all.
+
+All twenty-eight clauses pass. Two details worth knowing: the protocol clause
 compiles all 69 files into throwaway packages without loading them (duplicate interface
 versions across the corpus make loading unsafe, compiling is local), and the demo clause is
 skipped rather than failed when there is no `WAYLAND_DISPLAY` socket, so the gate runs

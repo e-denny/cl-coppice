@@ -488,6 +488,27 @@ else
   fail 'gpu frames' 'a frame drawn by the GPU was not the frame pixman drew' "$log_dir/render-equivalence.log"
 fi
 
+# 28. The GPU drawing into a scanout buffer ---------------------------------
+#
+# Phase 5's third piece: a libdrm dumb buffer -- the buffer this stack already scans
+# out -- exported as a dma-buf, imported as a GL target, drawn and compared, through
+# the buffer's own mapping, against what the reference renderer puts in an identical
+# buffer.  It is the scanout path without a screen: no master and no mode, so it runs
+# while the machine is in use (D71).  The comparison ignores the fourth byte, because
+# an XRGB8888 dumb buffer's alpha is padding and the CRTC ignores it.  77 means no
+# card or no usable EGL, which is a skip.
+printf '\nphase 5 gate: the GPU drawing into a scanout buffer\n\n'
+
+scanout_status=0
+gb "$log_dir/render-scanout.log" "$repo_root/scripts/render-scanout-gate.sh" || scanout_status=$?
+if [ "$scanout_status" -eq 0 ]; then
+  pass 'gpu scanout' "$(grep -a '^render-scanout-gate: ' "$log_dir/render-scanout.log" | tail -n 1 | sed 's/^render-scanout-gate: //')"
+elif [ "$scanout_status" -eq 77 ]; then
+  skip 'gpu scanout' "$(grep -a '^render-scanout-gate: skip ' "$log_dir/render-scanout.log" | tail -n 1 | sed 's/^render-scanout-gate: skip //')"
+else
+  fail 'gpu scanout' 'the GPU frame in a scanout buffer was not the reference frame' "$log_dir/render-scanout.log"
+fi
+
 # Purity (D1) ---------------------------------------------------------------
 if gb "$log_dir/purity.log" "$repo_root/scripts/purity-check.sh"; then
   pass 'purity' 'no libwayland or libwlroots in the image'
@@ -507,7 +528,7 @@ elif [ "$todo" -gt 0 ]; then
   rm -rf "$log_dir"
   exit 2
 else
-  printf '  gate: PASSED (phase 0, 1, 2a, 2b, 3a, 3b, 3c, 3d, 3e, tinywl parity, popups, the focus stack, the switcher, the card, the screen, the input, the keymap, the VT, the GPU context and the GPU frame)\n\n'
+  printf '  gate: PASSED (phase 0, 1, 2a, 2b, 3a, 3b, 3c, 3d, 3e, tinywl parity, popups, the focus stack, the switcher, the card, the screen, the input, the keymap, the VT, the GPU context, the GPU frame and GPU scanout)\n\n'
   rm -rf "$log_dir"
   exit 0
 fi

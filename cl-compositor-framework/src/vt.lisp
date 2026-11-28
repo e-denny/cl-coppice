@@ -56,6 +56,9 @@
    ;; output is disabled: a target borrows a buffer's mapping, so making one per
    ;; frame would be a pixman image per frame for nothing.
    (targets :initform (make-hash-table :test #'eq) :reader vt-output-targets)
+   ;; What the frames are drawn with (D71): the reference renderer when NIL, or a GPU
+   ;; renderer, whose targets are the same scanout buffers imported through dma-buf.
+   (renderer :initarg :renderer :initform nil :reader vt-output-renderer)
    ;; Frames, and what each of the two buffers may still be trusted to hold.  With
    ;; two buffers a buffer is at most two frames behind, so a buffer's age is the
    ;; number of frames it missed and the history needs those and no more (D50, D61).
@@ -491,7 +494,7 @@ one-second cadence (D63)."
 ;;; ---------------------------------------------------------------------------
 
 (defun open-vt-output (session &key (path "/dev/dri/card0") connector crtc-id mode
-                                      (buffer-count 2) device device-id)
+                                      (buffer-count 2) device device-id renderer)
   "Make the card on PATH this compositor's screen, opened through SESSION.
 
 The output registers both hooks itself and enables immediately when the seat is
@@ -515,7 +518,8 @@ and let this function open the card."
                                :connector connector :crtc-id crtc-id :mode mode
                                :buffer-count buffer-count
                                :connector-explicit-p (and connector t)
-                               :device device :device-id device-id)))
+                               :device device :device-id device-id
+                               :renderer renderer)))
     (setf (vt-output-enable-hook output)
           ;; QUIET: a VT switch back into a session whose cable is out is a screen to
           ;; wait for, not an error to raise inside the seat's hook (D62).
@@ -566,11 +570,24 @@ does is a close, and every close in this project tolerates being the second one.
 (defun vt-output-frame-target (output buffer)
   "A render target over BUFFER, made once and kept until OUTPUT is disabled.
 
-The target borrows the buffer's mapping (D58), so it must be destroyed before the
-mapping is: DISABLE-VT-OUTPUT does that, in that order."
+The reference renderer's target borrows the buffer's mapping (D58); a GPU renderer's
+target is the same memory imported as a dma-buf (D71), so either way a frame is drawn
+into the buffer the CRTC will scan, with nothing copied.  Both have to be destroyed
+before the mapping and the descriptor are: DISABLE-VT-OUTPUT does that, in that order."
   (let ((targets (vt-output-targets output)))
     (or (gethash buffer targets)
-        (setf (gethash buffer targets) (drm:drm-scanout-target buffer)))))
+        (setf (gethash buffer targets)
+              (let ((renderer (vt-output-renderer output))
+                    (scanout (vt-output-scanout output)))
+                (if (typep renderer 'cf.render.gles2:gles2-renderer)
+                    (cf.render.gles2:make-target-from-dmabuf
+                     renderer
+                     (drm:drm-export-dmabuf (drm:drm-scanout-device scanout) buffer)
+                     (drm:dumb-buffer-width buffer)
+                     (drm:dumb-buffer-height buffer)
+                     (drm:dumb-buffer-pitch buffer)
+                     (drm:dumb-buffer-fourcc buffer))
+                    (drm:drm-scanout-target buffer)))))))
 
 (defun discard-frame-targets (output)
   (let ((targets (vt-output-targets output)))
@@ -803,7 +820,6 @@ paints no pixels (D50)."
                         next-frame)
                   (values (vt-output-frame-target output buffer) required)))))
           (lambda (compositor target damage)
-            (declare (ignore target))
             (when (vt-output-enabled-p output)
               (let ((frame (vt-output-current-frame output))
                     (log (vt-output-frame-log output)))
@@ -823,6 +839,10 @@ paints no pixels (D50)."
                      output frame
                      (if (eq change :full) nil change))
                     (when present-p
+                      ;; A GPU frame is still in flight when the draw calls return;
+                      ;; the CRTC reads the buffer, not the renderer, so wait for
+                      ;; the memory before the flip (D71).  A no-op for pixman.
+                      (render:flush-target target)
                       (let ((started (ffi:monotonic-seconds)))
                         (setf event (present-vt-output output)
                               wait-ms (* 1000 (- (ffi:monotonic-seconds) started)))

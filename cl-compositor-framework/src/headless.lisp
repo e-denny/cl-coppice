@@ -1506,7 +1506,7 @@ X and Y are output-local *layout* coordinates, which is the space every policy a
 every test speaks; on a scale-2 output the pixel read is that coordinate's
 top-left device pixel.  A caller that wants a device pixel calls
 FRAME-PIXEL-DEVICE."
-  (pix::target-pixel (compositor-target compositor)
+  (render:target-pixel (compositor-target compositor)
                         (* x (compositor-scale compositor))
                         (* y (compositor-scale compositor))))
 
@@ -1519,7 +1519,7 @@ which is how a gate compares an incremental frame with a full one."
 
 (defun frame-pixel-device (compositor x y)
   "The premultiplied 0xAARRGGBB pixel at device (X, Y) of the current target."
-  (pix::target-pixel (compositor-target compositor) x y))
+  (render:target-pixel (compositor-target compositor) x y))
 
 (defun output-damage-bounds (compositor)
   "What the last frame repainted: :FULL, or (X Y WIDTH HEIGHT) of the damage."

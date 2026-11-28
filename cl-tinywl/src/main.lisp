@@ -17,6 +17,9 @@
   --headless            render into memory; input must be injected (a test backend)
   --nested              run as a window inside the compositor in WAYLAND_DISPLAY
   --drm                 take a VT: a seat, the card it hands out, and that screen
+  --gl                  draw with the GPU (EGL/GLES2) instead of pixman; the scanout
+                        buffer is imported as a dma-buf, so nothing is copied.  Needs
+                        --drm and a usable GPU; says so if there is none
   --card PATH           the card to take with --drm (default /dev/dri/card0)
   --connector NAME      which output of it to program (default: the first connected)
   --parent PATH         the parent's socket (implies --nested)
@@ -79,6 +82,7 @@ is the one interface that must not need a library to read."
                  ((string= argument "--headless") (setf mode :headless))
                  ((string= argument "--nested") (setf mode :nested))
                  ((string= argument "--drm") (setf mode :drm))
+                 ((string= argument "--gl") (setf options (list* :gl t options)))
                  ((string= argument "--card")
                   (setf options (list* :card (value) options))
                   (skip))

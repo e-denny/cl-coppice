@@ -781,3 +781,31 @@ tests can read."
   (ok (equal '(0.5019608 0.2509804 0.1254902 1.0)
              (multiple-value-list (gles2:premultiplied-components #xFF804020)))
       "a premultiplied colour keeps its channels where GL wants them: no division"))
+
+(deftest a-scanout-target-is-drawn-the-other-way-up
+  ;; A framebuffer object this renderer owns is read back by GL (bottom row first) and
+  ;; the readback reverses it, so clip +1 is the frame's top.  A target over a dma-buf
+  ;; is read by the CRTC as memory, whose first row is the top and which GL calls
+  ;; window y = 0 -- so clip -1 is its top.  Getting this backwards draws a correct
+  ;; frame upside down, which is how the scanout gate found it (D71).
+  (ok (equalp #(-1.0 1.0 1.0 1.0 -1.0 -1.0 1.0 -1.0)
+              (gles2:quad-positions 0 0 100 100 100 100 :flip-y t))
+      "a target we read back ourselves puts the frame's top at clip +1")
+  (ok (equalp #(-1.0 -1.0 1.0 -1.0 -1.0 1.0 1.0 1.0)
+              (gles2:quad-positions 0 0 100 100 100 100 :flip-y nil))
+      "a scanout target puts it at clip -1, because its memory runs the other way")
+  (let ((region (render:make-region)))
+    (unwind-protect
+         (progn
+           (render:region-add region 10 40 20 10)
+           (ok (equal '((10 0 20 10)) (gles2:scissor-rects region 100 50 :flip-y t))
+               "and its scissor rectangles are flipped to match")
+           (ok (equal '((10 40 20 10)) (gles2:scissor-rects region 100 50 :flip-y nil))
+               "while a scanout target's scissor is the device rectangle itself"))
+      (render:destroy-region region))))
+
+(deftest a-dumb-buffer-is-always-xrgb8888
+  (ok (= #x34325258 (cf.backend.drm:dumb-buffer-fourcc nil))
+      (format nil "the kernel's dumb-buffer interface takes a depth, not a format, ~
+and every driver that implements it answers XRGB8888 -- so the fourcc is not a guess ~
+about the driver, it is the interface")))

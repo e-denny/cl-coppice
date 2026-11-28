@@ -303,6 +303,12 @@ call site."
   (fd :int) (width :uint32) (height :uint32) (bits-per-pixel :uint32)
   (flags :uint32) (handle :pointer) (pitch :pointer) (size :pointer))
 
+;; A dma-buf is a GEM handle with a file descriptor attached: libdrm asks the
+;; kernel for the descriptor, and the descriptor is a reference in its own right, so
+;; the handle and the dma-buf can be released independently.
+(cffi:defcfun ("drmPrimeHandleToFD" %drm-prime-handle-to-fd) :int
+  (fd :int) (handle :uint32) (flags :uint32) (prime-fd :pointer))
+
 (cffi:defcfun ("drmModeDestroyDumbBuffer" %drm-mode-destroy-dumb-buffer) :int
   (fd :int) (handle :uint32))
 
@@ -898,7 +904,11 @@ without a constant that might itself be wrong."
    (pitch :initarg :pitch :reader dumb-buffer-pitch)
    (size :initarg :size :reader dumb-buffer-size)
    (mapping :initform nil :accessor dumb-buffer-mapping)
-   (framebuffer-id :initform nil :accessor dumb-buffer-framebuffer-id))
+   (framebuffer-id :initform nil :accessor dumb-buffer-framebuffer-id)
+   ;; The dma-buf descriptor this buffer was exported as, if a GPU renderer asked for
+   ;; one.  Opened once and closed when the buffer dies: reopening it every frame
+   ;; would leak a descriptor per frame (D71).
+   (dmabuf-fd :initform nil :accessor dumb-buffer-dmabuf-fd))
   (:documentation
    "A linear 32-bit image the kernel allocated for us, its mapping, and the
 framebuffer id that names it to a CRTC if one was made.
@@ -1111,6 +1121,44 @@ narrower pitch would have us write one row over another."
     (setf (dumb-buffer-mapping buffer) nil))
   buffer)
 
+(defconstant +drm-cloexec+ 2)
+(defconstant +drm-rdwr+ 2)
+
+(defun drm-export-dmabuf (device buffer)
+  "BUFFER's memory as a dma-buf file descriptor, opened once and remembered.
+
+A scanout buffer the GPU renders into has to be *the same memory* the CRTC scans, so
+the renderer imports this descriptor rather than a copy; the descriptor is close-on-exec
+so a forked client cannot inherit a handle into the compositor's framebuffer budget.
+The caller must not close it -- DRM-DESTROY-DUMB does, in the right order."
+  (or (dumb-buffer-dmabuf-fd buffer)
+      (cffi:with-foreign-object (fd :int)
+        (when (minusp (%drm-prime-handle-to-fd (device-fd device)
+                                               (dumb-buffer-handle buffer)
+                                               (logior +drm-cloexec+ +drm-rdwr+)
+                                               fd))
+          (drm-failed 'drmPrimeHandleToFD))
+        (let ((descriptor (cffi:mem-ref fd :int)))
+          (when (minusp descriptor)
+            (drm-failed 'drmPrimeHandleToFD))
+          (setf (dumb-buffer-dmabuf-fd buffer) descriptor)))))
+
+(defun drm-unexport-dmabuf (buffer)
+  "Close BUFFER's dma-buf descriptor, if it has one.  Idempotent."
+  (let ((fd (dumb-buffer-dmabuf-fd buffer)))
+    (when fd
+      (ffi:close-fd fd)
+      (setf (dumb-buffer-dmabuf-fd buffer) nil)))
+  buffer)
+
+(defun dumb-buffer-fourcc (buffer)
+  "The DRM fourcc BUFFER's pixels are in: a dumb buffer is always 32-bit XRGB8888.
+
+The kernel's dumb-buffer interface takes a bits-per-pixel and no format, and every
+driver that implements it produces XRGB8888 -- the alpha byte is padding."
+  (declare (ignore buffer))
+  #x34325258)                                  ; DRM_FORMAT_XRGB8888, "XR24"
+
 (defun drm-add-framebuffer (device buffer)
   "Name BUFFER's memory to a CRTC.  Returns the framebuffer id, which is also
 recorded on the buffer so that DRM-DESTROY-DUMB can release it first."
@@ -1133,6 +1181,7 @@ A framebuffer left behind would keep the memory alive after DESTROY_DUMB (a leak
 the driver may only report at close), and a mapping left behind would be a
 SIGBUS waiting for the next render."
   (drm-remove-framebuffer device buffer)
+  (drm-unexport-dmabuf buffer)
   (drm-unmap-dumb device buffer)
   (drm-release-dumb device (dumb-buffer-handle buffer))
   (values))

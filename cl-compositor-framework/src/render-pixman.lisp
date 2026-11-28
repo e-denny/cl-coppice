@@ -256,6 +256,11 @@ A second call is a no-op."
     (setf (target-pointer target) (cffi:null-pointer)))
   nil)
 
+(defmethod flush-target ((target pixman-target))
+  "Nothing to do: pixman wrote the pixels directly into the target's memory."
+  (declare (ignore target))
+  nil)
+
 (defmethod target-octets-copy ((target pixman-target))
   "The target's pixels as a Lisp octet vector, copied out of the mapping.
 
@@ -298,8 +303,7 @@ An opaque colour is written exactly (OVER with alpha 255), not blended."
     (fill-boxes-with target box 1 argb))
   target)
 
-(declaim (inline target-pixel))
-(defun target-pixel (target x y)
+(defmethod target-pixel ((target pixman-target) x y)
   "The premultiplied 0xAARRGGBB pixel at X, Y, read straight from the target.
 
 A pixman target's pixels are memory, so a test can read one word without
@@ -309,7 +313,7 @@ class."
   (cffi:mem-aref (target-pointer target) :uint32
                  (ash (+ (* y (target-stride target)) (* x 4)) -2)))
 
-(defun (setf target-pixel) (argb target x y)
+(defmethod (setf target-pixel) (argb (target pixman-target) x y)
   (setf (cffi:mem-aref (target-pointer target) :uint32
                        (ash (+ (* y (target-stride target)) (* x 4)) -2))
         argb)

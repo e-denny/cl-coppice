@@ -58,6 +58,7 @@ can disagree."))
 (defun make-tinywl (&key (width 1280) (height 800) (scale 1) (background #xFF000000)
                          (display-name "wayland-0")
                          (runtime-dir (uiop:getenv "XDG_RUNTIME_DIR"))
+                         (renderer nil)
                          (reactor nil))
   "A tinywl compositor: CF's headless compositor with tinywl's class and keys.
 
@@ -72,6 +73,7 @@ name."
                                              :display-name display-name
                                              :runtime-dir runtime-dir
                                              :reactor reactor
+                                             :renderer renderer
                                              :compositor-class 'tinywl-compositor)))
     (install-keybindings tinywl)
     tinywl))
@@ -492,6 +494,8 @@ make the parity script meaningless."
                    launch
                    pump
                    (card "/dev/dri/card0") connector crtc-id
+                   (renderer nil)
+                   (gl nil)
                    (seat-name "seat0")
                    (stats-interval (stats-interval-from-environment)))
   "Start tinywl and return its SESSION.
@@ -514,6 +518,8 @@ layout size it asked for (D49)."
      (let ((tinywl (make-tinywl
                     :width (or width 1280) :height (or height 800) :scale scale
                     :background background
+                    :renderer (or renderer
+                                  (when gl (cf.render.gles2:make-gles2-renderer)))
                     :display-name (or display-name "wayland-0")
                     :runtime-dir (or runtime-dir (uiop:getenv "XDG_RUNTIME_DIR")))))
        (when launch (launch tinywl :command launch))
@@ -547,6 +553,7 @@ WAYLAND_DISPLAY in the environment"))
                       :nested backend)))
     (:drm
      (start-vt :width width :height height :scale scale :background background
+               :renderer renderer :gl gl
                :display-name display-name :runtime-dir runtime-dir
                :launch launch :card card :connector connector :crtc-id crtc-id
                :seat-name seat-name :stats-interval stats-interval))))
@@ -554,6 +561,7 @@ WAYLAND_DISPLAY in the environment"))
 (defun start-vt (&key width height (scale 1) (background #xFF000000)
                      display-name runtime-dir launch
                      (card "/dev/dri/card0") connector crtc-id (seat-name "seat0")
+                     renderer gl
                      (stats-interval (stats-interval-from-environment)))
   "Start tinywl on a VT: a seat, the card it hands out, and a compositor on it.
 
@@ -567,7 +575,13 @@ The compositor renders through the output's frame hooks (CF.BACKEND.VT): the
 preparer answers a target over the scanout buffer, the presenter flips it and waits
 for vblank.  A seat enable after a VT switch asks for a frame, because the screen
 came back blank and the compositor has to say what is on it again."
-  (let* ((seat (handler-case (seat:open-session :name seat-name)
+  (let* ((renderer (or renderer
+                         (when gl
+                           ;; Open the GPU before the screen, so a machine with no
+                           ;; usable EGL says so instead of taking the VT and then
+                           ;; having nothing to draw with.
+                           (cf.render.gles2:make-gles2-renderer))))
+         (seat (handler-case (seat:open-session :name seat-name)
                  (seat:session-error (condition)
                    ;; The one failure a person will hit first, and the one whose
                    ;; errno means nothing on its own: libseat answers with the last
@@ -584,7 +598,8 @@ compositor that already owns the screen"
     (handler-case
         (progn
           (setf output (vt:open-vt-output seat :path card :connector connector
-                                                    :crtc-id crtc-id))
+                                                    :crtc-id crtc-id
+                                                    :renderer renderer))
           ;; A seat that opened but is not enabled yet is a seat with no card, and a
           ;; compositor built from a zero-size output is a 1x1 screen.  Say so.
           (unless (vt:vt-output-enabled-p output)
@@ -606,7 +621,8 @@ needs a seat that is usable now, which is what dispatch inside OPEN-SESSION is f
                                ;; impression; --display still names any socket wanted.
                                :display-name (or display-name "tinywl-1")
                                :runtime-dir (or runtime-dir
-                                                (uiop:getenv "XDG_RUNTIME_DIR"))))
+                                                (uiop:getenv "XDG_RUNTIME_DIR"))
+                               :renderer (or renderer (cf.render:reference-renderer))))
             (multiple-value-bind (preparer presenter)
                 (vt:make-vt-frame-hooks output :frame-log frame-log)
               (setf (headless:compositor-frame-preparer tinywl) preparer
