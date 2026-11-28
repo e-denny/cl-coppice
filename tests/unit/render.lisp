@@ -25,7 +25,8 @@
   (:local-nicknames (#:scene #:cf.scene)
                     (#:srv #:wayland.server)
                     (#:render #:cf.render)
-                    (#:pix #:cf.render.pixman))
+                    (#:pix #:cf.render.pixman)
+                    (#:gles2 #:cf.render.gles2))
   (:documentation "Tests for the renderer's regions, transforms, scale and damage."))
 
 (in-package #:wayland.test.render)
@@ -37,6 +38,13 @@
 ;;; ---------------------------------------------------------------------------
 
 (defvar *directory-counter* 0)
+
+(defun word-at (octets index)
+  "The little-endian 32-bit word starting at byte INDEX of OCTETS."
+  (logior (aref octets index)
+          (ash (aref octets (+ index 1)) 8)
+          (ash (aref octets (+ index 2)) 16)
+          (ash (aref octets (+ index 3)) 24)))
 
 (defun make-test-directory ()
   (let ((path (format nil "/tmp/cl-wayland-render-test-~D-~D/"
@@ -698,3 +706,78 @@ tests can read."
   (ok (equal '(0 -1 4 1 0 0 0 0 1)
              (render:transform-matrix 4 4 4 4 1))
       "and the same 90-degree matrix the pixman renderer applies"))
+
+;;; ---------------------------------------------------------------------------
+;;; The GPU renderer's geometry, without a GPU
+;;; ---------------------------------------------------------------------------
+;;
+;; The drawing half of cf.render.gles2 needs a driver, and the gate's clause 27 is
+;; where its pixels are compared against pixman's.  What a driver cannot answer is
+;; whether the numbers fed to it are the right numbers: clip space, texture
+;; coordinates through the seam's transform table, scissor rectangles in GL's
+;; bottom-up space, and a readback that has to be reversed and byte-swapped to mean
+;; the same thing the pixman renderer's octets mean.  Those are pure functions, so
+;; they are tested here, on a machine with no GPU at all.
+
+(deftest a-device-rectangle-becomes-clip-space-corners-with-y-up
+  (let ((positions (gles2:quad-positions 10 20 10 10 100 100)))
+    (flet ((close-to (expected)   ; single floats, so compare within rounding
+             (loop for i below 8
+                   always (< (abs (- (aref positions i) (aref expected i))) 1e-5))))
+      (ok (close-to #(-0.8 0.6 -0.6 0.6 -0.8 0.4 -0.6 0.4))
+          "x maps to -1..1 left to right, y maps to 1..-1 top down")))
+  (ok (equalp #(-1.0 1.0 1.0 1.0 -1.0 -1.0 1.0 -1.0)
+              (gles2:quad-positions 0 0 100 100 100 100))
+      "the whole target is the whole clip square, in triangle-strip order"))
+
+(deftest texture-coordinates-come-from-the-seams-transform-table
+  (ok (equalp #(0.0 0.0 1.0 0.0 0.0 1.0 1.0 1.0)
+              (gles2:quad-texcoords 8 8 8 8 0))
+      "an untransformed 1:1 draw uses the whole texture")
+  (ok (equalp #(1.0 0.0 1.0 1.0 0.0 0.0 0.0 1.0)
+              (gles2:quad-texcoords 8 8 8 8 1))
+      "90 counter-clockwise: the top-left corner reads the buffer's top-right")
+  (ok (equalp #(1.0 1.0 0.0 1.0 1.0 0.0 0.0 0.0)
+              (gles2:quad-texcoords 8 8 8 8 2))
+      "180: the first corner reads the buffer's last pixel")
+  (ok (equalp #(1.0 0.0 0.0 0.0 1.0 1.0 0.0 1.0)
+              (gles2:quad-texcoords 8 8 8 8 4))
+      "flipped: the x axis is the one that reverses"))
+
+(deftest a-clip-region-becomes-scissor-rectangles-bottom-up
+  (let ((region (render:make-region)))
+    (unwind-protect
+         (progn
+           (render:region-add region 10 40 20 20)     ; bottom half: inside
+           (render:region-add region 90 0 20 10)      ; off the right edge: clamped
+           (render:region-add region 200 200 5 5)     ; entirely outside: dropped
+           (ok (equal '((90 40 10 10) (10 0 20 10))
+                      (gles2:scissor-rects region 100 50))
+               "GL's y origin is the bottom row, and outside rectangles are gone")
+           (render:region-clear region)
+           (ok (null (gles2:scissor-rects region 100 50))
+               "an empty clip is no scissor rectangles at all, which means draw nothing"))
+      (render:destroy-region region))))
+
+(deftest a-readback-is-flipped-and-byte-swapped-to-mean-what-pixman-means
+  ;; GL returns rows bottom-up and bytes R,G,B,A; the compositor's octets are
+  ;; top-down 0xAARRGGBB words, which little-endian stores as B,G,R,A.
+  (cffi:with-foreign-object (pixels :unsigned-char 16)
+    ;; Two rows of two pixels: (1,2,3,4) and (5,6,7,8) in the top row,
+    ;; (9,10,11,12) and (13,14,15,16) in the bottom one -- as GL would hand them
+    ;; back, so the bottom row comes first in memory.
+    (loop for index below 16
+          do (setf (cffi:mem-aref pixels :unsigned-char index) (1+ index)))
+    (let ((octets (gles2:rgba-bytes-to-argb pixels 2 2)))
+      ;; GL's (R,G,B,A) = (9,10,11,12) is the compositor's 0xAARRGGBB = 0x0C090A0B.
+      (ok (= #x0C090A0B (word-at octets 0))
+          "the first output word is the top-left pixel, alpha from A, B and R swapped")
+      (ok (= #x100D0E0F (word-at octets 4))
+          "and the second is the top-right")
+      (ok (= #x04010203 (word-at octets 8))
+          "the row that GL sent first is the compositor's last: the bottom row")
+      (ok (= #x08050607 (word-at octets 12))
+          "and its last pixel")))
+  (ok (equal '(0.5019608 0.2509804 0.1254902 1.0)
+             (multiple-value-list (gles2:premultiplied-components #xFF804020)))
+      "a premultiplied colour keeps its channels where GL wants them: no division"))

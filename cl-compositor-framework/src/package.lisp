@@ -129,7 +129,24 @@ wl_shm buffers, which are read in place: no copy, no texture, no upload.")
                 #:renderer-name
                 #:renderer-description
                 #:render-target
-                #:target-renderer)
+                #:target-renderer
+                #:target-width
+                #:target-height
+                #:target-stride
+                #:make-render-target
+                #:destroy-target
+                #:target-octets-copy
+                #:target-set-clip
+                #:target-clear-clip
+                #:fill-target
+                #:fill-rect
+                #:composite-buffer
+                #:composite-bitmap
+                #:make-region
+                #:destroy-region
+                #:region-copy
+                #:region-rectangles
+                #:region-empty-p)
   (:documentation
    "The GPU renderer: EGL on the render node, GLES2 (D69).
 
@@ -159,7 +176,14 @@ needs, so libgbm's allocator buys nothing here and costs an API and a dependency
    #:gles2-renderer-dmabuf-import-modifiers-p
    #:gles2-renderer-dmabuf-formats
    #:fourcc-string
-   #:check-gles2-renderer))
+   #:check-gles2-renderer
+   ;; the pure geometry a golden comparison rests on, testable without a GPU
+   #:premultiplied-components
+   #:quad-positions
+   #:quad-texcoords
+   #:scissor-rects
+   #:rgba-bytes-to-argb
+   #:gles2-target-p))
 
 (defpackage #:cf.input
   (:use #:cl)
@@ -844,6 +868,7 @@ frame clock, and `read-pixels' for golden tests (docs/memory-and-rendering.md §
    #:compositor-frame-change
    #:compositor-client-damage
    #:compositor-draw-ms
+   #:compositor-renderer
    #:compositor-background-bounds
    #:compositor-partial-frame-count
    #:frame-pixel-device
@@ -1091,6 +1116,7 @@ that, so a compositor chooses it by binding START-SWITCHER.")
                 #:output-damage-bounds
                 #:compositor-frame-change
                 #:compositor-client-damage
+                #:compositor-renderer
                 #:compositor-draw-ms
                 #:compositor-background-bounds
                 #:compositor-partial-frame-count

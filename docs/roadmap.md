@@ -351,8 +351,10 @@ explicitly authorized step (it maps a window on the user's desktop).
 - [x] the renderer interface `cf.render`: renderer and target objects, drawing generics,
       shared transform geometry, regions (D69, 5a)
 - [x] a surfaceless EGL context and the driver's dma-buf formats/modifiers (`cf.render.gles2`, 5a)
-- [ ] GLES2 entry points through `eglGetProcAddress` (no libGLESv2 link); shaders
-- [ ] targets over imported dma-bufs; texture upload from shm; FBO targets; damage scissor
+- [x] GLES2 entry points from libGLESv2, EGL extensions through `eglGetProcAddress` (5b)
+- [x] two shader programs: a solid colour and a premultiplied texture with an opaque flag (5b)
+- [x] texture upload from shm; FBO targets; damage scissor as scissor rectangles (5b)
+- [ ] targets over imported dma-bufs (the scanout path, and linux-dmabuf clients)
 - [ ] atomic KMS: property enumeration, test/commit, rollback
 - [ ] planes: primary, cursor, overlay (cursor plane first)
 - [x] `EGL_EXT_image_dma_buf_import(_modifiers)` advertised and format/modifier lists queried (5a)
@@ -360,9 +362,10 @@ explicitly authorized step (it maps a window on the user's desktop).
       format/modifier feedback, fallback -- named for the import and not for the client,
       since a Vulkan client never asks for EGL (GTK 4.16 defaults GSK to Vulkan on Wayland,
       Qt 6 goes through QRhi; both present dmabufs)
-- [ ] `wl_shm` → texture cache with eviction
+- [ ] `wl_shm` → texture cache with eviction (every draw uploads today)
 - [ ] direct scanout for fullscreen single-surface frames
-- [ ] golden-image equivalence: pixman vs GL within tolerance
+- [x] equivalence: the same scene on both renderers, compared exactly -- six cases,
+      byte-identical (gate clause 27, D70)
 
 **Gate:** phase 4 session on the GL renderer with measured frame/CPU/GPU times; dmabuf
 clients render and fall back correctly -- one GL and one **Vulkan** (`vkcube` or a GTK 4

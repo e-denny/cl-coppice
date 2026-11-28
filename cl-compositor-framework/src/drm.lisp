@@ -1271,8 +1271,8 @@ Events for other CRTCs are skipped and stay on the device: they were never ours
 to consume.
 
 When USER-DATA is given, a completion for this CRTC that does not carry it is an
-*older* flip's, and satisfying this wait with it would be answering "the display
-has retired my frame" about a frame it has not shown yet.  DRM-PAGE-FLIP always
+*older* flip's, and satisfying this wait with it would be answering
+`the display has retired my frame' about a frame it has not shown yet.  DRM-PAGE-FLIP always
 gives it: the counter it stamps on each flip is the only thing that tells two
 completions for the same CRTC apart, and a caller that gets the wrong one flips
 the next frame into the buffer the display is still reading -- a tear."

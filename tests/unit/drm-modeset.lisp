@@ -1465,7 +1465,7 @@ a test whose two buffers alias cannot tell a stale frame from a fresh one."
 
 NEXT-BUFFER is read *before* the frame, because that is the buffer the frame draws
 into and flips; asking afterwards names the one still to come.  FRONT-INDEX is the
-scanout's own answer to "what is the display reading now", and it is the only
+scanout's own answer to `what is the display reading now', and it is the only
 check that a frame drawn into one buffer was not flipped over another."
   (let ((drawn (next-buffer output)))
     (cf:render-frame compositor)

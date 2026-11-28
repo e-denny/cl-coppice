@@ -1,52 +1,62 @@
 ;;;; SPDX-FileCopyrightText: 2026 Edgar Denny
 ;;;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;;;
-;;;; The GPU renderer: EGL, a context, and what that context can do (D69).
+;;;; The GPU renderer: EGL, GLES2, and the same scene pixman draws (D69, D70).
 ;;;;
-;;;; This is the first half of the GLES2 renderer and deliberately only half: it
-;;;; opens the driver, makes a context current, and asks the driver what it is and
-;;;; what it can import.  It draws nothing.  The next slice turns a target into a
-;;;; texture and a framebuffer and the scene's rectangles into draw calls; the
-;;;; slice after that gives the scanout path a dma-buf to render into.
+;;;; This is the second implementation of the renderer interface, and the whole
+;;;; point of the interface is that it is the *same* scene: `cf.scene` hands a
+;;;; target items and this file turns them into textures, quads and scissor
+;;;; rectangles.  Nothing above it knows which renderer it is talking to, which is
+;;;; why a golden-image comparison between the two is a loop rather than a second
+;;;; harness.
 ;;;;
-;;;; Two decisions are visible in the code below and worth stating where they are
-;;;; made.
+;;;; Two decisions are visible in the code below.
 ;;;;
 ;;;; **Surfaceless, not GBM.**  EGL_PLATFORM_GBM_KHR is the usual way to reach a
-;;;; GPU with no window, and it is what PLAN.md phase 5 says.  It is not what this
-;;;; does, because it is not needed: Mesa imports a linear dma-buf into a texture
-;;;; and renders into it through a framebuffer (measured on this machine: a
-;;;; 256x256 XRGB8888 dumb buffer, exported with PRIME_HANDLE_TO_FD, imported with
-;;;; EGL_EXT_image_dma_buf_import, cleared green through an FBO, and the colour
-;;;; read back out of the dumb buffer's own mapping), so libgbm's allocator is a
-;;;; dependency that buys nothing here -- and our scanout buffers are libdrm dumb
-;;;; buffers already.  One import mechanism then serves our own buffers and a
-;;;; client's linux-dmabuf buffers alike.
+;;;; GPU with no window, and it is what PLAN.md phase 5 originally said.  It is not
+;;;; what this does, because it is not needed: Mesa imports a *libdrm dumb buffer*
+;;;; -- the scanout buffer this stack already owns -- into a texture and renders into
+;;;; it through a framebuffer (measured: a 256x256 XRGB8888 dumb buffer, exported
+;;;; with PRIME_HANDLE_TO_FD, imported with EGL_EXT_image_dma_buf_import, cleared
+;;;; green through an FBO, the colour read back out of the dumb buffer's own
+;;;; mapping), so libgbm's allocator is a dependency that buys nothing here, and one
+;;;; import mechanism serves our buffers and a client's linux-dmabuf buffers alike.
+;;;; The targets this file creates for now are framebuffer objects over a texture of
+;;;; their own: no device, no card, no screen -- which is what a headless golden test
+;;;; needs.  Importing a dma-buf is the next slice and the same code path.
 ;;;;
 ;;;; **The libwayland in the image is the driver's, and it is not ours.**  Creating
 ;;;; any EGL context here makes Mesa dlopen libwayland-client.so even on the
 ;;;; surfaceless platform -- measured, five mappings, before we call anything
-;;;; Wayland-shaped.  So the purity rule (D1: no libwayland, no libwlroots) can
-;;;; only mean what it was written to mean: *our* code links and calls neither.
-;;;; D69 says so where the rule is stated, and scripts/purity-check.sh stays the
-;;;; check it was, on the image as built; the GL renderer's driver is declared
-;;;; there rather than hidden.
+;;;; Wayland-shaped.  So the purity rule (D1: no libwayland, no libwlroots) can only
+;;;; mean what it was written to mean: *our* code links and calls neither.  D69 says
+;;;; so where the rule is stated, and scripts/purity-check.sh stays the check it was.
 
 (in-package #:cl-user)
 
 (in-package #:cf.render.gles2)
 
 ;;; ---------------------------------------------------------------------------
-;;; The library
+;;; The libraries
 ;;; ---------------------------------------------------------------------------
 ;;
-;; libEGL is a driver API, which is what D4 allows CFFI for.  It is loaded on
-;; demand rather than at load time: a machine with no GPU must be able to run the
-;; reference renderer without libEGL installed at all, and the framework must not
-;; turn into "needs a GPU to start".
+;; libEGL and libGLESv2 are driver APIs, which is what D4 allows CFFI for.  Both are
+;; loaded on demand rather than at load time: a machine with no GPU must be able to
+;; run the reference renderer, and the framework must not turn into "needs a GPU to
+;; start".
+;;
+;; The GL entry points are taken from libGLESv2 rather than through
+;; EGL-GET-PROC-ADDRESS even though both work with Mesa: the ES library is the one
+;; the loader points at the current context, it is what every GL binding links
+;; against, and a table of 40 hand-fetched pointers would be 40 chances to get a
+;; signature wrong for no gain.  The *EGL extensions* do go through
+;; EGL-GET-PROC-ADDRESS, because they are not exported by any library.
 
 (cffi:define-foreign-library libegl
   (:unix (:or "libEGL.so.1" "libEGL.so")))
+
+(cffi:define-foreign-library libglesv2
+  (:unix (:or "libGLESv2.so.2" "libGLESv2.so")))
 
 ;;; ---------------------------------------------------------------------------
 ;;; EGL, by hand
@@ -64,8 +74,6 @@
 (defconstant +egl-extensions+ #x3055)
 (defconstant +egl-success+ #x3000)
 (defconstant +egl-none+ #x3038)
-(defconstant +gl-version+ #x1F02)
-(defconstant +gl-renderer+ #x1F01)
 
 (defconstant +egl-no-config-khr+ (cffi:null-pointer)
   "EGL_NO_CONFIG_KHR: a context without a config, when the display allows it.
@@ -126,7 +134,282 @@ here so that a missing extension is a sentence."
   (:report (lambda (condition stream)
              (format stream "GLES2 renderer: ~A"
                      (or (gles2-error-detail condition) "failed"))))
-  (:documentation "The GPU renderer could not be opened; DETAIL is the reason."))
+  (:documentation "The GPU renderer could not be opened or used; DETAIL is the reason."))
+
+;;; ---------------------------------------------------------------------------
+;;; GLES2, by hand
+;;; ---------------------------------------------------------------------------
+;;
+;; Only what a compositor draws with: shaders, the two programs they make, textures,
+;; a framebuffer, a scissor and a readback.  No buffers, no vertex array objects (the
+;; ES2 specification lets a vertex attribute read client memory, and a compositor's
+;; quads are two arrays of eight floats), no extensions beyond the ones EGL already
+;; told us about.
+
+(defconstant +gl-false+ 0)
+(defconstant +gl-true+ 1)
+
+(defconstant +gl-no-error+ 0)
+(defconstant +gl-triangle-strip+ #x0005)
+(defconstant +gl-blend+ #x0BE2)
+(defconstant +gl-scissor-test+ #x0C11)
+(defconstant +gl-depth-test+ #x0B71)
+(defconstant +gl-color-buffer-bit+ #x00004000)
+(defconstant +gl-one+ 1)
+(defconstant +gl-one-minus-src-alpha+ #x0303)
+(defconstant +gl-texture-2d+ #x0DE1)
+(defconstant +gl-texture0+ #x84C0)
+(defconstant +gl-texture-min-filter+ #x2801)
+(defconstant +gl-texture-mag-filter+ #x2800)
+(defconstant +gl-texture-wrap-s+ #x2802)
+(defconstant +gl-texture-wrap-t+ #x2803)
+(defconstant +gl-clamp-to-edge+ #x812F)
+(defconstant +gl-nearest+ #x2600)
+(defconstant +gl-linear+ #x2601)
+(defconstant +gl-rgb+ #x1907)
+(defconstant +gl-rgba+ #x1908)
+(defconstant +gl-unsigned-byte+ #x1401)
+(defconstant +gl-float+ #x1406)
+(defconstant +gl-framebuffer+ #x8D40)
+(defconstant +gl-color-attachment0+ #x8CE0)
+(defconstant +gl-framebuffer-complete+ #x8CD5)
+(defconstant +gl-unpack-alignment+ #x0CF5)
+(defconstant +gl-pack-alignment+ #x0D05)
+(defconstant +gl-vertex-shader+ #x8B31)
+(defconstant +gl-fragment-shader+ #x8B30)
+(defconstant +gl-compile-status+ #x8B81)
+(defconstant +gl-link-status+ #x8B82)
+(defconstant +gl-info-log-length+ #x8B84)
+;; GL_STRING queries, for what the context says about itself.
+(defconstant +gl-version+ #x1F02)
+(defconstant +gl-renderer+ #x1F01)
+
+(cffi:defcfun ("glGetString" %gl-get-string) :pointer
+  (name :unsigned-int))
+
+(cffi:defcfun ("glGetError" %gl-get-error) :unsigned-int)
+
+(cffi:defcfun ("glCreateShader" %gl-create-shader) :unsigned-int
+  (type :unsigned-int))
+
+(cffi:defcfun ("glShaderSource" %gl-shader-source) :void
+  (shader :unsigned-int) (count :int) (string :pointer) (length :pointer))
+
+(cffi:defcfun ("glCompileShader" %gl-compile-shader) :void
+  (shader :unsigned-int))
+
+(cffi:defcfun ("glGetShaderiv" %gl-get-shader-iv) :void
+  (shader :unsigned-int) (pname :unsigned-int) (params :pointer))
+
+(cffi:defcfun ("glGetShaderInfoLog" %gl-get-shader-info-log) :void
+  (shader :unsigned-int) (buf-size :int) (length :pointer) (log :pointer))
+
+(cffi:defcfun ("glDeleteShader" %gl-delete-shader) :void
+  (shader :unsigned-int))
+
+(cffi:defcfun ("glCreateProgram" %gl-create-program) :unsigned-int)
+
+(cffi:defcfun ("glAttachShader" %gl-attach-shader) :void
+  (program :unsigned-int) (shader :unsigned-int))
+
+(cffi:defcfun ("glLinkProgram" %gl-link-program) :void
+  (program :unsigned-int))
+
+(cffi:defcfun ("glGetProgramiv" %gl-get-program-iv) :void
+  (program :unsigned-int) (pname :unsigned-int) (params :pointer))
+
+(cffi:defcfun ("glGetProgramInfoLog" %gl-get-program-info-log) :void
+  (program :unsigned-int) (buf-size :int) (length :pointer) (log :pointer))
+
+(cffi:defcfun ("glDeleteProgram" %gl-delete-program) :void
+  (program :unsigned-int))
+
+(cffi:defcfun ("glUseProgram" %gl-use-program) :void
+  (program :unsigned-int))
+
+(cffi:defcfun ("glGetAttribLocation" %gl-get-attrib-location) :int
+  (program :unsigned-int) (name :string))
+
+(cffi:defcfun ("glGetUniformLocation" %gl-get-uniform-location) :int
+  (program :unsigned-int) (name :string))
+
+(cffi:defcfun ("glUniform1i" %gl-uniform-1i) :void
+  (location :int) (value :int))
+
+(cffi:defcfun ("glUniform4f" %gl-uniform-4f) :void
+  (location :int) (x :float) (y :float) (z :float) (w :float))
+
+(cffi:defcfun ("glEnableVertexAttribArray" %gl-enable-vertex-attrib-array) :void
+  (index :unsigned-int))
+
+(cffi:defcfun ("glVertexAttribPointer" %gl-vertex-attrib-pointer) :void
+  (index :unsigned-int) (size :int) (type :unsigned-int) (normalized :unsigned-char)
+  (stride :int) (pointer :pointer))
+
+(cffi:defcfun ("glGenTextures" %gl-gen-textures) :void
+  (count :int) (textures :pointer))
+
+(cffi:defcfun ("glBindTexture" %gl-bind-texture) :void
+  (target :unsigned-int) (texture :unsigned-int))
+
+(cffi:defcfun ("glDeleteTextures" %gl-delete-textures) :void
+  (count :int) (textures :pointer))
+
+(cffi:defcfun ("glTexImage2D" %gl-tex-image-2d) :void
+  (target :unsigned-int) (level :int) (internal-format :int)
+  (width :int) (height :int) (border :int)
+  (format :unsigned-int) (type :unsigned-int) (pixels :pointer))
+
+(cffi:defcfun ("glTexParameteri" %gl-tex-parameter-i) :void
+  (target :unsigned-int) (pname :unsigned-int) (param :int))
+
+(cffi:defcfun ("glGenFramebuffers" %gl-gen-framebuffers) :void
+  (count :int) (framebuffers :pointer))
+
+(cffi:defcfun ("glBindFramebuffer" %gl-bind-framebuffer) :void
+  (target :unsigned-int) (framebuffer :unsigned-int))
+
+(cffi:defcfun ("glFramebufferTexture2D" %gl-framebuffer-texture-2d) :void
+  (target :unsigned-int) (attachment :unsigned-int) (texture-target :unsigned-int)
+  (texture :unsigned-int) (level :int))
+
+(cffi:defcfun ("glDeleteFramebuffers" %gl-delete-framebuffers) :void
+  (count :int) (framebuffers :pointer))
+
+(cffi:defcfun ("glCheckFramebufferStatus" %gl-check-framebuffer-status) :unsigned-int
+  (target :unsigned-int))
+
+(cffi:defcfun ("glViewport" %gl-viewport) :void
+  (x :int) (y :int) (width :int) (height :int))
+
+(cffi:defcfun ("glScissor" %gl-scissor) :void
+  (x :int) (y :int) (width :int) (height :int))
+
+(cffi:defcfun ("glEnable" %gl-enable) :void (capability :unsigned-int))
+(cffi:defcfun ("glDisable" %gl-disable) :void (capability :unsigned-int))
+
+(cffi:defcfun ("glClear" %gl-clear) :void (mask :unsigned-int))
+
+(cffi:defcfun ("glClearColor" %gl-clear-color) :void
+  (red :float) (green :float) (blue :float) (alpha :float))
+
+(cffi:defcfun ("glDrawArrays" %gl-draw-arrays) :void
+  (mode :unsigned-int) (first :int) (count :int))
+
+(cffi:defcfun ("glReadPixels" %gl-read-pixels) :void
+  (x :int) (y :int) (width :int) (height :int)
+  (format :unsigned-int) (type :unsigned-int) (pixels :pointer))
+
+(cffi:defcfun ("glPixelStorei" %gl-pixel-store-i) :void
+  (pname :unsigned-int) (param :int))
+
+(cffi:defcfun ("glBlendFunc" %gl-blend-func) :void
+  (source :unsigned-int) (destination :unsigned-int))
+
+(cffi:defcfun ("glFinish" %gl-finish) :void)
+(cffi:defcfun ("glFlush" %gl-flush) :void)
+
+;;; ---------------------------------------------------------------------------
+;;; Geometry: the same answers the pixman renderer gives, in another vocabulary
+;;; ---------------------------------------------------------------------------
+;;
+;; These are the functions the golden comparison rests on, and they are pure: a
+;; rectangle in device pixels becomes four positions in clip space, a source
+;; rectangle becomes four texture coordinates through the seam's own transform
+;; matrix, a region becomes scissor rectangles.  A test can check all three without
+;; a GPU, which is the point of separating them from the drawing.
+
+(defun premultiplied-components (argb)
+  "ARGB as four floats in 0..1, in the order a premultiplied GL colour wants.
+
+The colour is already premultiplied (cf.render's contract), and GL's blending is
+configured for premultiplied source (ONE, ONE-MINUS-SRC-ALPHA), so no division
+happens here -- which is how a translucent rectangle comes out the same colour
+pixman's OVER produces."
+  (values (/ (ldb (byte 8 16) argb) 255.0)
+          (/ (ldb (byte 8 8) argb) 255.0)
+          (/ (ldb (byte 8 0) argb) 255.0)
+          (/ (ldb (byte 8 24) argb) 255.0)))
+
+(defun quad-positions (x y width height target-width target-height)
+  "Eight floats: the corners of a device rectangle in GL clip space, as a strip.
+
+GL's clip space has y up and the compositor's device space has y down, so the
+top-left corner is the *first* pair and its y is flipped here, once, instead of in
+every draw.  The order is a triangle strip: (x,y) (x+w,y) (x,y+h) (x+w,y+h)."
+  (let ((left (- (* 2.0 (/ x target-width)) 1.0))
+        (right (- (* 2.0 (/ (+ x width) target-width)) 1.0))
+        (top (- 1.0 (* 2.0 (/ y target-height))))
+        (bottom (- 1.0 (* 2.0 (/ (+ y height) target-height)))))
+    (vector left top right top left bottom right bottom)))
+
+(defun quad-texcoords (width height buffer-width buffer-height transform)
+  "Eight floats: texture coordinates for a WIDTH x HEIGHT destination rectangle.
+
+The source point for each corner comes from the seam's TRANSFORM-MATRIX -- the same
+nine numbers pixman is given -- divided by the buffer's size to become a texture
+coordinate in 0..1.  Sharing the matrix is what makes the eight transforms one table
+rather than two implementations that agree by inspection.
+
+A texture's row 0 is the buffer's first row, and the compositor's y axis is
+top-down, so v needs no flip; the flip a reader might expect is in the positions."
+  (let ((matrix (cf.render:transform-matrix buffer-width buffer-height width height transform)))
+    (destructuring-bind (a b tx c d ty &rest _) matrix
+      (declare (ignore _))
+      (flet ((source (dx dy)
+               ;; COERCE, not just divide: an exact division of two integers is an
+               ;; integer in Lisp, and a texture coordinate of 0 is not a float.
+               (let ((sx (coerce (+ (* a dx) (* b dy) tx) 'single-float))
+                     (sy (coerce (+ (* c dx) (* d dy) ty) 'single-float)))
+                 (values (/ sx (coerce buffer-width 'single-float))
+                         (/ sy (coerce buffer-height 'single-float))))))
+        (multiple-value-bind (u0 v0) (source 0 0)
+          (multiple-value-bind (u1 v1) (source width 0)
+            (multiple-value-bind (u2 v2) (source 0 height)
+              (multiple-value-bind (u3 v3) (source width height)
+                (vector u0 v0 u1 v1 u2 v2 u3 v3)))))))))
+
+(defun scissor-rects (region target-width target-height)
+  "REGION as (X Y WIDTH HEIGHT) rectangles clamped to the target, GL's y flipped.
+
+An empty clip answers an empty list, and the caller draws nothing: that is the same
+answer pixman gives for an empty clip region, and the scene depends on it."
+  (loop for (x y width height) in (region-rectangles region)
+        for x1 = (max 0 x)
+        for y1 = (max 0 y)
+        for x2 = (min target-width (+ x width))
+        for y2 = (min target-height (+ y height))
+        when (and (< x1 x2) (< y1 y2))
+          collect (list x1 (- target-height y2) (- x2 x1) (- y2 y1))))
+
+;;; ---------------------------------------------------------------------------
+;;; Readback: GL's RGBA rows, bottom-up, to the compositor's ARGB words, top-down
+;;; ---------------------------------------------------------------------------
+;;
+;; A pixman target's pixels *are* the frame: a wl_shm mapping or a dumb buffer in
+;; ARGB8888, premultiplied, little-endian, row 0 at the top.  A framebuffer object's
+;; pixels are not addressable at all, so readback is glReadPixels -- which returns
+;; bytes R,G,B,A per pixel and starts at the *bottom* row.  Two transformations
+;; happen here, and both are the kind of detail that silently inverts an image: the
+;; rows are reversed and the R and B bytes are swapped, so the result has the same
+;; meaning as TARGET-OCTETS-COPY on the other renderer.
+
+(defun rgba-bytes-to-argb (pointer width height)
+  "Read WIDTH x HEIGHT RGBA bytes at POINTER as premultiplied ARGB words, top-down."
+  (let* ((stride (* width 4))
+         (octets (make-array (* stride height) :element-type '(unsigned-byte 8))))
+    (dotimes (row height)
+      ;; GL's row 0 is the bottom; the compositor's row 0 is the top.
+      (let ((source-row (- height 1 row))
+            (destination (* row stride)))
+        (dotimes (column width)
+          (let ((source (+ (* source-row stride) (* column 4)))
+                (target (+ destination (* column 4))))
+            (setf (aref octets target) (cffi:mem-aref pointer :unsigned-char (+ source 2))
+                  (aref octets (+ target 1)) (cffi:mem-aref pointer :unsigned-char (+ source 1))
+                  (aref octets (+ target 2)) (cffi:mem-aref pointer :unsigned-char source)
+                  (aref octets (+ target 3)) (cffi:mem-aref pointer :unsigned-char (+ source 3)))))))
+    octets))
 
 ;;; ---------------------------------------------------------------------------
 ;;; dma-buf formats
@@ -175,8 +458,7 @@ is a format whose first 64 are as good as any: the list is a capability, not a
 contract, and a modifier we do not say we can import makes a client fall back --
 which is the safe direction.  One call with real arrays rather than two calls with
 NULL, because a NULL array plus a count pointer is not accepted by every version of
-this extension and a segfault is a poor way to learn that."
-  )
+this extension and a segfault is a poor way to learn that.")
 
 (defun query-dmabuf-modifiers (modifiers-fn display format)
   "The modifiers FORMAT can be imported with, as a list of integers."
@@ -191,8 +473,116 @@ this extension and a segfault is a poor way to learn that."
           collect (cffi:mem-aref array :uint64 index))))
 
 ;;; ---------------------------------------------------------------------------
-;;; The renderer
+;;; Programs
 ;;; ---------------------------------------------------------------------------
+;;
+;; Two programs, because the two shapes of drawing are "a solid rectangle" (a
+;; background, a border) and "an image" (a client's buffer, the cursor).  GLSL ES
+;; 1.00: the shaders are the smallest thing that can express a premultiplied
+;; texture drawn through a texture-coordinate transform, and a colour that is
+;; already premultiplied.
+
+(defparameter *vertex-shader* "
+attribute vec2 position;
+attribute vec2 texcoord;
+varying vec2 v_texcoord;
+void main() {
+    v_texcoord = texcoord;
+    gl_Position = vec4(position, 0.0, 1.0);
+}
+")
+
+(defparameter *texture-fragment-shader* "
+precision mediump float;
+varying vec2 v_texcoord;
+uniform sampler2D texture_sampler;
+uniform int opaque_source;
+void main() {
+    vec4 colour = texture2D(texture_sampler, v_texcoord);
+    // An XRGB8888 buffer's fourth byte is undefined, so it is uploaded as RGBA like
+    // everything else -- GLES2 has no UNPACK_ROW_LENGTH, and the stride is four bytes
+    // whatever the format says -- and its alpha is forced to 1 here instead.
+    gl_FragColor = opaque_source == 1 ? vec4(colour.rgb, 1.0) : colour;
+}
+")
+
+(defparameter *solid-fragment-shader* "
+precision mediump float;
+uniform vec4 colour;
+void main() {
+    gl_FragColor = colour;
+}
+")
+
+(defstruct (program (:constructor %make-program))
+  (id 0 :type (unsigned-byte 32))
+  (position -1 :type fixnum)
+  (texcoord -1 :type fixnum)
+  (texture-sampler -1 :type fixnum)
+  (opaque-source -1 :type fixnum)
+  (colour -1 :type fixnum))
+
+(defun compile-shader (type source what)
+  "Compile one shader; signal GLES2-ERROR with the driver's own log if it fails."
+  (let ((shader (%gl-create-shader type)))
+    (cffi:with-foreign-string (text source)
+      (cffi:with-foreign-object (pointer :pointer)
+        (setf (cffi:mem-ref pointer :pointer) text)
+        (%gl-shader-source shader 1 pointer (cffi:null-pointer))))
+    (%gl-compile-shader shader)
+    (cffi:with-foreign-object (status :int)
+      (%gl-get-shader-iv shader +gl-compile-status+ status)
+      (unless (= +gl-true+ (cffi:mem-ref status :int))
+        (let ((log (shader-info-log shader)))
+          (%gl-delete-shader shader)
+          (error 'gles2-error
+                 :detail (format nil "~A shader did not compile: ~A" what log)))))
+    shader))
+
+(defun shader-info-log (shader)
+  (cffi:with-foreign-object (length :int)
+    (%gl-get-shader-info-log shader 0 length (cffi:null-pointer))
+    (let ((size (max 1 (1+ (cffi:mem-ref length :int)))))
+      (cffi:with-foreign-object (buffer :char size)
+        (%gl-get-shader-info-log shader size (cffi:null-pointer) buffer)
+        (cffi:foreign-string-to-lisp buffer)))))
+
+(defun program-info-log (program)
+  (cffi:with-foreign-object (length :int)
+    (%gl-get-program-info-log program 0 length (cffi:null-pointer))
+    (let ((size (max 1 (1+ (cffi:mem-ref length :int)))))
+      (cffi:with-foreign-object (buffer :char size)
+        (%gl-get-program-info-log program size (cffi:null-pointer) buffer)
+        (cffi:foreign-string-to-lisp buffer)))))
+
+(defun make-program (fragment-source what &key textured)
+  "Link the vertex shader with FRAGMENT-SOURCE and look up its variables."
+  (let ((vertex (compile-shader +gl-vertex-shader+ *vertex-shader* what))
+        (fragment (compile-shader +gl-fragment-shader+ fragment-source what))
+        (program (%gl-create-program)))
+    (unwind-protect
+         (progn
+           (%gl-attach-shader program vertex)
+           (%gl-attach-shader program fragment)
+           (%gl-link-program program)
+           (cffi:with-foreign-object (status :int)
+             (%gl-get-program-iv program +gl-link-status+ status)
+             (unless (= +gl-true+ (cffi:mem-ref status :int))
+               (error 'gles2-error
+                      :detail (format nil "~A program did not link: ~A" what
+                                      (program-info-log program)))))
+           (let ((result (%make-program :id program
+                                        :position (%gl-get-attrib-location program "position"))))
+             (if textured
+                 (setf (program-texcoord result) (%gl-get-attrib-location program "texcoord")
+                       (program-texture-sampler result)
+                       (%gl-get-uniform-location program "texture_sampler")
+                       (program-opaque-source result)
+                       (%gl-get-uniform-location program "opaque_source"))
+                 (setf (program-colour result) (%gl-get-uniform-location program "colour")))
+             result))
+      (%gl-delete-shader vertex)
+      (%gl-delete-shader fragment))))
 
 (defclass gles2-renderer (renderer)
   ((display :initarg :display :reader gles2-renderer-display)
@@ -202,14 +592,320 @@ this extension and a segfault is a poor way to learn that."
    (egl-extensions :initarg :egl-extensions :reader gles2-renderer-egl-extensions)
    (gl-version :initarg :gl-version :reader gles2-renderer-gl-version)
    (gl-renderer :initarg :gl-renderer :reader gles2-renderer-gl-renderer)
-   (dmabuf-formats :initarg :dmabuf-formats :reader gles2-renderer-dmabuf-formats))
+   (dmabuf-formats :initarg :dmabuf-formats :reader gles2-renderer-dmabuf-formats)
+   (solid-program :initarg :solid-program :reader renderer-solid-program)
+   (texture-program :initarg :texture-program :reader renderer-texture-program)
+   (scratch-texture :initform 0 :accessor renderer-scratch-texture))
   (:documentation
-   "A GLES2 context on the machine's GPU, with the driver's dma-buf capabilities.
+   "A GLES2 context on the machine's GPU, with its shader programs and capabilities.
 
-DISPLAY and CONTEXT are EGL objects and are freed by CLOSE-GLES2-RENDERER; nothing
-else holds a device resource.  The capability slots are what the driver said at
-open time: they do not change while the context lives, and asking them once is why
-a client's format feedback can be answered without a round trip."))
+DISPLAY, CONTEXT and the programs are freed by CLOSE-GLES2-RENDERER; a target holds
+its own framebuffer and texture and is freed by DESTROY-TARGET.  The capability
+slots are what the driver said at open time: they do not change while the context
+lives, and asking them once is why a client's format feedback can be answered
+without a round trip."))
+
+;;; ---------------------------------------------------------------------------
+;;; Targets
+;;; ---------------------------------------------------------------------------
+;;
+;; A target is a framebuffer object with a colour texture: the GPU's answer to a
+;; pixman image over memory.  The size and stride are the seam's (RENDER-TARGET);
+;; what is GL's is the framebuffer, the texture and the clip's region.
+;;
+;; The clip is *copied* into the target even though the scene sets it immediately
+;; before drawing: the seam promises that a renderer copies it, pixman does, and a
+;; renderer that kept the caller's region would be a use-after-free waiting for a
+;; frame boundary.
+
+(defun gles2-target-p (object)
+  "True when OBJECT is a target this renderer made."
+  (typep object 'gles2-target))
+
+(defclass gles2-target (render-target)
+  ((framebuffer :initform 0 :accessor target-framebuffer)
+   (texture :initform 0 :accessor target-texture)
+   (clip :initform nil :accessor target-clip)
+   (clipped-p :initform nil :accessor target-clipped-p))
+  (:documentation
+   "A framebuffer object with an RGBA8 colour texture, plus a copied clip region.
+
+For now the target owns its texture, which is what a headless comparison needs: no
+device, no card, no screen.  A target *over* a dma-buf -- our scanout buffer or a
+client's linux-dmabuf buffer -- is the next slice, and it differs only in how the
+texture is created."))
+
+(defun bind-target (target)
+  "Make TARGET the draw destination and set the viewport to its whole size."
+  (%gl-bind-framebuffer +gl-framebuffer+ (target-framebuffer target))
+  (%gl-viewport 0 0 (target-width target) (target-height target))
+  target)
+
+(defmethod make-render-target ((renderer gles2-renderer) width height)
+  "A cleared WIDTH x HEIGHT target: a texture, a framebuffer, and a completeness check."
+  (let ((target (make-instance 'gles2-target
+                               :renderer renderer
+                               :width width :height height :stride (* width 4))))
+    (cffi:with-foreign-object (ids :unsigned-int 1)
+      (%gl-gen-textures 1 ids)
+      (setf (target-texture target) (cffi:mem-aref ids :unsigned-int 0)))
+    (%gl-bind-texture +gl-texture-2d+ (target-texture target))
+    (%gl-tex-parameter-i +gl-texture-2d+ +gl-texture-min-filter+ +gl-nearest+)
+    (%gl-tex-parameter-i +gl-texture-2d+ +gl-texture-mag-filter+ +gl-nearest+)
+    (%gl-tex-parameter-i +gl-texture-2d+ +gl-texture-wrap-s+ +gl-clamp-to-edge+)
+    (%gl-tex-parameter-i +gl-texture-2d+ +gl-texture-wrap-t+ +gl-clamp-to-edge+)
+    ;; RGBA8: GLES2 has no sized internal format, and GL_RGBA with unsigned bytes is
+    ;; what every driver implements as RGBA8.
+    (%gl-tex-image-2d +gl-texture-2d+ 0 +gl-rgba+ width height 0
+                      +gl-rgba+ +gl-unsigned-byte+ (cffi:null-pointer))
+    (cffi:with-foreign-object (ids :unsigned-int 1)
+      (%gl-gen-framebuffers 1 ids)
+      (setf (target-framebuffer target) (cffi:mem-aref ids :unsigned-int 0)))
+    (%gl-bind-framebuffer +gl-framebuffer+ (target-framebuffer target))
+    (%gl-framebuffer-texture-2d +gl-framebuffer+ +gl-color-attachment0+
+                                +gl-texture-2d+ (target-texture target) 0)
+    (unless (= +gl-framebuffer-complete+
+               (%gl-check-framebuffer-status +gl-framebuffer+))
+      (destroy-target target)
+      (error 'gles2-error
+             :detail (format nil "framebuffer ~Dx~D is not complete" width height)))
+    (bind-target target)
+    (%gl-clear-color 0.0 0.0 0.0 0.0)
+    (%gl-clear +gl-color-buffer-bit+)
+    (when (plusp (%gl-get-error))
+      (destroy-target target)
+      (error 'gles2-error :detail "a GL error was raised creating a target"))
+    target))
+
+(defmethod destroy-target ((target gles2-target))
+  (unless (zerop (target-framebuffer target))
+    (cffi:with-foreign-object (ids :unsigned-int 1)
+      (setf (cffi:mem-aref ids :unsigned-int 0) (target-framebuffer target))
+      (%gl-delete-framebuffers 1 ids))
+    (setf (target-framebuffer target) 0))
+  (unless (zerop (target-texture target))
+    (cffi:with-foreign-object (ids :unsigned-int 1)
+      (setf (cffi:mem-aref ids :unsigned-int 0) (target-texture target))
+      (%gl-delete-textures 1 ids))
+    (setf (target-texture target) 0))
+  (when (target-clip target)
+    (destroy-region (target-clip target))
+    (setf (target-clip target) nil))
+  nil)
+
+(defmethod target-octets-copy ((target gles2-target))
+  "The target's pixels as premultiplied ARGB words, top-down -- a GL readback.
+
+Synchronous by construction (glReadPixels is), which is exactly right for a test and
+exactly wrong for a frame: the render path never calls this."
+  (let ((width (target-width target))
+        (height (target-height target)))
+    (bind-target target)
+    (%gl-pixel-store-i +gl-pack-alignment+ 1)
+    (cffi:with-foreign-object (pixels :unsigned-char (* width height 4))
+      (%gl-read-pixels 0 0 width height +gl-rgba+ +gl-unsigned-byte+ pixels)
+      (rgba-bytes-to-argb pixels width height))))
+
+(defmethod target-set-clip ((target gles2-target) region)
+  "Copy REGION as the clip; NIL means everywhere.
+
+The copy matters: the scene reuses its clip regions frame after frame, and the seam
+promises a renderer copies.  pixman copies inside pixman_image_set_clip_region32;
+this copies into a region the target owns."
+  (cond
+    (region
+     (let ((copy (or (target-clip target) (setf (target-clip target) (make-region)))))
+       (region-copy copy region)
+       (setf (target-clipped-p target) t)))
+    (t
+     (setf (target-clipped-p target) nil)))
+  target)
+
+(defmethod target-clear-clip ((target gles2-target))
+  (setf (target-clipped-p target) nil)
+  target)
+
+(defun clip-rects (target)
+  "TARGET's clip as scissor rectangles; the whole target when nothing is clipped."
+  (if (target-clipped-p target)
+      (scissor-rects (target-clip target) (target-width target) (target-height target))
+      (list (list 0 0 (target-width target) (target-height target)))))
+
+(defun call-with-clip (target function)
+  "Call FUNCTION once per scissor rectangle; draw nothing at all when the clip is empty.
+
+pixman's clip is a region and GL's scissor is one rectangle, so a clip that is not a
+single rectangle becomes one draw per rectangle -- which is also what a compositor
+wants, since the rectangles are damage boxes.  Inside FUNCTION the scissor test is
+on, so no draw can escape its clip."
+  (let ((rects (clip-rects target)))
+    (when rects
+      (%gl-enable +gl-scissor-test+)
+      (unwind-protect
+           (dolist (rect rects)
+             (destructuring-bind (x y width height) rect
+               (%gl-scissor x y width height)
+               (funcall function)))
+        (%gl-disable +gl-scissor-test+)
+        ;; Leave no scissor behind: the next draw may be a clear, which honours it.
+        (%gl-scissor 0 0 (target-width target) (target-height target))))
+    target))
+
+(defun draw-quad (program positions texcoords)
+  "Draw one triangle strip from two arrays of eight floats, for PROGRAM."
+  (cffi:with-foreign-object (position-array :float 8)
+    (loop for index below 8
+          do (setf (cffi:mem-aref position-array :float index) (aref positions index)))
+    (cffi:with-foreign-object (texcoord-array :float 8)
+      (loop for index below 8
+            do (setf (cffi:mem-aref texcoord-array :float index)
+                     (if texcoords (aref texcoords index) 0.0)))
+      (when (>= (program-position program) 0)
+        (%gl-vertex-attrib-pointer (program-position program)
+                                   2 +gl-float+ +gl-false+ 0 position-array)
+        (%gl-enable-vertex-attrib-array (program-position program)))
+      (when (and texcoords (>= (program-texcoord program) 0))
+        (%gl-vertex-attrib-pointer (program-texcoord program)
+                                   2 +gl-float+ +gl-false+ 0 texcoord-array)
+        (%gl-enable-vertex-attrib-array (program-texcoord program)))
+      (%gl-draw-arrays +gl-triangle-strip+ 0 4))))
+
+(defun draw-solid (renderer target x y width height argb)
+  "A premultiplied solid rectangle, blended OVER what is beneath it."
+  (let ((program (renderer-solid-program renderer)))
+    (%gl-use-program (program-id program))
+    (multiple-value-bind (red green blue alpha) (premultiplied-components argb)
+      (%gl-uniform-4f (program-colour program) red green blue alpha))
+    (%gl-enable +gl-blend+)
+    (%gl-blend-func +gl-one+ +gl-one-minus-src-alpha+)
+    (unwind-protect
+         (draw-quad program
+                    (quad-positions x y width height
+                                    (target-width target) (target-height target))
+                    nil)
+      (%gl-disable +gl-blend+))))
+
+(defun draw-texture (renderer target texture x y width height
+                     buffer-width buffer-height transform filter opaque)
+  "Draw TEXTURE into a device rectangle through the seam's transform matrix."
+  (%gl-bind-texture +gl-texture-2d+ texture)
+  (%gl-tex-parameter-i +gl-texture-2d+ +gl-texture-min-filter+
+                       (if (eq filter :nearest) +gl-nearest+ +gl-linear+))
+  (%gl-tex-parameter-i +gl-texture-2d+ +gl-texture-mag-filter+
+                       (if (eq filter :nearest) +gl-nearest+ +gl-linear+))
+  (let ((program (renderer-texture-program renderer)))
+    (%gl-use-program (program-id program))
+    (when (>= (program-texture-sampler program) 0)
+      (%gl-uniform-1i (program-texture-sampler program) 0))
+    (when (>= (program-opaque-source program) 0)
+      (%gl-uniform-1i (program-opaque-source program) (if opaque 1 0)))
+    (draw-quad program
+               (quad-positions x y width height
+                               (target-width target) (target-height target))
+               (quad-texcoords width height buffer-width buffer-height transform))))
+
+(defun upload-scratch (renderer pointer width height)
+  "Upload POINTER into the renderer's scratch texture, replacing what it held.
+
+One texture reused for every source, re-uploaded per draw: correct, and the obvious
+place for the next slice's cache -- a texture per buffer, invalidated by the buffer's
+own damage.  A frame that draws ten windows uploads ten times today, which at 4K is
+the cost the cache will remove."
+  (%gl-bind-texture +gl-texture-2d+ (renderer-scratch-texture renderer))
+  (%gl-pixel-store-i +gl-unpack-alignment+ 1)
+  (%gl-tex-image-2d +gl-texture-2d+ 0 +gl-rgba+ width height 0
+                    +gl-rgba+ +gl-unsigned-byte+ pointer))
+
+;;; ---------------------------------------------------------------------------
+;;; Drawing
+;;; ---------------------------------------------------------------------------
+
+(defmethod fill-target ((target gles2-target) argb)
+  "Fill the target through its clip, with a premultiplied colour.
+
+A clear, not a quad: glClear honours the scissor rectangle, so the clipped case is
+the same call and the undamaged pixels are not written at all."
+  (bind-target target)
+  (multiple-value-bind (red green blue alpha) (premultiplied-components argb)
+    (call-with-clip
+     target
+     (lambda ()
+       (%gl-clear-color red green blue alpha)
+       (%gl-clear +gl-color-buffer-bit+))))
+  target)
+
+(defmethod fill-rect ((target gles2-target) x y width height argb)
+  "Fill a device rectangle, clamped to the target exactly as the pixman renderer clamps.
+
+Clamping is not redundant: a rectangle entirely outside must draw nothing, and on a
+scanout buffer the pixels past the edge are unmapped memory.  GL would clip it here,
+but the contract is the seam's and two renderers must answer it the same way."
+  (let ((x1 (max 0 x))
+        (y1 (max 0 y))
+        (x2 (min (target-width target) (+ x width)))
+        (y2 (min (target-height target) (+ y height))))
+    (when (and (< x1 x2) (< y1 y2))
+      (bind-target target)
+      (call-with-clip target
+                      (lambda ()
+                        (draw-solid (target-renderer target) target
+                                    x1 y1 (- x2 x1) (- y2 y1) argb)))))
+  target)
+
+(defmethod composite-buffer ((target gles2-target) buffer
+                             &key (x 0) (y 0) width height (transform 0) (filter :nearest))
+  "Draw a client's wl_shm buffer as a texture, in the rectangle the scene asks for."
+  (bind-target target)
+  (let* ((renderer (target-renderer target))
+         (buffer-width (wayland.server:shm-buffer-width buffer))
+         (buffer-height (wayland.server:shm-buffer-height buffer))
+         (display-width (or width buffer-width))
+         (display-height (or height buffer-height))
+         (opaque (eql (wayland.server:shm-buffer-format buffer) 1)))
+    (upload-scratch renderer (wayland.server:shm-buffer-pointer buffer)
+                    buffer-width buffer-height)
+    ;; wl_shm ARGB8888 is premultiplied bytes B,G,R,A, which is GL's RGBA; XRGB8888
+    ;; has an undefined fourth byte, so the shader forces its alpha to 1 (the shader
+    ;; does it because GLES2 cannot upload a 3-byte pixel from a 4-byte stride).
+    (if opaque
+        (%gl-disable +gl-blend+)
+        (progn (%gl-enable +gl-blend+)
+               (%gl-blend-func +gl-one+ +gl-one-minus-src-alpha+)))
+    (unwind-protect
+         (call-with-clip target
+                         (lambda ()
+                           (draw-texture renderer target
+                                         (renderer-scratch-texture renderer)
+                                         x y display-width display-height
+                                         buffer-width buffer-height transform filter opaque)))
+      (%gl-disable +gl-blend+)))
+  t)
+
+(defmethod composite-bitmap ((target gles2-target) octets width height
+                             &key (x 0) (y 0) dest-width dest-height)
+  "Draw premultiplied ARGB8888 OCTETS over the target, scaled when asked."
+  (when (and (plusp width) (plusp height))
+    (bind-target target)
+    (let* ((renderer (target-renderer target))
+           (draw-width (or dest-width width))
+           (draw-height (or dest-height height)))
+      (cffi:with-pointer-to-vector-data (pointer octets)
+        (upload-scratch renderer pointer width height))
+      (%gl-enable +gl-blend+)
+      (%gl-blend-func +gl-one+ +gl-one-minus-src-alpha+)
+      (unwind-protect
+           (call-with-clip target
+                           (lambda ()
+                             (draw-texture renderer target
+                                           (renderer-scratch-texture renderer)
+                                           x y draw-width draw-height
+                                           width height 0 :nearest nil)))
+        (%gl-disable +gl-blend+))))
+  t)
+
+;;; ---------------------------------------------------------------------------
+;;; The renderer
+;;; ---------------------------------------------------------------------------
 
 (defmethod print-object ((renderer gles2-renderer) stream)
   (print-unreadable-object (renderer stream :type t)
@@ -217,15 +913,17 @@ a client's format feedback can be answered without a round trip."))
             (gles2-renderer-gl-renderer renderer))))
 
 (defun load-egl ()
-  "Load libEGL, or signal GLES2-ERROR saying the machine has none.
+  "Load libEGL and libGLESv2, or signal GLES2-ERROR saying the machine has none.
 
 Loaded on demand rather than at load time: a machine with no GPU must be able to run
 the reference renderer, and a compositor that cannot start without a GPU is not the
 compositor this project is building."
-  (handler-case (cffi:load-foreign-library 'libegl)
+  (handler-case
+      (progn (cffi:load-foreign-library 'libegl)
+             (cffi:load-foreign-library 'libglesv2))
     (error (condition)
       (error 'gles2-error
-             :detail (format nil "libEGL could not be loaded: ~A" condition)))))
+             :detail (format nil "EGL/GLES could not be loaded: ~A" condition)))))
 
 (defun split-extensions (string)
   "STRING as a list of extension names; NIL for NIL or an empty string."
@@ -240,11 +938,19 @@ compositor this project is building."
           else
             do (return (nreverse extensions)))))
 
-(defun make-gles2-renderer (&key (client-version 2))
-  "Open the GPU and make a GLES2 (or CLIENT-VERSION) context current.
+(defun gl-string (name)
+  "A GL string for NAME (GL_VERSION, GL_RENDERER), or an empty string."
+  (let ((pointer (%gl-get-string name)))
+    (if (cffi:null-pointer-p pointer)
+        ""
+        (cffi:foreign-string-to-lisp pointer))))
 
-Signals GLES2-ERROR when the machine has no usable EGL, and says which step failed:
-a machine without libEGL is a fact about the machine, not a compositor bug."
+(defun make-gles2-renderer (&key (client-version 2))
+  "Open the GPU, make a GLES2 (or CLIENT-VERSION) context current, and compile the
+two programs a frame draws with.
+
+Signals GLES2-ERROR when the machine has no usable EGL, and says which step failed: a
+machine without libEGL is a fact about the machine, not a compositor bug."
   (load-egl)
   (let ((display (cffi:null-pointer))
         (context (cffi:null-pointer))
@@ -296,48 +1002,55 @@ a machine without libEGL is a fact about the machine, not a compositor bug."
                                   (split-extensions (%egl-query-string display +egl-extensions+))
                                   :gl-version (gl-string +gl-version+)
                                   :gl-renderer (gl-string +gl-renderer+)
-                                  :dmabuf-formats (query-dmabuf-formats display)))
+                                  :dmabuf-formats (query-dmabuf-formats display)
+                                  :solid-program (make-program *solid-fragment-shader*
+                                                               "solid" :textured nil)
+                                  :texture-program (make-program *texture-fragment-shader*
+                                                                 "texture" :textured t)))
+             ;; One texture reused as the source of every draw; the first one is
+             ;; allocated here so that a frame never pays for it.
+             (cffi:with-foreign-object (ids :unsigned-int 1)
+               (%gl-gen-textures 1 ids)
+               (setf (renderer-scratch-texture renderer)
+                     (cffi:mem-aref ids :unsigned-int 0)))
              renderer))
-      ;; A failure before the renderer exists leaves only what is below to free.
       (unless renderer
         (unless (cffi:null-pointer-p context)
           (%egl-destroy-context display context))
         (unless (cffi:null-pointer-p display)
           (%egl-terminate display))))))
 
-(defun gl-string (name)
-  "A GL string for NAME (GL_VERSION, GL_RENDERER), through eglGetProcAddress.
-
-The GL entry points are reached through EGL rather than by loading libGLESv2: the
-context that answers them is EGL's, and a second library load could be a second
-copy of the loader's state."
-  (let ((function (egl-proc "glGetString")))
-    (let ((pointer (cffi:foreign-funcall-pointer function ()
-                     :unsigned-int name :pointer)))
-      (if (cffi:null-pointer-p pointer)
-          ""
-          (cffi:foreign-string-to-lisp pointer)))))
-
 (defun close-gles2-renderer (renderer)
-  "Release the context and the display; a second call is a no-op."
+  "Release the programs, the scratch texture, the context and the display.
+
+A second call is a no-op, which is the promise a compositor restart needs."
   (let ((display (gles2-renderer-display renderer))
         (context (gles2-renderer-context renderer)))
-    (unless (or (cffi:null-pointer-p display) (cffi:null-pointer-p context))
+    (unless (cffi:null-pointer-p display)
       (%egl-make-current display (cffi:null-pointer) (cffi:null-pointer)
                          (cffi:null-pointer))
-      (%egl-destroy-context display context))
-    (unless (cffi:null-pointer-p display)
+      (dolist (program (remove nil (list (renderer-solid-program renderer)
+                                         (renderer-texture-program renderer))))
+        (%gl-delete-program (program-id program)))
+      (let ((scratch (renderer-scratch-texture renderer)))
+        (unless (zerop scratch)
+          (cffi:with-foreign-object (ids :unsigned-int 1)
+            (setf (cffi:mem-aref ids :unsigned-int 0) scratch)
+            (%gl-delete-textures 1 ids))
+          (setf (renderer-scratch-texture renderer) 0)))
+      (unless (cffi:null-pointer-p context)
+        (%egl-destroy-context display context))
       (%egl-terminate display))
     (setf (slot-value renderer 'display) (cffi:null-pointer)
-          (slot-value renderer 'context) (cffi:null-pointer)))
-  nil)
+          (slot-value renderer 'context) (cffi:null-pointer))
+    nil))
 
 ;;; ---------------------------------------------------------------------------
 ;;; What the renderer reports
 ;;; ---------------------------------------------------------------------------
 
 (defun gles2-renderer-dmabuf-import-p (renderer)
-  "True when the driver import dma-bufs at all (EGL_EXT_image_dma_buf_import)."
+  "True when the driver imports dma-bufs at all (EGL_EXT_image_dma_buf_import)."
   (member "EGL_EXT_image_dma_buf_import"
           (gles2-renderer-egl-extensions renderer) :test #'string=))
 

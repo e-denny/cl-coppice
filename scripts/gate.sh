@@ -468,6 +468,26 @@ else
   fail 'gpu context' 'no context was made, or the driver could not import a dma-buf' "$log_dir/render-gles2.log"
 fi
 
+# 27. The GPU draws the same frame as pixman ---------------------------------
+#
+# Phase 5's second half.  A real libwayland client's buffer and a scene with a veil
+# and the software cursor are drawn twice -- once by the reference renderer, once by
+# the GPU -- and the bytes compared exactly.  This is what the renderer interface was
+# for (D69): the comparison is a loop that names no renderer, not a second harness.
+# 77 means no usable EGL, which is a skip, as for clause 26.
+# No apostrophe in a single-quoted string: gate.sh is bash, not prose.
+printf '\nphase 5 gate: the GPU frame against the reference renderer\n\n'
+
+equivalent_status=0
+gb "$log_dir/render-equivalence.log" "$repo_root/scripts/render-equivalence.sh" || equivalent_status=$?
+if [ "$equivalent_status" -eq 0 ]; then
+  pass 'gpu frames' "$(grep -a '^render-equivalence: ' "$log_dir/render-equivalence.log" | tail -n 1 | sed 's/^render-equivalence: //')"
+elif [ "$equivalent_status" -eq 77 ]; then
+  skip 'gpu frames' "$(grep -a '^render-equivalence: skip ' "$log_dir/render-equivalence.log" | tail -n 1 | sed 's/^render-equivalence: skip //')"
+else
+  fail 'gpu frames' 'a frame drawn by the GPU was not the frame pixman drew' "$log_dir/render-equivalence.log"
+fi
+
 # Purity (D1) ---------------------------------------------------------------
 if gb "$log_dir/purity.log" "$repo_root/scripts/purity-check.sh"; then
   pass 'purity' 'no libwayland or libwlroots in the image'
@@ -487,7 +507,7 @@ elif [ "$todo" -gt 0 ]; then
   rm -rf "$log_dir"
   exit 2
 else
-  printf '  gate: PASSED (phase 0, 1, 2a, 2b, 3a, 3b, 3c, 3d, 3e, tinywl parity, popups, the focus stack, the switcher, the card, the screen, the input, the keymap, the VT and the GPU context)\n\n'
+  printf '  gate: PASSED (phase 0, 1, 2a, 2b, 3a, 3b, 3c, 3d, 3e, tinywl parity, popups, the focus stack, the switcher, the card, the screen, the input, the keymap, the VT, the GPU context and the GPU frame)\n\n'
   rm -rf "$log_dir"
   exit 0
 fi

@@ -153,7 +153,12 @@ SLOT-VALUE shows a different one."))
    ;; client -> the wl_output resource that client bound, for wl_surface.enter.
    (outputs :initform (make-hash-table) :reader compositor-outputs)
    (dirty-p :initform t :accessor compositor-dirty-p)
-   (frame-count :initform 0 :accessor compositor-frame-count))
+   (frame-count :initform 0 :accessor compositor-frame-count)
+   ;; What the frame is drawn with (D69).  The reference renderer unless a caller
+   ;; names another, so a phase-4 session is unchanged and a GPU session passes its
+   ;; own; every target this compositor makes is made from this one, which is what
+   ;; keeps a session's targets and its renderer from disagreeing.
+   (renderer :initform nil :initarg :renderer :accessor compositor-renderer))
   (:documentation
    "A headless compositor: a display with wl_compositor, wl_shm, wl_output and
 xdg_wm_base, a pixman target, and the surfaces committed to it."))
@@ -176,6 +181,7 @@ this one event is what makes a scale-2 output crisp instead of upscaled (D49)."
                                       (runtime-dir (uiop:getenv "XDG_RUNTIME_DIR"))
                                       (background #xFF000000)
                                       (reactor nil)
+                                      (renderer nil)
                                       (compositor-class 'headless-compositor))
   "A display offering wl_compositor, wl_shm, wl_output and xdg_wm_base, rendering
 into memory.
@@ -196,6 +202,7 @@ the framework without a hook table (D7: classes, not vtables)."
                               :capabilities (logior srv:+wl-seat-capability-pointer+
                                                     srv:+wl-seat-capability-keyboard+)))
          (scale (max 1 (round scale)))
+         (renderer (or renderer (render:reference-renderer)))
          (compositor (make-instance compositor-class
                                     :display display
                                     :width width
@@ -203,8 +210,10 @@ the framework without a hook table (D7: classes, not vtables)."
                                     :scale scale
                                     :background background
                                     :seat seat
+                                    :renderer renderer
                                     :scene (scene:make-scene width height :scale scale)
-                                    :target (render:make-target (* width scale) (* height scale)))))
+                                    :target (render:make-render-target
+                                             renderer (* width scale) (* height scale)))))
     ;; wl_compositor version 3: weston's window.c clients bind 3 unconditionally
     ;; (they were the reason this was not v1), so v3 is the lowest honest version
     ;; that lets a real pointer-using client connect.  v3 adds one request,
@@ -1253,8 +1262,8 @@ repaints everything, and the frame after that goes back to damage (D48)."
 (defun client-reported-damage (items into)
   "Union into INTO the damage ITEMS carry: what the clients said they painted.
 
-ITEMS is a draw list (SCENE-DRAW-LIST), and this is the *only* honest answer to "what
-did the clients repaint" -- the compositor's change region also contains rectangles it
+ITEMS is a draw list (SCENE-DRAW-LIST), and this is the *only* honest answer to
+`what did the clients repaint' -- the compositor's change region also contains rectangles it
 inferred from a node moving or a buffer being swapped, and a backend that mistakes
 those for paint has to repaint pixels nobody touched (D66)."
   (render:region-clear into)
@@ -1464,8 +1473,10 @@ only the parts the framework owns change here."
     (unless (compositor-frame-preparer compositor)
       (render:destroy-target (compositor-target compositor))
       (setf (compositor-target compositor)
-            (render:make-target (* width (compositor-scale compositor))
-                                (* height (compositor-scale compositor))))
+            (render:make-render-target
+             (or (compositor-renderer compositor) (render:reference-renderer))
+             (* width (compositor-scale compositor))
+             (* height (compositor-scale compositor))))
       (render:fill-target (compositor-target compositor)
                           (compositor-background compositor)))
     ;; The windows are the size they are; the output is not.  Anything that no longer

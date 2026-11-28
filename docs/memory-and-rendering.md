@@ -205,6 +205,15 @@ Semantics:
 - **`target-octets-copy` is the readback** — for screenshots, thumbnails and tests, never
   on the render path.  The pixman renderer's output is the definition of correct, which
   is why golden-image tests compare against it rather than against a checked-in PNG.
+- **Two implementations, one picture** (D70).  `cf.render.pixman` reads a buffer in place;
+  `cf.render.gles2` uploads it as a texture into a framebuffer object and draws a quad
+  through the same transform matrix.  What differs is where the y axis points (GL is
+  bottom-up), what a readback returns (rows bottom-up, bytes R,G,B,A), and that a clip
+  region becomes one scissor rectangle per rectangle rather than one pixman clip.  Each of
+  those is a place a mirror image ships silently, so each is a test, and the frames are
+  compared byte for byte: `scripts/render-equivalence.sh` (gate clause 27) draws a client's
+  buffer at five geometries and a scene with a veil and a cursor on both renderers and
+  finds them identical.
 
 ## 7. The pixman renderer
 

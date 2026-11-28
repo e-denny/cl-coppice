@@ -538,8 +538,9 @@ still owed.
   they clip with.  **Landed as 5a**, with `cf.render.pixman` as its first
   implementation and the existing call sites unchanged.
 - `cf.render.gles2`: an EGL context on a render node (`EGL_PLATFORM_SURFACELESS_MESA`,
-  no GBM), texture upload from shm with a cache, FBO render targets, damage-scissored
-  redraw, shader stubs for later effects.  **The context is 5a**; the drawing is next.
+  no GBM), FBO render targets, texture upload from shm, damage-scissored redraw, and the
+  two shader programs a frame needs.  **The context is 5a, the drawing is 5b**; a
+  per-buffer texture cache, a target over a dma-buf, and the effects shaders are next.
 - `cf.backend.drm` gains the atomic path: property enumeration, `ATOMIC` commits with
   `ALLOW_MODESET`/`NONBLOCK`, plane assignment (primary, cursor, overlay), test commits
   for mode changes, rollback on failure.
@@ -583,6 +584,19 @@ close/reopen cycle: 12 checks.  What it deliberately does not have yet: a GL tar
 a texture, a shader, a shm release, the `linux-dmabuf` protocol, an atomic commit or a
 plane.  The next slice is the GL renderer's drawing half, and it is comparable against
 pixman by construction -- that is what the seam was for.
+
+**5b** landed as D70: a target is a framebuffer object with an RGBA8 texture, a client's
+`wl_shm` buffer becomes a texture, a solid rectangle is a quad or a scissored clear, the
+cursor's bitmap is a texture with premultiplied alpha, and the eight transforms are the
+seam's matrix table turned into texture coordinates.  A compositor now has a renderer
+(`compositor-renderer`, defaulting to the reference one) and every target it makes comes
+from it.  The gate's clause 27 draws the same thing twice -- a real libwayland client's
+buffer at 1:1, magnified, at buffer scale 2 and through two quarter turns, then a scene
+with an opaque stack, a translucent veil and the software cursor -- and compares the
+frames byte for byte with no tolerance: **6 cases, 6 identical frames**.  What it
+deliberately does not have yet: a target over a dma-buf (so GL scanout is still the next
+slice), a per-buffer texture cache (every draw uploads), `linux-dmabuf`, an atomic commit
+or a plane, and any frame-time measurement.
 
 ### Phase 6 — `cl-coppice` v1: daily driver (12-17 weeks)
 

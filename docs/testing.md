@@ -61,7 +61,7 @@ The scripts go through `wayland.test.runner`, which names the nineteen suites in
 Rove find them from the system. Rove's lookup maps each fasl back to its source, which only
 holds when the fasl is in ASDF's user cache; a build with a different output translation (a
 cold-cache check, a packager) would otherwise run zero suites and report success. The runner
-also fails when a named suite is missing or empty, so "green" always means 506 tests ran.
+also fails when a named suite is missing or empty, so "green" always means 510 tests ran.
 
 `wayland.test.data-device` is the newest suite and the reason it exists is worth a sentence:
 GDK binds `wl_seat` only after it has seen `wl_compositor` **and** `wl_data_device_manager`
@@ -413,20 +413,24 @@ Phase 2b (rendering) adds the nineteenth:
     120x90), at least one frame must be partial, and — the invariant the whole slice rests on —
     the incrementally painted frame must equal a full repaint of the same scene *pixel for
     pixel* (`cf:frame-octets` on both sides), with `cf:invalidate-output` producing exactly that
-    full repaint. Unit tests (`tests/unit/render.lisp`, suite 12, 26 tests) cover what the gate cannot
+    full repaint. Unit tests (`tests/unit/render.lisp`, suite 12, 30 tests) cover what the gate cannot
     isolate: region union/intersect/subtract/translate, the eight transform matrices as numbers,
     a scaled bitmap's blocks, a 64x32 buffer at scale 2 being a 32x16 *window* to hit testing,
     the damage a moved node reports, an opaque window uncovering what it hid, the blend of a
     premultiplied translucent rectangle, and the nested backend's buffer-age arithmetic (a slot
     nobody has seen, a slot that missed one frame, one that missed a full frame, one whose
     missing frame was never recorded, and a history that keeps two frames and reuses two
-    regions).  Four of the twenty-six are phase 5a's (D69), and they are what make the renderer
+    regions).  Four of the thirty are phase 5a's (D69), and they are what make the renderer
     interface an interface rather than a rename: an unnamed target comes from the reference
     renderer and knows its own geometry; a second renderer, **defined in the test file** with
     nothing imported from the pixman renderer, sees every drawing call reach its own method in
     order; a target over somebody else's memory keeps the stride it was given and names the
     renderer that made it; and the transform geometry both renderers share is answered by the
     seam.  A renderer that needed a line changed in `cf.render` would have failed the second.
+    Four are 5b's (D70), and they are the arithmetic a driver cannot answer for us: clip-space
+    corners with y up, texture coordinates through the transform table, a clip region into
+    bottom-up scissor rectangles with the outside ones dropped, and a readback that is
+    reversed and byte-swapped so that a GPU frame and a pixman frame mean the same thing.
 
 The visible switcher (phase 3i) adds the twentieth:
 
@@ -748,7 +752,30 @@ Phase 5's first slice adds the twenty-sixth:
     the framework requires only the reference renderer — libEGL is loaded on demand,
     which is why `check-loads.sh` still reports the image pure.
 
-All twenty-six clauses pass. Two details worth knowing: the protocol clause
+Phase 5's second slice adds the twenty-seventh:
+
+27. **The GPU's frame against the reference renderer** (`scripts/render-equivalence.sh`,
+    `scripts/render-equivalence.lisp`).  The comparison the renderer interface exists for
+    (D69): a real libwayland client's 64x32 four-quadrant buffer and a scene with an opaque
+    stack, a translucent veil and the software cursor are drawn **twice** — once by
+    `cf.render.pixman`, once by `cf.render.gles2` — and the frames compared **byte for
+    byte**, with no tolerance.  Six cases, because each is a different way for a GPU
+    renderer to be wrong: the client at 1:1 (texture upload and premultiplied blending,
+    160,000 bytes), the same buffer magnified on a scale-2 output (sampling, 640,000), a
+    buffer-scale-2 client on a scale-2 output (no filter may fire, 640,000), transform 90
+    and transform 180 (the seam's matrix table, 160,000 each), and the scene (solid fills,
+    the clip, and the bitmap path — 43,200 bytes).  **Measured here on 2026-11-28**: 6
+    checks, 0 failed, every frame identical.  When a case fails the gate prints the first
+    differing byte, that pixel's two words and the surrounding bytes on both sides, because
+    `differs by one LSB on a blended edge` should be argued from evidence rather than
+    granted as a tolerance in advance.  A machine with no usable EGL answers **77** and the
+    clause skips, as clause 26 does.  Four unit tests in `wayland.test.render` pin the
+    arithmetic a driver cannot answer for us: clip-space corners with y up, texture
+    coordinates through the transform table, a clip region into bottom-up scissor
+    rectangles, and a readback that is reversed and byte-swapped to mean what a pixman
+    target's octets mean.
+
+All twenty-seven clauses pass. Two details worth knowing: the protocol clause
 compiles all 69 files into throwaway packages without loading them (duplicate interface
 versions across the corpus make loading unsafe, compiling is local), and the demo clause is
 skipped rather than failed when there is no `WAYLAND_DISPLAY` socket, so the gate runs
