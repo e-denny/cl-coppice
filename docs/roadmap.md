@@ -15,7 +15,7 @@ revise after each phase, not a promise.
 2. **Gate before next phase.** A phase is done when its gate passes on a clean checkout,
    not when the interesting part is written.
 3. **One demo per phase**, recorded, because motivation is a resource.
-4. **Every bug fixed at the layer that owns it.** No protocol workarounds in `cl-umbra`.
+4. **Every bug fixed at the layer that owns it.** No protocol workarounds in `cl-coppice`.
 5. **No speculative abstraction.** The framework grows because a compositor needed a
    module, not because wlroots has one.
 
@@ -365,22 +365,22 @@ client renders and falls back correctly; direct scanout engages/disengages.
 
 ---
 
-## Phase 6 — `cl-umbra` v1 (14-20 weeks)
+## Phase 6 — `cl-coppice` v1 (14-20 weeks)
 
 Core
 - [ ] compositor object, backend/output/seat wiring, crash-safe shutdown, state file
 - [ ] config: safe reader (`*read-eval*` nil, dedicated package, size cap, line index),
       per-section schema with suggestions, referential checks
-- [ ] config reload: inotify watcher + SIGHUP + `(umbra:reload-config)`, diff-then-apply,
+- [ ] config reload: inotify watcher + SIGHUP + `(coppice:reload-config)`, diff-then-apply,
       atomic rollback
 - [ ] config tooling: `--check-config`, `(current-config)`, `(config-schema)`, migration table
       from Umbriel's TOML keys
-- [ ] package `umbra`: exported command/query functions with docstrings and lambda lists;
+- [ ] package `coppice`: exported command/query functions with docstrings and lambda lists;
       one path shared by keybindings, scripts and the REPL (D14)
 - [ ] control channel: opt-in SLYNK server, 0600 eval socket with peer check, safe-point
       execution under a deadline, errors as values (never the debugger), read-only flag,
       peer/form logging
-- [ ] `umbra-cmd` wrapper plus `socat` examples for shell scripts
+- [ ] `coppice-cmd` wrapper plus `socat` examples for shell scripts
 
 Layouts
 - [ ] master/stack with configurable ratios and counts
@@ -414,7 +414,7 @@ Session
 
 **Gate:** the daily-driver checklist in PLAN §5, phase 6 — a full week of real use.
 
-**Demo:** the author's desktop for a week, with `cl-umbra` in the process list.
+**Demo:** the author's desktop for a week, with `cl-coppice` in the process list.
 
 ---
 

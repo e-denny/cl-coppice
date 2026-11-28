@@ -164,7 +164,7 @@ xdg_wm_base, a pixman target, and the surfaces committed to it."))
 WIDTH and HEIGHT are layout coordinates; the mode is the hardware size, which is
 those times SCALE.  A client uses wl_output.scale to decide its buffer scale, so
 this one event is what makes a scale-2 output crisp instead of upscaled (D49)."
-  (wl-output.geometry output 0 0 0 0 0 "cl-umbra" "headless" 0)
+  (wl-output.geometry output 0 0 0 0 0 "cl-coppice" "headless" 0)
   (wl-output.mode output 1 (* width scale) (* height scale) 60000)
   (wl-output.scale output scale)
   (wl-output.name output "HEADLESS-1")
@@ -184,7 +184,7 @@ Returns the compositor; the display is `(compositor-display ...)`, and
 `(render-frame ...)` draws the current state.
 
 COMPOSITOR-CLASS is the class of the object returned: a compositor (cl-tinywl,
-cl-umbra) subclasses HEADLESS-COMPOSITOR and passes its own class, which is how
+cl-coppice) subclasses HEADLESS-COMPOSITOR and passes its own class, which is how
 policy -- placement, what a pointer press means, what a key does -- is added to
 the framework without a hook table (D7: classes, not vtables)."
   (let* ((display (srv:make-display :display-name display-name
@@ -292,7 +292,7 @@ tinywl places nothing at all -- every window lands on (0,0) -- and that makes
 hit testing impossible to demonstrate.  A cascade is the simplest placement that
 is obviously a cascade, and it starts at the origin so the first window is where
 both a client and a test expect it.  A real placement policy belongs to
-cl-tinywl/cl-umbra (on-new-toplevel), not to the framework's default.")
+cl-tinywl/cl-coppice (on-new-toplevel), not to the framework's default.")
 
 (defun advance-placement (compositor)
   "Move the cascade one step, wrapping so windows stay mostly on screen."

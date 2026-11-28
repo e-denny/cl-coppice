@@ -1,8 +1,8 @@
-# Configuration and control (`cl-umbra`)
+# Configuration and control (`cl-coppice`)
 
 Two subjects: how the compositor is **configured** (declarative, s-expression, reloadable —
 D11) and how it is **controlled at runtime** (D14). The second is where Lisp changes the
-architecture of a compositor, so it comes first: **`cl-umbra` has no IPC message layer.**
+architecture of a compositor, so it comes first: **`cl-coppice` has no IPC message layer.**
 
 ---
 
@@ -19,12 +19,12 @@ In Lisp the state *is* addressable, from any thread, at any time, by any process
 open a socket:
 
 ```lisp
-(umbra:focus :direction :down)
-(umbra:workspace-windows "2")
-(umbra:dispatch :spawn "kitty")
+(coppice:focus :direction :down)
+(coppice:workspace-windows "2")
+(coppice:dispatch :spawn "kitty")
 ```
 
-That is the message layer, and it is already in the language. Consequently `cl-umbra` does
+That is the message layer, and it is already in the language. Consequently `cl-coppice` does
 **not** build:
 
 | Not built | Because |
@@ -44,21 +44,29 @@ forms; it does not define a second protocol on top of Lisp.
 
 ### 2.1 The image (canonical)
 
+This is not a theory: StumpWM has shipped it for X11 for two decades. `C-t :` in a running
+StumpWM is `eval` — an input box whose text is read and evaluated on the spot, in
+`STUMPWM-USER` — and its rc file is Lisp loaded at startup, so a keystroke, a file and a
+REPL form are the same mechanism (`docs/prior-art.md`). What that precedent also shows is
+where the wire creeps back in: for a real REPL a StumpWM user starts Swank from their rc and
+connects an editor to *that*, and `stumpish` is the shell client for it. §2.2 is the same
+transport without the server vocabulary — Lisp text in, printed values out.
+
 Attach SLY/SLIME to the compositor's SLYNK server and use it like any other Lisp process:
 inspect the scene tree, redefine a layout function, look at a client's surface state, fix a
 bug in a running session.
 
 ```lisp
-(umbra:windows)                     ; list of window objects
-(mapcar #'umbra:window-title *)     ; CLOS readers, not string keys
-(describe (umbra:focused-window))
-(umbra:reload-config)
+(coppice:windows)                     ; list of window objects
+(mapcar #'coppice:window-title *)     ; CLOS readers, not string keys
+(describe (coppice:focused-window))
+(coppice:reload-config)
 ```
 
 Discipline (because a compositor is a real-time-ish server):
 
 - Evaluations run **between dispatches**, not inside a protocol handler (D9).
-- Long work uses `(umbra:defer (lambda () …))`, which runs it on a worker and returns
+- Long work uses `(coppice:defer (lambda () …))`, which runs it on a worker and returns
   immediately, rather than blocking the loop.
 - The debugger is available to a human who asked for it, and the watchdog logs when a cycle
   is late. Sitting in a debugger prompt stops all clients — that is a property of the
@@ -70,13 +78,13 @@ A Unix socket in `$XDG_RUNTIME_DIR` that reads s-expressions and returns the val
 evaluations:
 
 ```sh
-$ printf '(umbra:focus :direction :down)' | socat - UNIX-CONNECT:$UMBRA_SOCKET
+$ printf '(coppice:focus :direction :down)' | socat - UNIX-CONNECT:$COPPICE_SOCKET
 NIL
 
-$ printf '(mapcar (function umbra:workspace-name) (umbra:workspaces))' | socat - UNIX-CONNECT:$UMBRA_SOCKET
+$ printf '(mapcar (function coppice:workspace-name) (coppice:workspaces))' | socat - UNIX-CONNECT:$COPPICE_SOCKET
 ("1" "2" "3")
 
-$ printf '(umbra:dispatch :spawn "kitty")' | socat - UNIX-CONNECT:$UMBRA_SOCKET
+$ printf '(coppice:dispatch :spawn "kitty")' | socat - UNIX-CONNECT:$COPPICE_SOCKET
 ;;; error: no such command: :spwan
 ```
 
@@ -84,7 +92,7 @@ $ printf '(umbra:dispatch :spawn "kitty")' | socat - UNIX-CONNECT:$UMBRA_SOCKET
   `;;; error: <condition>` comments so a shell script sees them without a parser. Multi-line
   forms work because the reader, not a line splitter, delimits them.
 - **Execution:** at the next safe point in the main loop, from the queue, with a wall-clock
-  deadline (default 5 s) that aborts runaway forms. `enqueue` from `umbra` is how a script
+  deadline (default 5 s) that aborts runaway forms. `enqueue` from `coppice` is how a script
   asks for work that should not block the loop.
 - **No debugger, no thread control, no interruption of live handlers.** Errors are values.
 - **Auth:** socket mode 0600, owned by the compositor's uid, `SO_PEERCRED` matched, optional
@@ -94,7 +102,7 @@ $ printf '(umbra:dispatch :spawn "kitty")' | socat - UNIX-CONNECT:$UMBRA_SOCKET
 
 Since the transport is just Lisp text, there is no client library to write or version:
 `socat`, `nc`, `emacsclient --eval`, or a five-line Lisp script all work. A small
-`umbra-cmd` wrapper exists for convenience (`umbra-cmd '(umbra:focus :down)'`), and is
+`coppice-cmd` wrapper exists for convenience (`coppice-cmd '(coppice:focus :down)'`), and is
 nothing more than a socket and a `prin1`.
 
 ### 2.3 Wayland clients (bars, launchers, lockers)
@@ -110,7 +118,7 @@ own connection and subscribe by evaluating one form:
 ```lisp
 ;; sent once over the eval channel; the closure lives in the compositor and writes
 ;; events to the caller's stream
-(umbra:subscribe
+(coppice:subscribe
  (lambda (event)
    (print-event-to-my-socket event)))
 ```
@@ -128,13 +136,13 @@ request, only as far as a real tool needs. It is not the architecture.
 
 Functions are the API, so the API is discoverable and documented in the ordinary way:
 
-- Package `umbra` exports the stable command and query functions, each with a docstring and
+- Package `coppice` exports the stable command and query functions, each with a docstring and
   a real lambda list: `focus`, `move`, `resize`, `close`, `workspace`, `move-to-workspace`,
   `workspaces`, `windows`, `outputs`, `spawn`, `reload-config`, `screenshot`, `subscribe`,
   `defer`.
-- `(documentation 'umbra:focus 'function)` and `(apropos "WORKSPACE")` answer "what can I
+- `(documentation 'coppice:focus 'function)` and `(apropos "WORKSPACE")` answer "what can I
   call?" without reading a protocol document.
-- Internal modules (`umbra.layout`, `umbra.scene`, …) are not exported; scripts that reach
+- Internal modules (`coppice.layout`, `coppice.scene`, …) are not exported; scripts that reach
   into them are on their own, which is a much smaller promise than a versioned IPC schema and
   costs nothing to make.
 - Deprecation is a warning from a function, not a protocol version bump.
@@ -164,7 +172,7 @@ That is the trade: no schema, no sandbox, full power.
   (let ((source (read-file-string path :limit (* 512 1024))))
     (with-input-from-string (in source)
       (let ((*read-eval* nil)                 ; no #. reader evaluation
-            (*package* (find-package :umbra.config))
+            (*package* (find-package :coppice.config))
             (*readtable* *config-readtable*)
             (forms '()) (lines '()))
         (loop for start = (file-position in)
@@ -187,7 +195,7 @@ That is the trade: no schema, no sandbox, full power.
 ### 5.2 Shape
 
 ```lisp
-;; ~/.config/umbra/init.lisp
+;; ~/.config/coppice/init.lisp
 (output "DP-1" :mode '(2560 1440) :refresh 165 :scale 1.0
                 :transform :normal :position '(0 0)
                 :workspaces ("1" "2" "3" "4"))
@@ -229,17 +237,17 @@ read → validate → resolve references → build desired state
 - **Diffed:** unchanged sections are not reapplied, so changing one binding does not
   re-create outputs or re-flow windows.
 - **Rules apply to new windows** unless `(rule … :reapply t)` says otherwise.
-- **Triggers:** `SIGHUP`, `(umbra:reload-config)`, or an inotify fd in the reactor
+- **Triggers:** `SIGHUP`, `(coppice:reload-config)`, or an inotify fd in the reactor
   (fallback: mtime poll).
 - **Failure:** the running config stays in force, errors are logged with file and line, and
   the same list is returned by the call.
 
 ### 5.4 Diagnostics
 
-- `umbra --check-config [path]` validates without starting, exit 1 on error.
+- `coppice --check-config [path]` validates without starting, exit 1 on error.
 - Errors carry `:file`, `:line`, `:form`, `:expected`, `:got`, `:hint`.
 - Warnings (deprecated key, unconnected output, unknown device) do not abort.
-- `(umbra:current-config)` and `(umbra:config-schema)` are REPL-inspectable: the running
+- `(coppice:current-config)` and `(coppice:config-schema)` are REPL-inspectable: the running
   image is the source of truth.
 
 ## 6. Testing

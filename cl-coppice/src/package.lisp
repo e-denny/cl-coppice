@@ -3,7 +3,7 @@
 
 (in-package #:cl-user)
 
-(defpackage #:umbra
+(defpackage #:coppice
   (:use #:cl)
   (:documentation
    "The compositor.  Its exported functions are also its control surface: a REPL

@@ -19,7 +19,7 @@ description and done for a v1 resource without this function deciding."
                       0 0                         ; x, y
                       0 0                         ; physical size, unknown
                       0                           ; subpixel: unknown
-                      "cl-umbra" "demo output"    ; make, model
+                      "cl-coppice" "demo output"    ; make, model
                       0)                          ; transform: normal
   (wl-output.mode output
                   1                           ; flags: current
@@ -27,7 +27,7 @@ description and done for a v1 resource without this function deciding."
                   60000)                      ; refresh, mHz
   (wl-output.scale output 1)
   (wl-output.name output "HEADLESS-1")
-  (wl-output.description output "cl-umbra phase-1 demo output")
+  (wl-output.description output "cl-coppice phase-1 demo output")
   (wl-output.done output))
 
 (defun make-demo-display (&key (display-name (uiop:getenv "WAYLAND_DISPLAY"))

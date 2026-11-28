@@ -15,7 +15,7 @@ cl-wayland-project/
 │   ├── wayland/                 wayland.xml (core)
 │   ├── wayland-protocols/       stable/, unstable/, staging/
 │   ├── wlr-protocols/           layer-shell, screencopy, foreign-toplevel, …
-│   └── umbra/                   our own protocols, if any (none planned: control is Lisp, D14)
+│   └── coppice/                 our own protocols, if any (none planned: control is Lisp, D14)
 ├── cl-wayland-core/
 │   ├── cl-wayland-core.asd
 │   └── src/  packages.lisp  ffi-util.lisp  wire.lisp  object.lisp  io.lisp
@@ -51,7 +51,7 @@ cl-wayland-project/
 ├── cl-wayland-asdf/              the :wayland-protocol ASDF component (build time)
 ├── cl-wayland-protocols/         generated metadata, one component per XML file
 ├── cl-tinywl/       tinywl.lisp  main.lisp
-├── cl-umbra/        compositor.lisp  layouts/  workspaces.lisp  rules.lisp
+├── cl-coppice/      compositor.lisp  layouts/  workspaces.lisp  rules.lisp
 │                    config/  control/  session.lisp
 ├── tests/           cl-wayland-tests.asd  runner.lisp  unit/  fuzz/  interop/
 │                    golden/  perf/  scripts/
@@ -138,7 +138,7 @@ compositor's because libinput holds the keyboard. Of phase 4's exit gate, items 
 the screen back while keeping the card, and a replug programs it again -- several cycles on
 2026-11-27), suspend/resume is walked (D63: the sleep is read from the two clocks, the
 frame after it is full, and the CRTC is reprogrammed if the kernel did not keep it -- several
-suspends on 2026-11-27, fully redrawn each return), and the 8-hour soak is what remains. `cl-umbra` and a nested window on a foreign compositor are still
+suspends on 2026-11-27, fully redrawn each return), and the 8-hour soak is what remains. `cl-coppice` and a nested window on a foreign compositor are still
 their plan.
 
 ## 2. Packages
@@ -157,7 +157,7 @@ their plan.
 | `wayland.server` | `wl.server` | display, globals, resources, clients |
 | `cl-compositor-framework` | `cf` | framework, one sub-package per module (`cf.backend`, `cf.scene`, …) |
 | `tinywl` | — | the tutorial compositor |
-| `umbra` | — | the daily-driver compositor |
+| `coppice` | — | the daily-driver compositor |
 
 Generated protocol symbols (`wl-surface`, `xdg-toplevel`, `+wl-surface-error-invalid-scale+`,
 `wl-surface.attach`) live in a package named after the protocol (`WAYLAND`, `XDG-SHELL`),
@@ -286,7 +286,7 @@ for logging, and no unwinding crosses live protocol state) and `handler-case` at
 boundary. `*debug-on-error*` defaults to `nil` in the dumped binary and `t` in the REPL.
 
 Interactivity is preserved differently: attaching a REPL does **not** interrupt the main
-thread. `(umbra:defer (lambda () …))` enqueues work; `(umbra:inspect-surface id)` reads a
+thread. `(coppice:defer (lambda () …))` enqueues work; `(coppice:inspect-surface id)` reads a
 consistent snapshot. A watchdog timer logs when a dispatch takes longer than 50 ms, which
 is the diagnostic you actually want when a client "hangs".
 
@@ -344,7 +344,7 @@ any GUI framework, any JSON library or IPC framework (there is no IPC layer to f
 - Request functions: `wl-surface.attach` (client side sends, server side handles).
 - Events: keyword `:configure`, dispatched through `on-configure` generic functions.
 - Framework: `cf-surface`, `cf-output`, `cf:render-frame`.
-- Compositor policy: `umbra.layout:master`, `umbra.workspace:switch`.
+- Compositor policy: `coppice.layout:master`, `coppice.workspace:switch`.
 - Predicates end in `-p`; `p`/`mapped-p` written out (`mapped-p`, not `mapped?`).
 
 ## 11. What is deliberately absent

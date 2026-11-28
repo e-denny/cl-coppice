@@ -272,7 +272,7 @@ Phase 3e (the client library and a nested session) adds the fifteenth:
     headless compositor, a nested backend connected to it as a *client* (the completed client
     library: surface, pool, two shm buffers, attach/commit, seat devices, the xdg-shell
     handshake), and `weston-eventdemo` running against the nested compositor's own socket. The
-    gate asserts: the parent sees a mapped, titled ("cl-umbra nested"), app-id'd and
+    gate asserts: the parent sees a mapped, titled ("cl-coppice nested"), app-id'd and
     activated xdg_toplevel, and its keyboard focus is our nested surface; the parent's frame
     equals the nested compositor's own target at five sample points *and* has content of its
     own (the parent's own cursor is parked in a corner, because it is not part of the nested

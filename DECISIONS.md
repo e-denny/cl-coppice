@@ -95,8 +95,8 @@ and calling the framework `cl-wlroots` implies a binding.
 
 **Decision.** Umbrella repo `cl-wayland-project`; systems `cl-wayland-core`,
 `cl-wayland-client`, `cl-wayland-server`, `cl-compositor-framework`, `cl-tinywl`,
-`cl-umbra`. Lisp packages: `wayland.wire`, `wayland.protocol`, `wayland.server`,
-`wayland.client`, `cf` (nickname for `cl-compositor-framework`), `umbra`.
+`cl-coppice`. Lisp packages: `wayland.wire`, `wayland.protocol`, `wayland.server`,
+`wayland.client`, `cf` (nickname for `cl-compositor-framework`), `coppice`.
 
 ---
 
@@ -109,7 +109,7 @@ protocol XML file into Lisp forms, so adding a protocol needs no build-system su
 Hand-written protocol bindings rot; generated ones track `wayland-protocols` releases.
 
 **Decision.** Vendor `wayland.xml`, `wayland-protocols/*`, `wlr-protocols/*` and our own
-`umbra-*.xml` under `protocols/`. Provide an ASDF component type that turns any of them
+`coppice-*.xml` under `protocols/`. Provide an ASDF component type that turns any of them
 into interface classes, enum keywords, opcode constants, dispatch tables and
 documentation strings. Generated code is *metadata-driven with static fast paths*: a
 runtime generic marshaller exists for protocols loaded after boot, but hot paths
@@ -175,7 +175,7 @@ because redefinition happens *between* dispatches, not inside them.
 
 ---
 
-## D10 — `cl-umbra` targets daily-driver parity, not Umbriel's eye candy
+## D10 — `cl-coppice` targets daily-driver parity, not Umbriel's eye candy
 
 **Status:** accepted (user requirement)
 
@@ -202,7 +202,7 @@ s-expression config is read by `read`, validated as data, macro-expandable, and 
 code: keybinds can call named commands, layouts can be parameterised. TOML would mean a
 parser dependency and a second configuration language underneath the first.
 
-**Decision.** `~/.config/umbra/init.lisp` is the canonical config. It is a list of
+**Decision.** `~/.config/coppice/init.lisp` is the canonical config. It is a list of
 declarative sections (`output`, `layout`, `bind`, `device`, `rule`, `layer-rule`, `startup`,
 `env`), read with `*read-eval*` bound to `nil` in a dedicated package, validated against a
 per-section schema, and applied atomically with rollback. Keybindings reference *registered
@@ -211,7 +211,7 @@ available only behind an explicit `(enable-lisp-config)` opt-in.
 
 Design details in [`docs/config-and-control.md`](docs/config-and-control.md).
 
-**Consequences.** No TOML parser; config is inspectable (`(umbra:current-config)`),
+**Consequences.** No TOML parser; config is inspectable (`(coppice:current-config)`),
 diffable, and reloadable with precise diagnostics (line numbers, unknown keys, range
 errors). The REPL and the config speak the same language. Umbriel users need a translation
 table; a TOML compatibility reader is explicitly **not** planned, because it would
@@ -242,7 +242,7 @@ Its actual requirements were checked against the project's README, not assumed:
 **Decision.** Defer X to phase 6/7 and support `xwayland-satellite` as a supervised child
 process. On-demand activation uses its `-listenfd` mode (spawn with a display number and a
 listening fd, as niri does); otherwise it starts after compositor init and X clients get
-`DISPLAY` pointing at it. No X protocol code, no XWM, no X selection bridge in `cl-umbra`.
+`DISPLAY` pointing at it. No X protocol code, no XWM, no X selection bridge in `cl-coppice`.
 
 **Consequences.** The Xwayland cost collapses from "thousands of lines" to "spawn and
 supervise a process", because we implement `xdg-shell` and `viewporter` anyway. X clipboard
@@ -264,7 +264,7 @@ patent grant and anti-tivoization terms, and is what river, niri and dwl use; "o
 the project can move to a future GPL version without tracking down every contributor.
 
 **Decision.** GPL-3.0-or-later for **all** systems — `cl-wayland-core`, `cl-wayland-client`,
-`cl-wayland-server`, `cl-compositor-framework`, `cl-tinywl`, `cl-umbra` — plus the
+`cl-wayland-server`, `cl-compositor-framework`, `cl-tinywl`, `cl-coppice` — plus the
 documentation in `docs/`. One `LICENSE` at the repository root (the canonical GPL-3.0 text,
 already committed), SPDX headers in source files
 (`;; SPDX-License-Identifier: GPL-3.0-or-later`), and a short notice in each `.asd`.
@@ -280,7 +280,7 @@ unproblematic.
   the framework is a commons, and improvements to it flow back.
 - **Wayland clients are unaffected.** Firefox, kitty, GTK and Qt apps talk to the compositor
   over a socket using a protocol; that is not linking or a derivative work, so no client
-  becomes GPL by running on `cl-umbra`. The same holds for programs that send forms over the
+  becomes GPL by running on `cl-coppice`. The same holds for programs that send forms over the
   eval channel.
 - Code that may be *copied* narrows: GPL-3 code (river, niri, dwl, sway where GPL) is
   compatible with attribution; GPL-2.0-only code is not, and neither is code with no license.
@@ -310,16 +310,25 @@ Common Lisp the running image is addressable, and a form is the message.
 
 **Decision.** No command registry and no IPC protocol.
 
-- The control surface is package `umbra`: exported command and query **functions** with
+- The control surface is package `coppice`: exported command and query **functions** with
   lambda lists and docstrings (`focus`, `workspaces`, `dispatch`, `reload-config`, …).
 - Humans attach SLY/SLIME and evaluate anything, between dispatches (D9).
 - Non-image processes (scripts, bars, test harnesses) use a local **eval channel**: a 0600
   Unix socket that reads s-expressions and returns printed values, executes at safe points
   under a deadline, and never enters the debugger.
-- Events are closures: `(umbra:subscribe (lambda (event) …))` in the image; a client that
+- Events are closures: `(coppice:subscribe (lambda (event) …))` in the image; a client that
   wants a stream sends that one form with its own stream captured. No event bus, no schema.
 - Panels, notifiers and lockers stay separate Wayland clients using protocols
   (`wlr-layer-shell`, `wlr-foreign-toplevel`, `ext-session-lock`), not IPC.
+
+**Prior art.** StumpWM has shipped this shape for X11 since 2003: the WM is a Lisp image,
+`C-t :` evaluates a typed form in it on the spot, its rc file is Lisp loaded at startup, and
+`defcommand` gives named commands typed interactive prompts for the keybindings, the command
+prompt and completion (`docs/prior-art.md`). Its cost shows up the same way: a live REPL there
+means a Swank server started from the rc and a client connected to it, which is exactly the
+port-plus-client this decision removes. What it also shows is that the debugger being one
+keystroke away is a *feature* in a window manager and a hazard in a compositor — a stuck
+StumpWM costs a keypress, a stuck compositor costs every client's next frame (D9).
 
 **Consequences.** A subsystem disappears from v1 — estimated 2-3 focused weeks of build plus
 permanent schema maintenance, a client library and a conformance suite. The control surface

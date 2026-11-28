@@ -42,13 +42,63 @@ through SLIME.
    earlier.
 2. Live modification of a running compositor is the killer feature; it needs a safe
    interruption design, not just a SWANK port (see `architecture.md` §6).
-3. Modes/desktops as first-class objects are a good shape for `cl-umbra`'s layouts.
+3. Modes/desktops as first-class objects are a good shape for `cl-coppice`'s layouts.
 
 **Not taken:** it depends on `cl-wayland` — CFFI bindings over libwayland — plus 8 other
 CFFI shims (`cl-drm`, `cl-gbm`, `cl-egl`, `cl-libinput`, `cl-xkb`) and CEPL. That stack is
 exactly what D1/D2 reject: the protocol lives in C, and the Lisp side is callbacks into
 opaque structs. Its roadmap (multi-monitor, Xwayland, screen lock, browsers) is still open,
 which is the honest measure of how much the binding approach saves you.
+
+## StumpWM — the control surface, proven for twenty years
+
+Shawn Betts' X11 window manager: written entirely in Common Lisp (CLX for X11, no C client
+library), GPL-2.0-or-later, "the Emacs of WMs" by its own description — keyboard-only, no
+buttons, icons or title bars, frame-based tiling, about 15k lines. It is a *window manager*,
+not a compositor: clients draw themselves and nothing composites. So it is prior art for
+**policy and control** and for nothing in the protocol or rendering stack (wayflan and Ulubis
+are those). It is also the strongest evidence there is for D14.
+
+**Taken:**
+- **The pattern D14 describes, shipped and exercised for two decades.** StumpWM is a Lisp
+  image, so adding behaviour is evaluating a form in the running instance. `C-t :` is `eval`:
+  an input box whose text is read and evaluated on the spot, in `STUMPWM-USER`, which imports
+  the exports of `STUMPWM`. `C-t ;` is `colon`, the command prompt. The rc file
+  (`~/.stumpwmrc`) is Lisp loaded at startup, and the same forms work typed into the box,
+  loaded from a file, or sent from an editor — one mechanism, three entry points. That is the
+  claim this project makes in §1 of `config-and-control.md`, and it is not new.
+- **Documentation in the image.** `C-t h v` / `f` / `k` / `c` / `w` look up variables,
+  functions, keys, commands and "which keys run this command" in the running WM, from
+  docstrings and the key tables. The same reasoning makes docstrings the manual here, and it
+  is why a REPL is worth more than a `--help`: the answer is the object, not a description of
+  it.
+- **`defcommand`: named commands with typed interactive prompts** (`(:string)`, `(:window)`,
+  `(:shell "/bin/sh -c ")`), shared by keybindings, the command prompt and completion. We do
+  not have this yet — `cl-tinywl`'s bindings are closures in a key table, and everything else
+  is the REPL. It is the missing middle between "a key runs a closure" and "type a form at the
+  REPL", and it is the shape `cl-coppice`'s command surface should take.
+
+**Not taken:**
+- **The wire in the middle, where it exists.** The built-in live channel is the input box; for
+  a real REPL the manual and wiki have you start Swank from the rc
+  (`(swank:create-server :port 4004 …)`) and connect SLIME/SLY to *that*, with `stumpish` as
+  the shell client. So the canonical control path grows a port, a server to remember to start
+  and a client library — the C/Rust compositor's problem with a Lisp server bolted on. Under
+  D14 the image is canonical and the socket is a small 0600, deadline-bounded evaluator rather
+  than a protocol; D9 states the price of that, and StumpWM states it too from the other side:
+  a stuck debugger in a window manager costs a keypress, in a compositor it costs every
+  client's next frame.
+- **Its rendering model, because it has none.** No buffers, no damage, no scanout, no frame
+  clock. Everything phases 0-5 of this project are about is invisible from there — which is
+  exactly why it is cited for control and not for architecture.
+- **Configuration as "just load a Lisp file into the WM."** Same idea here (D11), but the file
+  is data-as-code with a shape (§5 of `config-and-control.md`), a reload reports which form
+  failed instead of entering the debugger, and nothing needs restarting to be redefined.
+- **An input line inside the window manager.** StumpWM's box draws itself in the WM's own
+  mode line. `cl-coppice` has no in-WM prompt: a form is typed into an editor's REPL attached to
+  the image, or piped to the eval socket (§2 of `config-and-control.md`). Whether a compositor
+  should own a prompt at all — and if so, that it is a layer-shell client and not the
+  compositor drawing a text field — is an open question here, not a decision.
 
 ## wlroots and tinywl — the decomposition, not the code
 
@@ -88,7 +138,7 @@ only option.
 
 ## niri — the scrolling layout, and per-output workspaces
 
-**Taken:** the semantics of the scrolling column layout (`cl-umbra` v1's second layout):
+**Taken:** the semantics of the scrolling column layout (`cl-coppice` v1's second layout):
 columns of fixed width, new windows open as new columns, focus moves between columns, widths
 adjust by consuming/expelling neighbours, workspaces are per-output and vertical. Umbriel's
 scrolling layout is itself inspired by niri, so this is the shortest path to "functionally
@@ -99,14 +149,14 @@ similar".
 ## Umbriel — the feature target
 
 wlroots + C++23 + a SceneFX fork (`umbrielfx`). MIT. Its README, `docs/user/*` and
-`SCOPE.md` are the specification for `cl-umbra`.
+`SCOPE.md` are the specification for `cl-coppice`.
 
 **Taken:** the feature taxonomy and the user-facing expectations: scrolling/dwindle/master/
 stacking layouts, per-output workspaces, window and layer rules, blur/shadows/animations,
 HDR/VRR/tearing/direct scanout/explicit sync, touchpad gestures, input methods, Xwayland,
 layer shell, session lock, screencopy, live-reloaded config with diagnostics, and runtime
 inspection. Also its discipline: `SCOPE.md` says what the project declines, which is how a
-compositor stays maintainable. `cl-umbra` gets the same document with different contents
+compositor stays maintainable. `cl-coppice` gets the same document with different contents
 (v1 = daily driver, no eye candy, per D10).
 
 **Not taken:** SceneFX's rendering model (we start with a plain scene graph and pixman), TOML
@@ -147,6 +197,7 @@ merely read:
 | wlroots, Umbriel | MIT | yes, keep the notice |
 | sway | MIT | yes, keep the notice |
 | river, niri, dwl | GPL-3.0 | yes, with attribution (and the result stays GPL-3) |
+| StumpWM | GPL-2.0-or-later (GPL-2+) | yes, with attribution — GPL-2+ may be taken under GPL-3 |
 | GPL-2.0-only code | GPL-2.0 | no — incompatible with GPL-3 |
 | Wayland protocol XML | MIT/HPND | yes, vendored with its notice; generated code is ours |
 

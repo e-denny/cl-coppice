@@ -364,7 +364,7 @@ Contracts:
 - The DRM backend must survive: no connected outputs, a connector with no modes, a CRTC
   already in use, a page-flip `EINVAL`, and a VT switch at any point.
 
-Autocreation for `cl-tinywl`/`cl-umbra` follows wlroots' spirit: `WAYLAND_DISPLAY` set and
+Autocreation for `cl-tinywl`/`cl-coppice` follows wlroots' spirit: `WAYLAND_DISPLAY` set and
 `--nested` requested → nested; a DRM device openable → DRM; otherwise headless. Explicit is
 better than magic, so the default is a flag, and autocreate is a convenience wrapper.
 
@@ -528,7 +528,7 @@ space, a visibility flag and a parent.
   be a second truth about the same pixels (D10).
 
 `cl-tinywl` uses every node type: a buffer, the rectangles of the switcher's panel, outline and
-bar, one snapshot per row, one title per row, and the cursor's image. `cl-umbra` adds
+bar, one snapshot per row, one title per row, and the cursor's image. `cl-coppice` adds
 per-workspace subtrees and animated transforms (phase 7).
 
 ## 5. Seat, focus and grabs
@@ -723,7 +723,7 @@ A compositor declares what it speaks, once, and the framework derives binds, ver
 ranges, initial events and the protocol set to compile:
 
 ```lisp
-(cf:define-compositor umbra (cf:compositor)
+(cf:define-compositor coppice (cf:compositor)
   (:globals
    (wl-compositor   :version 6)
    (wl-subcompositor)
@@ -799,7 +799,7 @@ And a session — a display of its own, in memory or as a window in another comp
 (tinywl:main '("--nested" "--size" "1024x768"))
 ```
 
-`cl-umbra` adds layouts, workspaces, rules, config and control on top of the same surface
+`cl-coppice` adds layouts, workspaces, rules, config and control on top of the same surface
 area; it does not reimplement protocol plumbing.
 
 ## 10. Extensibility model

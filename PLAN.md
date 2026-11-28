@@ -16,7 +16,7 @@ Build, from the socket up and entirely in Common Lisp:
 3. a **compositor framework** that does wlroots' job — backends, renderer, scene graph,
    seat, output and shell protocol state machines — without wlroots;
 4. **`cl-tinywl`**, a working port of tinywl, to prove the framework;
-5. **`cl-umbra`**, a compositor usable as a daily driver, functionally in Umbriel's
+5. **`cl-coppice`**, a compositor usable as a daily driver, functionally in Umbriel's
    territory.
 
 The stretch goal is a compositor whose behaviour can be changed by editing a running
@@ -29,7 +29,7 @@ Lisp image: layouts, focus policy, keybindings, effects, all live.
 | Protocol layer | Our client lists the globals of a real compositor; our server serves a real client; wire codec passes byte-exact tests and a fuzz harness. |
 | Framework | Headless and nested backends render a scene with pixman and drive input from libinput and from a nested parent; DRM/KMS drives a real TTY with dumb buffers and page flips. |
 | `cl-tinywl` | Behaviourally 1:1 with `tinywl.c`: click to focus, drag to move, Alt+drag to resize, Alt+F1 cycle, Alt+Esc quit, running nested under an existing session and on a TTY. |
-| `cl-umbra` v1 | You can use it as your desktop for a week: kitty/foot, a browser, clipboard, screenshots, session lock, two outputs, hotplug, suspend/resume, no crashes. |
+| `cl-coppice` v1 | You can use it as your desktop for a week: kitty/foot, a browser, clipboard, screenshots, session lock, two outputs, hotplug, suspend/resume, no crashes. |
 
 The through-line: **always have something runnable.** Every phase ends with a demo, not
 with a refactor.
@@ -40,7 +40,7 @@ with a refactor.
 
 ```
   ┌──────────────────────────────────────────────────────────────────────┐
-  │ cl-umbra            layouts, workspaces, rules, config, control      │
+  │ cl-coppice            layouts, workspaces, rules, config, control      │
   │ cl-tinywl           the 900-line reference compositor                │
   ├──────────────────────────────────────────────────────────────────────┤
   │ cl-compositor-framework                                              │
@@ -95,7 +95,7 @@ them speak Wayland.
 | `cl-wayland-server` | core | `wayland.server`: display, socket + lock file, accept, `global`, `resource`, `client` (SO_PEERCRED), versioning, serials, `wl_display`/`wl_registry`/`wl_callback`, error + teardown |
 | `cl-compositor-framework` | server (and client for the nested backend) | `cf.*` modules listed in §3.1; owns every policy-bearing `wl_*` global |
 | `cl-tinywl` | framework | one file of compositor policy, deliberately close to `tinywl.c`'s shape |
-| `cl-umbra` | framework | layouts, workspaces, rules, config, live control, session |
+| `cl-coppice` | framework | layouts, workspaces, rules, config, live control, session |
 
 **Layering rule:** `cl-wayland-server` implements only globals that carry no policy
 (`wl_display`, `wl_registry`, `wl_callback`). Everything a user could disagree about —
@@ -118,7 +118,7 @@ Full rationale in `DECISIONS.md`; the ones that constrain phases 0-6:
 - **D7** CLOS subclassing instead of vtables; generic functions instead of
   `wl_signal`/`wl_listener`.
 - **D9** One thread owns the display; other threads post commands through `eventfd`.
-- **D10** `cl-umbra` v1 is daily-driver scope, no eye candy.
+- **D10** `cl-coppice` v1 is daily-driver scope, no eye candy.
 - **D14** The REPL is the control surface: exported functions, SLYNK for humans, a local eval
   channel for scripts. No command registry, no IPC protocol, no event bus.
 
@@ -555,7 +555,7 @@ still owed.
 
 **Demo:** the same desktop, now with the CPU near idle at 4K.
 
-### Phase 6 — `cl-umbra` v1: daily driver (12-17 weeks)
+### Phase 6 — `cl-coppice` v1: daily driver (12-17 weeks)
 
 Reduced from 14-20 by D14: the IPC message layer, its schemas and its conformance tests are
 gone; the control surface is exported functions plus a small eval channel.
@@ -567,10 +567,10 @@ gone; the control surface is exported functions plus a small eval channel.
 - **Workspaces:** independent per output, named, with hotplug restore.
 - **Rules:** app-id/title matching → workspace, layout, floating, size, output; layer-shell
   rules for bars/notifications.
-- **Config:** `~/.config/umbra/init.lisp` (D11), schema-validated sections, atomic reload
+- **Config:** `~/.config/coppice/init.lisp` (D11), schema-validated sections, atomic reload
   with rollback, line-numbered diagnostics, `--check-config`, keybind table, per-device
   input settings, output settings. Design in [`docs/config-and-control.md`](docs/config-and-control.md).
-- **Control surface:** package `umbra` of command and query functions, SLYNK for the human
+- **Control surface:** package `coppice` of command and query functions, SLYNK for the human
   REPL, and a local eval channel (0600 socket, forms in and printed values out, deadline, no
   debugger) for scripts, bars and tests. No command registry, no JSON protocol, no event bus
   (D14).
@@ -598,12 +598,12 @@ gone; the control surface is exported functions plus a small eval channel.
 6. Hotplug, suspend/resume, VT switch: no crash, no lost clients.
 7. Restart the compositor config 20 times live: no crash, bindings actually change, a
    broken config leaves the previous one running.
-8. A scripted control check: forms over the eval channel (`(umbra:workspaces)`,
-   `(umbra:dispatch :focus :direction :down)`) agree with what is on screen and behave
+8. A scripted control check: forms over the eval channel (`(coppice:workspaces)`,
+   `(coppice:dispatch :focus :direction :down)`) agree with what is on screen and behave
    exactly like the same keybinding; a runaway form is aborted by the deadline.
 9. A full working week without a compositor crash.
 
-**Demo:** the author's own desktop, for a week, with `cl-umbra` in the process list.
+**Demo:** the author's own desktop, for a week, with `cl-coppice` in the process list.
 
 ### Phase 7 — Parity and polish (open-ended)
 
@@ -679,7 +679,7 @@ and CF already owned, so the port calls them instead of writing them again.
 | `wlr_data_device_manager_create`, `seat_request_set_selection` | phase 6 (clipboard) |
 | `seat_request_cursor` | phase 5 (client cursor surfaces; a `set_cursor` surface is not a window and is not composited) |
 
-## 8. `cl-umbra` v1 scope (from Umbriel's feature list)
+## 8. `cl-coppice` v1 scope (from Umbriel's feature list)
 
 | Umbriel feature | v1 | Phase | Note |
 |---|---|---|---|
@@ -720,12 +720,12 @@ and CF already owned, so the port calls them instead of writing them again.
 ## 10. Open questions
 
 1. **SDK/extensibility**: should `cl-compositor-framework` be pitched at “other Lisp
-   compositor authors” (documented API, stable) or kept as `cl-umbra`'s internal engine?
+   compositor authors” (documented API, stable) or kept as `cl-coppice`'s internal engine?
    The former roughly doubles documentation effort and constrains refactoring.
 2. **Layouts as external programs**: with D14, layouts are objects in the image. Is an
    out-of-tree generator protocol (river-style) ever wanted, or is that compatibility we
    decline?
-3. **Where does `cl-umbra`'s line sit** between compositor and shell? Panels, notifiers and
+3. **Where does `cl-coppice`'s line sit** between compositor and shell? Panels, notifiers and
    lockers stay separate Wayland clients for crash isolation and reach state over the eval
    channel; the open part is whether a Lisp panel ships in-tree.
 4. **Testing hardware**: is a second machine (Intel/NVIDIA) available as a test target?
@@ -762,3 +762,7 @@ system family (**D5**).
 - pixman API docs — `pixman_image_composite32`, regions, transforms.
 - libinput event API docs — event types and getters.
 - Umbriel `docs/user/*` and `SCOPE.md` — the feature target and its boundaries.
+- StumpWM `stumpwm.texi` §"Interacting with the Lisp process" and `bindings.lisp` — the
+  control surface done in Lisp for twenty years: `C-t :` evaluating a form in the running WM,
+  the rc file as Lisp, and `defcommand`'s named commands with typed prompts. GPL-2+; the
+  reason D14 is defensible and the reason a compositor needs D9 (docs/prior-art.md).
