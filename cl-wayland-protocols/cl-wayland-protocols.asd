@@ -19,4 +19,6 @@ system is written by hand."
                   ((:module "stable"
                     :components
                     ((:module "xdg-shell"
-                      :components ((:wayland-protocol "xdg-shell")))))))))))
+                      :components ((:wayland-protocol "xdg-shell")))
+                     (:module "linux-dmabuf"
+                      :components ((:wayland-protocol "linux-dmabuf-v1")))))))))))
