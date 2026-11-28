@@ -241,10 +241,7 @@ another compositor's"
                                                            (get-universal-time)
                                                            (random 1000000))
                                      :runtime-dir (or (uiop:getenv "XDG_RUNTIME_DIR") "/tmp")))
-                   (multiple-value-bind (preparer presenter)
-                       (cf.backend.vt:make-vt-frame-hooks output)
-                     (setf (cf.backend.headless:compositor-frame-preparer compositor) preparer
-                           (cf.backend.headless:compositor-frame-presenter compositor) presenter))
+                   (cf.backend.vt:install-vt-frame-hooks compositor output)
                    (cf:inject-pointer-motion compositor (floor width 2) (floor height 2))
                    (cf:request-frame compositor)
                    (let ((target (cf:render-frame compositor)))

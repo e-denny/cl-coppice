@@ -885,6 +885,7 @@ frame clock, and `read-pixels' for golden tests (docs/memory-and-rendering.md §
    #:output-damage-bounds
    #:compositor-frame-change
    #:compositor-frame-copy
+   #:compositor-frame-repairer
    #:compositor-client-damage
    #:compositor-client-damage-region
    #:compositor-draw-ms
@@ -1007,6 +1008,8 @@ the compositor's (D58's DRM-SCANOUT-RENDER is what draws into the buffer).")
    ;; drawing, one frame at a time
    #:vt-output-frame-target
    #:make-vt-frame-hooks
+   #:install-vt-frame-hooks
+   #:vt-frame-repair-region
    #:render-vt-output
    #:present-vt-output
    ;; what each buffer may still be trusted to hold (D61)
@@ -1052,6 +1055,8 @@ owns, and the presentation step is attach + damage + commit.")
    #:vt-output-renderer
    #:vt-output-device
    #:make-vt-frame-hooks
+   #:install-vt-frame-hooks
+   #:vt-frame-repair-region
    #:start-nested
    #:stop-nested
    #:run-nested
@@ -1138,6 +1143,7 @@ that, so a compositor chooses it by binding START-SWITCHER.")
                 #:output-damage-bounds
                 #:compositor-frame-change
                 #:compositor-frame-copy
+                #:compositor-frame-repairer
                 #:compositor-client-damage
                 #:compositor-client-damage-region
                 #:compositor-renderer
@@ -1266,7 +1272,8 @@ that, so a compositor chooses it by binding START-SWITCHER.")
                 #:vt-output-height
                 #:vt-output-scanout
                 #:vt-output-device
-                #:make-vt-frame-hooks)
+                #:make-vt-frame-hooks
+                #:install-vt-frame-hooks)
   (:documentation
    "The compositor framework: everything wlroots provides, in Lisp.
 
@@ -1293,6 +1300,7 @@ docs/framework.md §1 follow.")
    #:output-damage-bounds
    #:compositor-frame-change
    #:compositor-frame-copy
+   #:compositor-frame-repairer
    #:compositor-client-damage
    #:compositor-draw-ms
    #:compositor-background-bounds
@@ -1374,6 +1382,8 @@ docs/framework.md §1 follow.")
    #:vt-output-scanout
    #:vt-output-device
    #:make-vt-frame-hooks
+   #:install-vt-frame-hooks
+   #:vt-frame-repair-region
    #:start-nested
    #:stop-nested
    #:run-nested

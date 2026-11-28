@@ -231,6 +231,8 @@ Semantics:
   rather than copy the frame upside down.  This is what a two-buffer backend repairs a
   missed frame with: the other buffer holds exactly that frame, with pixels that were
   committed when they were painted, so no client's live buffer is read outside its commit.
+  The region it is asked for is the debt minus what the frame will paint (D75), so the
+  repair never re-copies pixels the same frame is about to write.
 
 ## 7. The pixman renderer
 

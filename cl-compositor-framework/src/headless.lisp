@@ -91,6 +91,12 @@ SLOT-VALUE shows a different one."))
    ;; screen gained) and DAMAGE (what this frame had to paint): a frame can gain
    ;; nothing, paint nothing, and still have copied a frame's worth of pixels.
    (frame-copy :initform nil :accessor compositor-frame-copy)
+   ;; A third hook a backend may supply (D75): given the target and what this frame will
+   ;; paint, repair the part of the buffer's debt the paint will *not* cover -- for the VT
+   ;; backend, by copying it out of the other scanout buffer.  It runs after the damage is
+   ;; known and before the draw, which is the only order that lets the repair skip what is
+   ;; about to be painted anyway.  Returns the region it repaired, or NIL.
+   (frame-repairer :initform nil :accessor compositor-frame-repairer)
    ;; How long the last frame's pixels took to draw, in milliseconds: the number that
    ;; tells a backend painting too much from a client repainting too often.  The flip
    ;; wait is the backend's own, so it is measured there and not here (D66).
@@ -1278,7 +1284,7 @@ those for paint has to repaint pixels nobody touched (D66)."
       (render:region-add-box into rect)))
   into)
 
-(defun frame-damage (compositor items required)
+(defun frame-damage (compositor items required &key target repairer)
   "The device region this frame has to repaint, or :FULL.
 
 Two answers are merged here.  The *difference* between this frame's draw list and
@@ -1292,7 +1298,17 @@ merged into it, because the two are different facts: what changed on the screen 
 property of the frame, and what a buffer has to repaint because it is whole is a
 property of that buffer.  A backend that keeps per-buffer damage history records the
 former; recording the latter would make every following frame full after a buffer's
-first paint (D61)."
+first paint (D61).
+
+REPAIRER, when a backend supplies one (D75), is asked to supply the part of REQUIRED
+this frame will *not* paint -- the copy the VT backend makes from the other scanout
+buffer.  It runs here because this is the one place where both halves are known: what
+the frame paints, and what the buffer owes.  Its answer is all-or-nothing: a region
+means the whole remaining debt was repaired by copying it, NIL means it was not
+offered, and then the debt is painted as it always was.  That fallback is not
+decoration -- a resume forgets the frame history so that the pixels cannot be trusted,
+and copying from a buffer that may not have survived a sleep would put garbage on the
+screen; the copy declines and the frame repaints."
   (let ((previous (compositor-last-items compositor)))
     ;; Recorded first, for every path below: the clients' own damage is a fact about
     ;; this frame whatever the compositor then has to repaint because of it.
@@ -1303,6 +1319,9 @@ first paint (D61)."
             (or (compositor-client-damage-region compositor)
                 (setf (compositor-client-damage-region compositor)
                       (render:make-region))))))
+    ;; Cleared with the frame, so a frame that copied nothing cannot inherit the last
+    ;; frame's answer in the log or in the presenter's decision to flip.
+    (setf (compositor-frame-copy compositor) nil)
     (cond
       ((not (compositor-frame-history-p compositor))
        (setf (compositor-frame-change compositor) :full)
@@ -1321,11 +1340,19 @@ first paint (D61)."
             :full)
            (t
             (setf (compositor-frame-change compositor) change)
+            (when (and repairer target)
+              (setf (compositor-frame-copy compositor)
+                    (funcall repairer compositor target change)))
             (cond
-              ((eq required :full) :full)
+              ;; A buffer whose pixels cannot be trusted at all, and no copy: paint
+              ;; everything.  This is the resume-after-sleep path.
+              ((and (eq required :full) (null (compositor-frame-copy compositor)))
+               :full)
               (t
                (render:region-copy damage change)
-               (when required
+               ;; What was copied is already in the buffer; only an unrepaired debt is
+               ;; this frame's to paint.
+               (when (and required (null (compositor-frame-copy compositor)))
                  (render:region-union damage damage required))
                (render:region-intersect-rect
                 damage damage 0 0 (compositor-device-width compositor)
@@ -1388,7 +1415,12 @@ because those are answers to clients, not to pixels (D48)."
       ;; The tree is final now, so this is the one list both the damage and the
       ;; draw read: they cannot disagree about what the frame contains (D48).
       (let* ((items (scene:scene-draw-list scene))
-             (damage (frame-damage compositor items required))
+             ;; FRAME-DAMAGE asks the repairer itself, because the question it answers --
+             ;; what of the debt will the paint not cover -- needs the change as well as
+             ;; the debt (D75).  A backend without one gets its debt merged, as before.
+             (damage (frame-damage compositor items required
+                                   :target target
+                                   :repairer (compositor-frame-repairer compositor)))
              (full (eq damage :full))
              (empty (and (not full) (render:region-empty-p damage)))
              (drawn '()))

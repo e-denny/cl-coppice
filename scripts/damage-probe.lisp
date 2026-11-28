@@ -349,12 +349,7 @@ leak, and they are still open at this point on purpose."
                                                          (get-universal-time))
                                    :runtime-dir directory)
                        *compositor* compositor)
-                 (multiple-value-bind (preparer presenter)
-                     (cf.backend.vt:make-vt-frame-hooks output)
-                   (setf (cf.backend.headless:compositor-frame-preparer compositor)
-                         preparer
-                         (cf.backend.headless:compositor-frame-presenter compositor)
-                         presenter))
+                 (cf.backend.vt:install-vt-frame-hooks compositor output)
                  (measure-rotation output scanout width height)
                  (measure-sentinel output scanout width height)
                  (note "partial frames measured on ~A: ~D" path (partial)))

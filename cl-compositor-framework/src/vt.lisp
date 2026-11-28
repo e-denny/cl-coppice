@@ -105,6 +105,10 @@
    ;; presenter can write it down: which buffer, and what that buffer had to owe.
    (current-buffer :initform nil :accessor vt-output-current-buffer)
    (current-required :initform nil :accessor vt-output-current-required)
+   ;; The same answer as a *region* rather than a box, because the repair subtracts what
+   ;; the frame is about to paint from it and that question needs rectangles: two debts
+   ;; with one box are not the same debt (D75).
+   (current-required-region :initform nil :accessor vt-output-current-required-region)
    ;; The part of that debt this frame repaired by *copying* from the other scanout
    ;; buffer instead of painting it (D74): a region, or NIL when the frame owed
    ;; nothing it could copy.  The region belongs to this output -- it is either the
@@ -302,6 +306,7 @@ has painted, which is :FULL and not a stale claim about pixels."
         (vt-output-current-frame output) nil
         (vt-output-current-buffer output) nil
         (vt-output-current-required output) nil
+        (vt-output-current-required-region output) nil
         (vt-output-current-copied output) nil)
   ;; A flip clock that counted across a VT switch would report the gap since the last
   ;; frame before somebody else had the screen as this frame's period.
@@ -661,8 +666,33 @@ must either merge it into its own region or draw before the next prepare."
                 (render:region-union region region (cdr entry)))
               region))))))))
 
-(defun vt-output-copy-repair (output buffer target next-frame required)
-  "Repair what BUFFER owes by copying it from the other scanout buffer; region or NIL.
+(defun vt-frame-repair-region (output required damage target)
+  "What of REQUIRED the copy has to supply because the frame will not paint it; or NIL.
+
+REQUIRED is this buffer's debt -- what it missed -- and DAMAGE is what the frame is about
+to paint.  Copying the part the paint already covers was D74's waste: on a steady
+animation the debt *is* the change, so every frame copied a box and then painted the same
+box over it (51% of frames5's lines read `px=46656/1 cpy=46656/1`).  The repair is
+therefore the difference, and it is empty -- NIL, no draw at all -- whenever the frame's
+own change covers the debt.
+
+The answer is a region this output owns and reuses; the caller must copy it before the
+next prepare."
+  (when (and required (not (eq damage :full)))
+    (let ((scratch (or (vt-output-copy-scratch output)
+                       (setf (vt-output-copy-scratch output) (render:make-region)))))
+      (cond
+        ((eq required :full)
+         (render:region-set-rect scratch 0 0
+                                 (render:target-width target)
+                                 (render:target-height target)))
+        (t (render:region-copy scratch required)))
+      (render:region-subtract scratch scratch damage)
+      (unless (render:region-empty-p scratch)
+        scratch))))
+
+(defun vt-output-copy-repair (output buffer target next-frame region)
+  "Copy REGION from the other scanout buffer into TARGET; REGION, or NIL if it did not.
 
 Two scanout buffers alternate, so the buffer the display is not reading holds exactly
 the frame this one missed -- frame NEXT-FRAME - 1 -- with pixels that were committed
@@ -673,35 +703,23 @@ place (Emacs used one shm buffer for thousands of frames) can then be sampled
 mid-paint -- a one-refresh flash of that window (D74, D73's point 3).
 
 The copy is offered only when the other buffer is exactly one frame old and its target
-still exists.  Both are false on the first frame, after a disable, and whenever a
-frame was skipped; then the answer is NIL and the caller paints, which is merely
-slower and always correct.
+still exists.  Both are false on the first frame, after a disable, and whenever a frame
+was skipped; then the answer is NIL and the caller paints, which is merely slower and
+always correct.
 
-REQUIRED is this buffer's debt as VT-BUFFER-REPAINT-REGION answered it, :full included:
-copying the whole of a one-frame-old buffer is exactly the frame it holds, so a fresh
-buffer is repaired by one blit rather than a full composite."
+REGION is what the frame will not paint (VT-FRAME-REPAIR-REGION); a :full debt arrives
+as the whole target's rectangle, because copying the whole of a one-frame-old buffer is
+exactly the frame it holds."
   (let* ((scanout (vt-output-scanout output))
          (other (and scanout
                      (find-if (lambda (candidate) (not (eq candidate buffer)))
                               (drm:drm-scanout-buffers scanout))))
          (source (and other (gethash other (vt-output-targets output)))))
     (when (and source
+               (not (render:region-empty-p region))
                (eql (gethash other (vt-output-buffer-frames output)) (1- next-frame)))
-      (let ((region
-              (if (eq required :full)
-                  (let ((scratch (or (vt-output-copy-scratch output)
-                                     (setf (vt-output-copy-scratch output)
-                                           (render:make-region)))))
-                    (render:region-set-rect scratch 0 0
-                                            (render:target-width target)
-                                            (render:target-height target))
-                    scratch)
-                  required)))
-        ;; A buffer that owes nothing has nothing to copy: asking a renderer to copy
-        ;; an empty region would still be a draw, and would still have to be reported.
-        (when (and (not (render:region-empty-p region))
-                   (render:copy-target-region source target region))
-          region)))))
+      (when (render:copy-target-region source target region)
+        region))))
 
 (defun record-vt-frame-damage (output frame change)
   "Remember what FRAME changed on the screen: CHANGE, or NIL for `everything'.
@@ -876,13 +894,16 @@ last frame.  The presenter records the *compositor's* change -- not the merged r
 with nothing to show does not flip at all, since a flip costs a vblank's wait and
 paints no pixels (D50).
 
-The third value is what this frame **copied** instead of painting (D74).  The buffer the
-display is not reading holds exactly the frame this one missed, so the debt is repaired
-by one copy out of it: no client's buffer is read at a moment that client did not choose,
-which is what a repair that re-composited used to do -- and a client painting in place
-could be caught half-painted, a one-refresh flash.  When the copy is not certainly right
-(the first frame, after a disable, a skipped frame) the value is NIL and the debt is
-painted, which is slower and always correct."
+The third value is a *repairer*, and it exists because the repair depends on a question
+the preparer cannot answer: what will this frame paint?  The buffer the display is not
+reading holds exactly the frame this one missed, so the debt is repaired by one copy out
+of it -- no client's buffer is read at a moment that client did not choose, which is what
+a repair that re-composited used to do (D74) -- but only the part the frame's own change
+does not already cover, or a steady animation copies the box it then paints (D75).  So
+the compositor calls the repairer after it has the damage and before it draws.
+
+When the copy is not certainly right (the first frame, after a disable, a skipped frame)
+the answer is NIL and the debt is painted, which is slower and always correct."
   (when frame-log
     (setf (vt-output-frame-log output) frame-log))
   (values (lambda (compositor)
@@ -894,14 +915,7 @@ painted, which is slower and always correct."
                        ;; Asked before this buffer's recorded frame moves: the answer
                        ;; is "what has it missed", and after the SETF it would
                        ;; always be "nothing".
-                       (required (vt-buffer-repaint-region output buffer next-frame))
-                       (target (vt-output-frame-target output buffer))
-                       ;; Repair that debt by copying it when the other buffer holds
-                       ;; exactly the frame this one missed (D74).  When it does, the
-                       ;; pixels are already in TARGET, and REQUIRED is no longer this
-                       ;; frame's to paint -- it was copied, not composited.
-                       (copied (vt-output-copy-repair output buffer target
-                                                      next-frame required)))
+                       (required (vt-buffer-repaint-region output buffer next-frame)))
                   ;; The frame number is consumed before the draw and recorded on the
                   ;; buffer before the present, so the history and the next prepare
                   ;; agree about this buffer's age even when nothing is flipped.
@@ -910,10 +924,14 @@ painted, which is slower and always correct."
                         (vt-output-current-buffer output) buffer
                         (vt-output-current-required output)
                         (if (eq required :full) :full (render:region-bounds required))
-                        (vt-output-current-copied output) copied)
+                        ;; Kept as a region and not a box: the repairer subtracts what
+                        ;; the frame will paint from it, which is a question about
+                        ;; rectangles (D75).
+                        (vt-output-current-required-region output) required
+                        (vt-output-current-copied output) nil)
                   (setf (gethash buffer (vt-output-buffer-frames output))
                         next-frame)
-                  (values target (unless copied required) copied)))))
+                  (values (vt-output-frame-target output buffer) required)))))
           (lambda (compositor target damage)
             (when (vt-output-enabled-p output)
               (let ((frame (vt-output-current-frame output))
@@ -999,4 +1017,34 @@ painted, which is slower and always correct."
                         (and event (drm:drm-device-flips
                                     (drm:drm-scanout-device scanout)))
                         :wait-ms wait-ms
-                        :gap-ms gap-ms))))))))))))))
+                        :gap-ms gap-ms))))))))))))
+          ;; The third hook: what of the debt this frame is not going to paint is copied
+          ;; from the other scanout buffer (D74), minus what it will paint (D75).
+          (lambda (compositor target damage)
+            (declare (ignore compositor))
+            (setf (vt-output-current-copied output) nil)
+            (when (vt-output-enabled-p output)
+              (let ((region (vt-frame-repair-region
+                             output (vt-output-current-required-region output)
+                             damage target)))
+                (when region
+                  (setf (vt-output-current-copied output)
+                        (vt-output-copy-repair output
+                                               (vt-output-current-buffer output)
+                                               target
+                                               (vt-output-current-frame output)
+                                               region))))))))
+
+(defun install-vt-frame-hooks (compositor output &key frame-log)
+  "Wire COMPOSITOR's frames to OUTPUT: which buffer, what to repair, when to flip.
+
+One call rather than three SETFs (D75), because the three hooks are one contract and only
+one of the omissions is visible: a compositor given a preparer and a presenter but no
+repairer still draws correct frames -- it paints the debt instead of copying it -- so it
+is slower by exactly the copy, and nothing on screen says so.  Returns COMPOSITOR."
+  (multiple-value-bind (preparer presenter repairer)
+      (make-vt-frame-hooks output :frame-log frame-log)
+    (setf (headless:compositor-frame-preparer compositor) preparer
+          (headless:compositor-frame-presenter compositor) presenter
+          (headless:compositor-frame-repairer compositor) repairer)
+    compositor))

@@ -613,11 +613,14 @@ the copy is pinned by a pixman unit test, a byte-for-byte case in clause 27 (a c
 frame against the same frame painted whole) and a copy between two imported scanout
 targets in clause 28.  It is confirmed on the screen (`frames5.log`: whole-window
 re-composites fell from 449 frames in frames4 to 116, all inside two window-drag clusters,
-and 670 frames copied a whole window instead).  What it deliberately does not have yet: a
-*translucent* window above another client's visible change is still re-sampled (the general
-answer is the per-buffer texture cache, which snapshots a buffer at commit); the copy is one
-draw per rectangle, not a scissored blit; and the copy is unconditional, so a steady
-animation copies the box it then paints (D74's next slice: copy `debt \ change`).
+and 670 frames copied a whole window instead).  D75 then took the copy's *unconditional*
+part out: what is repaired is the debt minus what the frame will paint, so a steady
+animation (`px` and `cpy` the same box on 51% of frames5's lines) copies nothing --
+`frame-damage` asks the backend's repairer once both the change and the debt are known.
+What it deliberately does not have yet: a *translucent* window above another client's
+visible change is still re-sampled (the general answer is the per-buffer texture cache,
+which snapshots a buffer at commit); the copy is one draw per rectangle, not a scissored
+blit; and it is still outside `draw=`.
 
 ### Phase 6 — `cl-coppice` v1: daily driver (12-17 weeks)
 

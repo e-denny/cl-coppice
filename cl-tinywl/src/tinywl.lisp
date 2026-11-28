@@ -623,10 +623,9 @@ needs a seat that is usable now, which is what dispatch inside OPEN-SESSION is f
                                :runtime-dir (or runtime-dir
                                                 (uiop:getenv "XDG_RUNTIME_DIR"))
                                :renderer (or renderer (cf.render:reference-renderer))))
-            (multiple-value-bind (preparer presenter)
-                (vt:make-vt-frame-hooks output :frame-log frame-log)
-              (setf (headless:compositor-frame-preparer tinywl) preparer
-                    (headless:compositor-frame-presenter tinywl) presenter))
+            ;; Three hooks, one call: the repairer that copies a missed frame out of the
+            ;; other scanout buffer is the one that is silent when forgotten (D75).
+            (vt:install-vt-frame-hooks tinywl output :frame-log frame-log)
             ;; A VT switch back is a screen that must be redrawn, and the seat's
             ;; hook is the only thing that knows it happened.
             (seat:add-session-enable-hook

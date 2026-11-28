@@ -1073,11 +1073,7 @@ descriptor back."
                                  :runtime-dir ,directory)))
               (unwind-protect
                    (progn
-                     (multiple-value-bind (preparer presenter)
-                         (vt:make-vt-frame-hooks ,output)
-                       (setf (headless:compositor-frame-preparer ,compositor) preparer
-                             (headless:compositor-frame-presenter ,compositor)
-                             presenter))
+                     (vt:install-vt-frame-hooks ,compositor ,output)
                      (locally ,@body))
                 (srv:close-display (cf:compositor-display ,compositor))
                 (vt:close-vt-output ,output)))
@@ -1179,6 +1175,59 @@ descriptor back."
                :frame 5 :sequence 5 :buffer 1 :damage nil :flip nil :elapsed 1.6)))
     (ok (search " px=empty cpy=empty flip=none" line)
         (format nil "a frame that copied nothing says empty, not zero: ~A" line))))
+
+(deftest the-repair-is-the-debt-minus-what-the-frame-paints
+  ;; D74 repaired the buffer's whole debt by copying it.  D75 subtracts what the frame is
+  ;; about to paint, because on a steady animation those are the same pixels: copying them
+  ;; first is a second write of the same box.  The arithmetic is a pure function so that
+  ;; the subtraction can be asked about directly, without a card or a frame.
+  (with-vt-frames (output compositor :width 200 :height 150)
+    (declare (ignore compositor))
+    (let ((debt (render:make-region))
+          (damage (render:make-region))
+          (target (render:make-target 40 30)))
+      (unwind-protect
+           (progn
+             (render:region-add debt 0 0 10 10)
+             (render:region-add damage 0 0 10 5)
+             (let ((repair (vt:vt-frame-repair-region output debt damage target)))
+               (ok (= 50 (render:region-area repair))
+                   "the half of the debt the frame does not paint is the half copied")
+               (ok (equal '(0 5 10 5) (render:region-bounds repair))
+                   (format nil "and it is the lower half, not the upper: ~S"
+                           (render:region-bounds repair))))
+             (render:region-set-rect damage 0 0 10 10)
+             (ok (null (vt:vt-frame-repair-region output debt damage target))
+                 "a debt the frame paints whole needs no copy at all")
+             (ok (null (vt:vt-frame-repair-region output debt :full target))
+                 "and a full frame copies nothing")
+             (let ((whole (vt:vt-frame-repair-region output :full damage target)))
+               (ok (= (- (* 40 30) 100) (render:region-area whole))
+                   (format nil "an untrustworthy buffer is the whole target minus the paint: ~D"
+                           (render:region-area whole))))
+             (ok (null (vt:vt-frame-repair-region output nil damage target))
+                 "and a buffer that owes nothing is not repaired"))
+        (render:destroy-target target)
+        (render:destroy-region debt)
+        (render:destroy-region damage)))))
+
+(deftest a-debt-the-frame-itself-paints-is-not-copied
+  ;; The other half of D75, through the hooks: moving the pointer back to where it was
+  ;; makes this frame's change the same band as the previous frame's, which is the debt.
+  ;; The frame paints it, so nothing is copied -- the case that was 51% of frames5's lines.
+  (with-vt-frames (output compositor :width 200 :height 150)
+    (cf:render-frame compositor)                  ; 1: full, into buffer A
+    (cf:render-frame compositor)                  ; 2: copy of A, into B
+    (cf:inject-pointer-motion compositor 50 40)
+    (cf:render-frame compositor)                  ; 3: paints the band into A
+    (let ((band (cf:output-damage-bounds compositor)))
+      (cf:inject-pointer-motion compositor 0 0)   ; back to where the pointer started
+      (cf:render-frame compositor)                ; 4: the same band again, into B
+      (ok (equal band (cf:output-damage-bounds compositor))
+          (format nil "the frame's change is the band it owes: ~S vs ~S"
+                  (cf:output-damage-bounds compositor) band))
+      (ok (null (headless:compositor-frame-copy compositor))
+          "so it paints it, and copies nothing over the top"))))
 
 (deftest a-damaged-frame-leaves-the-pixels-it-did-not-damage-alone
   ;; The claim a full repaint would hide: the buffer this frame draws into is not
@@ -1663,10 +1712,7 @@ check that a frame drawn into one buffer was not flipped over another."
 (deftest the-vt-hooks-write-one-line-per-frame
   (with-vt-frames (output compositor :width 200 :height 150)
     (let ((log (make-string-output-stream)))
-      (multiple-value-bind (preparer presenter)
-          (vt:make-vt-frame-hooks output :frame-log log)
-        (setf (headless:compositor-frame-preparer compositor) preparer
-              (headless:compositor-frame-presenter compositor) presenter))
+      (vt:install-vt-frame-hooks compositor output :frame-log log)
       (cf:render-frame compositor)
       (cf:render-frame compositor)
       ;; A frame with nothing to show: no pixels, no flip, and still a line.

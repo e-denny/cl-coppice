@@ -369,6 +369,8 @@ explicitly authorized step (it maps a window on the user's desktop).
       byte-identical (gate clause 27, D70)
 - [x] a buffer's debt is copied from the other scanout buffer, not re-composited, so a
       repair reads no client's live buffer; `cpy=` in the frame log (D74)
+- [x] and only the part of it the frame will not paint, so an animation copies nothing
+      (D75)
 
 **Gate:** phase 4 session on the GL renderer with measured frame/CPU/GPU times; dmabuf
 clients render and fall back correctly -- one GL and one **Vulkan** (`vkcube` or a GTK 4
