@@ -976,6 +976,65 @@ the cost the cache will remove."
   (%gl-tex-image-2d +gl-texture-2d+ 0 +gl-rgba+ width height 0
                     +gl-rgba+ +gl-unsigned-byte+ pointer))
 
+(defmethod copy-target-region ((source gles2-target) (target gles2-target) region)
+  "Copy REGION of SOURCE into TARGET by drawing SOURCE's texture at 1:1.
+
+GLES2 has no glBlitFramebuffer (that arrived in GLES3), but a copy needs no new
+machinery: the renderer already draws a texture into a rectangle through the seam's
+transform, and with the two targets the same size an identity transform makes that
+draw exactly a copy.  The target's clip does the restricting, so a debt with seven
+rectangles is seven draws -- the same shape as every other draw in this file.
+
+The flip check is not defensive padding: a dma-buf target is read by the CRTC with
+its first row on top, an owned target is read back with its last row first (D71), so
+a pair that disagreed would copy the frame upside down.  Both scanout targets are
+imports and always agree; the check keeps a future mixed pair from being wrong in
+silence."
+  (unless (eq (target-flip-y source) (target-flip-y target))
+    (return-from copy-target-region nil))
+  (let ((previous-clip (when (target-clipped-p target)
+                         (let ((copy (make-region)))
+                           (region-copy copy (target-clip target))
+                           copy))))
+    (unwind-protect
+         (progn
+           (bind-target target)
+           ;; SRC, not OVER: a repair replaces what the buffer held, and a blended
+           ;; copy of an opaque frame is the same pixels only by luck.
+           (%gl-disable +gl-blend+)
+           (target-set-clip target region)
+           (call-with-clip
+            target
+            (lambda ()
+              ;; Deliberately NOT DRAW-TEXTURE: that draws a *buffer*, whose first row
+              ;; in memory is the frame's top, and a target's first row is not (an
+              ;; owned target's row 0 is the frame's bottom, an imported one's is its
+              ;; top -- TARGET-FLIP-Y).  A copy is texture row to texture row, so the
+              ;; quad is built the other way up (:FLIP-Y NIL) and the texcoords run
+              ;; 0 to 1: destination row R then samples source row R for a pair that
+              ;; agrees about which row is first, which is the check above.
+              (let ((program (renderer-texture-program (target-renderer target))))
+                (%gl-bind-texture +gl-texture-2d+ (target-texture source))
+                (%gl-tex-parameter-i +gl-texture-2d+ +gl-texture-min-filter+ +gl-nearest+)
+                (%gl-tex-parameter-i +gl-texture-2d+ +gl-texture-mag-filter+ +gl-nearest+)
+                (%gl-use-program (program-id program))
+                (when (>= (program-texture-sampler program) 0)
+                  (%gl-uniform-1i (program-texture-sampler program) 0))
+                ;; Not opaque: a copy keeps the alpha it found.
+                (when (>= (program-opaque-source program) 0)
+                  (%gl-uniform-1i (program-opaque-source program) 0))
+                (draw-quad program
+                           (quad-positions 0 0 (target-width target) (target-height target)
+                                           (target-width target) (target-height target)
+                                           :flip-y nil)
+                           (vector 0.0 0.0 1.0 0.0 0.0 1.0 1.0 1.0)))))
+           t)
+      (if previous-clip
+          (target-set-clip target previous-clip)
+          (target-clear-clip target))
+      (when previous-clip
+        (destroy-region previous-clip)))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; Drawing
 ;;; ---------------------------------------------------------------------------

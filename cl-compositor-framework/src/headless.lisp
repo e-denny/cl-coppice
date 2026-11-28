@@ -85,6 +85,12 @@ SLOT-VALUE shows a different one."))
    ;; nothing is an empty box and not a guess.
    (client-damage :initform nil :accessor compositor-client-damage)
    (client-damage-region :initform nil :accessor compositor-client-damage-region)
+   ;; What this frame repaired by *copying* from the other buffer instead of painting
+   ;; (D74): a region, or NIL.  It is the backend's answer, not the scene's -- the
+   ;; backend owns both buffers -- and it is a third fact beside CHANGE (what the
+   ;; screen gained) and DAMAGE (what this frame had to paint): a frame can gain
+   ;; nothing, paint nothing, and still have copied a frame's worth of pixels.
+   (frame-copy :initform nil :accessor compositor-frame-copy)
    ;; How long the last frame's pixels took to draw, in milliseconds: the number that
    ;; tells a backend painting too much from a client repainting too often.  The flip
    ;; wait is the backend's own, so it is measured there and not here (D66).
@@ -1350,13 +1356,20 @@ nothing and presents nothing -- but still releases buffers and fires callbacks,
 because those are answers to clients, not to pixels (D48)."
   (let* ((preparer (compositor-frame-preparer compositor))
          (target nil)
-         (required nil))
+         (required nil)
+         (copied nil))
     (if preparer
-        (multiple-value-setq (target required) (funcall preparer compositor))
+        (multiple-value-setq (target required copied) (funcall preparer compositor))
         (setf target (compositor-target compositor)))
     (unless target
       (return-from render-frame nil))
     (setf (compositor-target compositor) target)
+    ;; What the backend copied into TARGET before the scene ran.  It is recorded here
+    ;; rather than derived from DAMAGE because it is the opposite claim: DAMAGE is
+    ;; what this frame painted, and a copied region is what it deliberately did not
+    ;; paint (D74).  The presenter reads it to decide whether there is anything to
+    ;; present at all.
+    (setf (compositor-frame-copy compositor) copied)
     (let ((scene (compositor-scene compositor)))
       ;; The compositor decides whether this output draws a pointer image; the scene
       ;; draws what it is told.  One flag, projected here rather than duplicated:

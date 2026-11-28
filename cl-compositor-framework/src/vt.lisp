@@ -104,7 +104,14 @@
    ;; What the preparer was asked to answer for the frame being drawn, so the
    ;; presenter can write it down: which buffer, and what that buffer had to owe.
    (current-buffer :initform nil :accessor vt-output-current-buffer)
-   (current-required :initform nil :accessor vt-output-current-required))
+   (current-required :initform nil :accessor vt-output-current-required)
+   ;; The part of that debt this frame repaired by *copying* from the other scanout
+   ;; buffer instead of painting it (D74): a region, or NIL when the frame owed
+   ;; nothing it could copy.  The region belongs to this output -- it is either the
+   ;; repaint region of the buffer being drawn or COPY-SCRATCH -- so the frame log can
+   ;; ask it for an area without owning anything.
+   (current-copied :initform nil :accessor vt-output-current-copied)
+   (copy-scratch :initform nil :accessor vt-output-copy-scratch))
   (:documentation
    "One screen, on a card the seat opens, that comes back by itself.
 
@@ -294,7 +301,8 @@ has painted, which is :FULL and not a stale claim about pixels."
         (vt-output-frame-sequence output) 0
         (vt-output-current-frame output) nil
         (vt-output-current-buffer output) nil
-        (vt-output-current-required output) nil)
+        (vt-output-current-required output) nil
+        (vt-output-current-copied output) nil)
   ;; A flip clock that counted across a VT switch would report the gap since the last
   ;; frame before somebody else had the screen as this frame's period.
   (setf (vt-output-frame-log-last-flip output) nil)
@@ -653,6 +661,48 @@ must either merge it into its own region or draw before the next prepare."
                 (render:region-union region region (cdr entry)))
               region))))))))
 
+(defun vt-output-copy-repair (output buffer target next-frame required)
+  "Repair what BUFFER owes by copying it from the other scanout buffer; region or NIL.
+
+Two scanout buffers alternate, so the buffer the display is not reading holds exactly
+the frame this one missed -- frame NEXT-FRAME - 1 -- with pixels that were committed
+when they were painted.  Repairing the debt by copying that region costs one blit and
+reads no client at all.  Re-compositing the windows to rebuild the frame instead reads
+every client's buffer again, at a moment no client chose, and a client that paints in
+place (Emacs used one shm buffer for thousands of frames) can then be sampled
+mid-paint -- a one-refresh flash of that window (D74, D73's point 3).
+
+The copy is offered only when the other buffer is exactly one frame old and its target
+still exists.  Both are false on the first frame, after a disable, and whenever a
+frame was skipped; then the answer is NIL and the caller paints, which is merely
+slower and always correct.
+
+REQUIRED is this buffer's debt as VT-BUFFER-REPAINT-REGION answered it, :full included:
+copying the whole of a one-frame-old buffer is exactly the frame it holds, so a fresh
+buffer is repaired by one blit rather than a full composite."
+  (let* ((scanout (vt-output-scanout output))
+         (other (and scanout
+                     (find-if (lambda (candidate) (not (eq candidate buffer)))
+                              (drm:drm-scanout-buffers scanout))))
+         (source (and other (gethash other (vt-output-targets output)))))
+    (when (and source
+               (eql (gethash other (vt-output-buffer-frames output)) (1- next-frame)))
+      (let ((region
+              (if (eq required :full)
+                  (let ((scratch (or (vt-output-copy-scratch output)
+                                     (setf (vt-output-copy-scratch output)
+                                           (render:make-region)))))
+                    (render:region-set-rect scratch 0 0
+                                            (render:target-width target)
+                                            (render:target-height target))
+                    scratch)
+                  required)))
+        ;; A buffer that owes nothing has nothing to copy: asking a renderer to copy
+        ;; an empty region would still be a draw, and would still have to be reported.
+        (when (and (not (render:region-empty-p region))
+                   (render:copy-target-region source target region))
+          region)))))
+
 (defun record-vt-frame-damage (output frame change)
   "Remember what FRAME changed on the screen: CHANGE, or NIL for `everything'.
 
@@ -754,7 +804,8 @@ would tear."
                                   damage change required client flip kernel-sequence
                                   user-data expected-user-data draw-ms wait-ms gap-ms
                                   elapsed damage-area damage-rectangles
-                                  client-area client-rectangles)
+                                  client-area client-rectangles
+                                  copy copy-area copy-rectangles)
   "One frame as one line; pure, so its shape is a test.
 
 FLIP is false for a frame that painted nothing and was not presented.  The two
@@ -764,7 +815,12 @@ and a smaller one means the wait was satisfied by a flip that came before it.
 CLIENT is what the clients said they painted, which is not CHG: CHG also holds what
 the compositor inferred from a node moving or a buffer being swapped, and a client
 that damages nothing is an empty CLIENT and a whole window of CHG if it swapped
-buffers."
+buffers.
+
+COPY is the part of the frame's work done as a copy from the other scanout buffer
+rather than as a composite (D74).  It is a separate field because it is a separate
+claim: a frame that copied a whole window read no client's buffer at all, and printing
+that as PX would make a repair look like the flash it was meant to prevent."
   (concatenate
    'string
    (format nil "vt-frame f=~D seq=~D buf=~D front=~D->~D dmg=~A chg=~A cli=~A req=~A"
@@ -773,14 +829,22 @@ buffers."
            (format-vt-frame-box client) (format-vt-frame-box required))
    ;; AREA is what matters for reading a flicker: bounds cannot tell one big repaint
    ;; from two small ones far apart, and whether the frame painted much more than the
-   ;; client changed is the question a stutter or a flash asks.
-   (cond
-     ((null damage) (format nil " t=~,1Fs px=empty" (or elapsed 0.0)))
-     ((eql damage :full) (format nil " t=~,1Fs px=full" (or elapsed 0.0)))
-     (t (format nil " t=~,1Fs px=~D/~D cli-px=~D/~D"
-                (or elapsed 0.0)
-                (or damage-area 0) (or damage-rectangles 0)
-                (or client-area 0) (or client-rectangles 0))))
+   ;; client changed is the question a stutter or a flash asks.  CPY is the part of
+   ;; that work the frame did as a copy from the other scanout buffer rather than a
+   ;; composite: a frame that repairs a debt this way read no client buffer at all,
+   ;; which is the difference between a repair and a flash (D74).
+   (concatenate
+    'string
+    (cond
+      ((null damage) (format nil " t=~,1Fs px=empty" (or elapsed 0.0)))
+      ((eql damage :full) (format nil " t=~,1Fs px=full" (or elapsed 0.0)))
+      (t (format nil " t=~,1Fs px=~D/~D cli-px=~D/~D"
+                 (or elapsed 0.0)
+                 (or damage-area 0) (or damage-rectangles 0)
+                 (or client-area 0) (or client-rectangles 0))))
+    (if copy
+        (format nil " cpy=~D/~D" (or copy-area 0) (or copy-rectangles 0))
+        " cpy=empty"))
    (if (null flip)
        " flip=none"
        (format nil " flip=ud=~@[~D~]/~@[~D~] kseq=~@[~D~] draw=~,1Fms wait=~,1Fms ~
@@ -810,7 +874,15 @@ of the frame it missed, and the compositor merges that with what changed since i
 last frame.  The presenter records the *compositor's* change -- not the merged region
 -- because that is what the other buffer will owe when it comes round (D61); a frame
 with nothing to show does not flip at all, since a flip costs a vblank's wait and
-paints no pixels (D50)."
+paints no pixels (D50).
+
+The third value is what this frame **copied** instead of painting (D74).  The buffer the
+display is not reading holds exactly the frame this one missed, so the debt is repaired
+by one copy out of it: no client's buffer is read at a moment that client did not choose,
+which is what a repair that re-composited used to do -- and a client painting in place
+could be caught half-painted, a one-refresh flash.  When the copy is not certainly right
+(the first frame, after a disable, a skipped frame) the value is NIL and the debt is
+painted, which is slower and always correct."
   (when frame-log
     (setf (vt-output-frame-log output) frame-log))
   (values (lambda (compositor)
@@ -822,7 +894,14 @@ paints no pixels (D50)."
                        ;; Asked before this buffer's recorded frame moves: the answer
                        ;; is "what has it missed", and after the SETF it would
                        ;; always be "nothing".
-                       (required (vt-buffer-repaint-region output buffer next-frame)))
+                       (required (vt-buffer-repaint-region output buffer next-frame))
+                       (target (vt-output-frame-target output buffer))
+                       ;; Repair that debt by copying it when the other buffer holds
+                       ;; exactly the frame this one missed (D74).  When it does, the
+                       ;; pixels are already in TARGET, and REQUIRED is no longer this
+                       ;; frame's to paint -- it was copied, not composited.
+                       (copied (vt-output-copy-repair output buffer target
+                                                      next-frame required)))
                   ;; The frame number is consumed before the draw and recorded on the
                   ;; buffer before the present, so the history and the next prepare
                   ;; agree about this buffer's age even when nothing is flipped.
@@ -830,10 +909,11 @@ paints no pixels (D50)."
                         (vt-output-current-frame output) next-frame
                         (vt-output-current-buffer output) buffer
                         (vt-output-current-required output)
-                        (if (eq required :full) :full (render:region-bounds required)))
+                        (if (eq required :full) :full (render:region-bounds required))
+                        (vt-output-current-copied output) copied)
                   (setf (gethash buffer (vt-output-buffer-frames output))
                         next-frame)
-                  (values (vt-output-frame-target output buffer) required)))))
+                  (values target (unless copied required) copied)))))
           (lambda (compositor target damage)
             (when (vt-output-enabled-p output)
               (let ((frame (vt-output-current-frame output))
@@ -844,8 +924,11 @@ paints no pixels (D50)."
                                          :full
                                          (render:region-bounds change)))
                          (scanout (vt-output-scanout output))
-                         (present-p (not (and (not (eq damage :full))
-                                              (render:region-empty-p damage))))
+                         (present-p (or (not (and (not (eq damage :full))
+                                                  (render:region-empty-p damage)))
+                                        (let ((copied (vt-output-current-copied output)))
+                                          (and copied
+                                               (not (render:region-empty-p copied))))))
                          (front-before (drm:drm-scanout-front scanout))
                          (event nil)
                          (wait-ms nil)
@@ -873,13 +956,18 @@ paints no pixels (D50)."
                                         (setf (vt-output-frame-log-start output)
                                               (ffi:monotonic-seconds))))
                              (client-region (headless:compositor-client-damage-region
-                                             compositor)))
+                                             compositor))
+                             (copied (vt-output-current-copied output)))
                         (multiple-value-bind (damage-area damage-rectangles)
                             (if (or (eq damage :full) (null damage))
                                 (values nil nil)
                                 (render:region-area damage))
                           (multiple-value-bind (client-area client-rectangles)
                               (render:region-area client-region)
+                            (multiple-value-bind (copy-area copy-rectangles)
+                                (if copied
+                                    (render:region-area copied)
+                                    (values nil nil))
                             (write-vt-frame-line
                              log
                              (format-vt-frame-line
@@ -888,6 +976,9 @@ paints no pixels (D50)."
                               :damage-rectangles damage-rectangles
                               :client-area client-area
                               :client-rectangles client-rectangles
+                              :copy (and copied (render:region-bounds copied))
+                              :copy-area copy-area
+                              :copy-rectangles copy-rectangles
                         :frame frame
                         :sequence (vt-output-frame-sequence output)
                         :buffer (position (vt-output-current-buffer output)
@@ -908,4 +999,4 @@ paints no pixels (D50)."
                         (and event (drm:drm-device-flips
                                     (drm:drm-scanout-device scanout)))
                         :wait-ms wait-ms
-                        :gap-ms gap-ms)))))))))))))
+                        :gap-ms gap-ms))))))))))))))

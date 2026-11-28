@@ -367,6 +367,8 @@ explicitly authorized step (it maps a window on the user's desktop).
 - [ ] direct scanout for fullscreen single-surface frames
 - [x] equivalence: the same scene on both renderers, compared exactly -- six cases,
       byte-identical (gate clause 27, D70)
+- [x] a buffer's debt is copied from the other scanout buffer, not re-composited, so a
+      repair reads no client's live buffer; `cpy=` in the frame log (D74)
 
 **Gate:** phase 4 session on the GL renderer with measured frame/CPU/GPU times; dmabuf
 clients render and fall back correctly -- one GL and one **Vulkan** (`vkcube` or a GTK 4

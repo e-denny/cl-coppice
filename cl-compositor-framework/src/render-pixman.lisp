@@ -289,6 +289,22 @@ soon as this returns -- which is what the scene's per-item clips rely on."
   (%set-clip-region (target-image target) (cffi:null-pointer))
   target)
 
+(defmethod copy-target-region ((source pixman-target) (target pixman-target) region)
+  "Copy REGION of SOURCE into TARGET with pixman's SRC operator, one rect at a time.
+
+SRC and not OVER: the point of the copy is that the pixels underneath are replaced,
+and a copy that left them would be wrong on exactly the frame where the debt shrank.
+Each rectangle is one call because a pixman composite takes a box, not a region --
+which is also what makes a many-rectangle debt cost what it is made of."
+  (let ((target-image (target-image target))
+        (source-image (target-image source)))
+    (dolist (rect (region-rectangles region))
+      (destructuring-bind (x y width height) rect
+        (when (and (plusp width) (plusp height))
+          (%composite32 +op-src+ source-image (cffi:null-pointer) target-image
+                        x y 0 0 x y width height))))
+    t))
+
 (defmethod fill-target ((target pixman-target) argb)
   "Fill TARGET with a premultiplied 0xAARRGGBB colour.
 

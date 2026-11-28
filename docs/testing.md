@@ -61,7 +61,7 @@ The scripts go through `wayland.test.runner`, which names the nineteen suites in
 Rove find them from the system. Rove's lookup maps each fasl back to its source, which only
 holds when the fasl is in ASDF's user cache; a build with a different output translation (a
 cold-cache check, a packager) would otherwise run zero suites and report success. The runner
-also fails when a named suite is missing or empty, so "green" always means 512 tests ran.
+also fails when a named suite is missing or empty, so "green" always means 518 tests ran.
 
 `wayland.test.data-device` is the newest suite and the reason it exists is worth a sentence:
 GDK binds `wl_seat` only after it has seen `wl_compositor` **and** `wl_data_device_manager`
@@ -763,9 +763,11 @@ Phase 5's second slice adds the twenty-seventh:
     renderer to be wrong: the client at 1:1 (texture upload and premultiplied blending,
     160,000 bytes), the same buffer magnified on a scale-2 output (sampling, 640,000), a
     buffer-scale-2 client on a scale-2 output (no filter may fire, 640,000), transform 90
-    and transform 180 (the seam's matrix table, 160,000 each), and the scene (solid fills,
-    the clip, and the bitmap path — 43,200 bytes).  **Measured here on 2026-11-28**: 6
-    checks, 0 failed, every frame identical.  When a case fails the gate prints the first
+    and transform 180 (the seam's matrix table, 160,000 each), the scene (solid fills,
+    the clip, and the bitmap path — 43,200 bytes), and a buffer repaired by **copying the
+    other one** against the same frame painted whole (D74: two buffers, one copy and a
+    translucent veil over the copied pixels, 43,200 bytes each).  **Measured here on
+    2026-11-28**: 9 checks, 0 failed, every frame identical.  When a case fails the gate prints the first
     differing byte, that pixel's two words and the surrounding bytes on both sides, because
     `differs by one LSB on a blended edge` should be argued from evidence rather than
     granted as a tolerance in advance.  A machine with no usable EGL answers **77** and the
@@ -782,17 +784,20 @@ Phase 5's third piece adds the twenty-eighth:
     libdrm dumb buffer — the buffer this stack already flips — is exported as a dma-buf,
     imported as a GL target, drawn through `cf.render`, and the buffer's **own mapping**
     is compared against what the reference renderer puts in an identical buffer.  No
-    master and no mode, so it runs on a machine in use.  Six checks: two 120x90 dumb
+    master and no mode, so it runs on a machine in use.  Eight checks: two 120x90 dumb
     buffers exist and are mapped; the buffer exports as a descriptor (`fd 9` here) and
     exporting it twice returns the same descriptor rather than leaking one; the
     descriptor imports as a `gles2-target`; the GPU's frame is the reference frame —
     **11520 pixels all equal** — with the fourth byte masked, because an XRGB8888 dumb
-    buffer's alpha is padding that the CRTC ignores; and a pixel the scene painted reads
-    back green through the mapping.  The y orientation this found is D71's point 3: a
-    dma-buf target is read by the CRTC, not by a readback, so it is the other way up
-    from a target the renderer reads itself.  A machine with no card or no usable EGL
-    answers **77** and the clause skips.  `cl-tinywl --drm --gl` is the same session
-    with this path in it, and `--headless --gl` exercises it with no screen at all.
+    buffer's alpha is padding that the CRTC ignores; a pixel the scene painted reads
+    back green through the mapping; one imported scanout target **copies into another**
+    (the repair D74 is made of, and the orientation check that matters for it); and the
+    copied buffer holds the same frame, **11520 pixels all equal** again.  The y
+    orientation this found is D71's point 3: a dma-buf target is read by the CRTC, not by
+    a readback, so it is the other way up from a target the renderer reads itself.  A
+    machine with no card or no usable EGL answers **77** and the clause skips.
+    `cl-tinywl --drm --gl` is the same session with this path in it, and `--headless
+    --gl` exercises it with no screen at all.
 
 All twenty-eight clauses pass. Two details worth knowing: the protocol clause
 compiles all 69 files into throwaway packages without loading them (duplicate interface

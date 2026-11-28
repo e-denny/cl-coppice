@@ -1087,17 +1087,32 @@ descriptor back."
 (defun next-buffer (output)
   (drm:drm-scanout-next-buffer (vt:vt-output-scanout output)))
 
-(deftest the-first-two-frames-paint-both-buffers-whole-and-the-third-does-not
+(deftest the-first-frame-paints-whole-and-the-second-buffer-is-repaired-by-a-copy
   (with-vt-frames (output compositor :width 200 :height 150)
-    (cf:render-frame compositor)
-    (ok (= 0 (cf:compositor-partial-frame-count compositor))
-        "the first frame has nothing to trust, so it paints everything")
-    (cf:render-frame compositor)
-    (ok (= 0 (cf:compositor-partial-frame-count compositor))
-        "and so does the second, because the other buffer has never been painted")
+    (let ((first-buffer (next-buffer output)))
+      (cf:render-frame compositor)
+      (ok (= 0 (cf:compositor-partial-frame-count compositor))
+          "the first frame has nothing to trust, so it paints everything")
+      (ok (null (headless:compositor-frame-copy compositor))
+          "and no buffer holds a frame to copy from")
+      ;; The other buffer has never been painted.  Repainting it whole would read every
+      ;; client's buffer a second time; since D74 it is copied from the buffer the
+      ;; first frame went into, which holds exactly the frame it missed -- so the
+      ;; pixels must match, which is the claim, and the paint must be empty.
+      (let ((second-buffer (next-buffer output)))
+        (cf:render-frame compositor)
+        (ok (not (null (headless:compositor-frame-copy compositor)))
+            "the second frame repairs the fresh buffer by copying the first")
+        (ok (= 1 (cf:compositor-partial-frame-count compositor))
+            "so it composites nothing at all")
+        (ok (loop for y below 150
+                  always (loop for x below 200
+                               always (= (drm:dumb-buffer-pixel first-buffer x y)
+                                         (drm:dumb-buffer-pixel second-buffer x y))))
+            "and every pixel of the frame it missed is the frame it copied")))
     (cf:inject-pointer-motion compositor 50 40)
     (cf:render-frame compositor)
-    (ok (= 1 (cf:compositor-partial-frame-count compositor))
+    (ok (= 2 (cf:compositor-partial-frame-count compositor))
         "the third frame repaints only what changed since that buffer was drawn")
     (let ((bounds (cf:output-damage-bounds compositor)))
       (ok (consp bounds)
@@ -1115,6 +1130,55 @@ descriptor back."
   (loop for py from y below (+ y height)
         sum (loop for px from x below (+ x width)
                   count (= colour (drm:dumb-buffer-pixel buffer px py)))))
+
+(deftest a-debt-that-is-a-region-is-copied-and-the-frame-paints-nothing
+  ;; The half of D74 the first two frames do not reach: a debt of a few rectangles
+  ;; rather than a whole buffer.  The pointer band is the smallest change this
+  ;; compositor can make, and paying it must be a copy from the other buffer -- not a
+  ;; composite of whatever happened to be under the pointer.
+  (with-vt-frames (output compositor :width 200 :height 150)
+    (let ((buffer-a (next-buffer output)))
+      (cf:render-frame compositor)              ; 1: full, into A
+      (let ((buffer-b (next-buffer output)))
+        (cf:render-frame compositor)            ; 2: copy of A, into B
+        (cf:inject-pointer-motion compositor 50 40)
+        (cf:render-frame compositor)            ; 3: paints the band, into A
+        (ok (null (headless:compositor-frame-copy compositor))
+            "the frame that changed something paints it")
+        (let ((band (cf:output-damage-bounds compositor)))
+          (cf:render-frame compositor)          ; 4: B owes that band, and copies it
+          (let ((copied (headless:compositor-frame-copy compositor)))
+            (ok (and copied (equal band (render:region-bounds copied)))
+                (format nil "the next frame copies exactly the band it missed: ~S~%         band ~S"
+                        (and copied (render:region-bounds copied)) band)))
+          (ok (null (cf:output-damage-bounds compositor))
+              "and paints nothing at all, because the band was copied")
+          (ok (and (consp band)
+                   (destructuring-bind (x y w h) band
+                     (loop for py from y below (+ y h)
+                           always (loop for px from x below (+ x w)
+                                        always (= (drm:dumb-buffer-pixel buffer-a px py)
+                                                  (drm:dumb-buffer-pixel buffer-b px py))))))
+              "and the copied pixels are the pixels the other buffer held"))))))
+
+(deftest a-frame-line-says-what-it-copied-instead-of-painting
+  ;; A debt repaired by copying the other scanout buffer is work the frame did
+  ;; without reading a client (D74), so the line names it apart from PX: a run of
+  ;; frames with px=empty and cpy carrying the debt is the fix's signature on screen.
+  (let ((line (vt:format-vt-frame-line
+               :frame 4 :sequence 4 :buffer 0 :front-before 1 :front-after 0
+               :damage nil :change nil :client nil :required '(20 20 216 216)
+               :copy '(20 20 216 216) :copy-area 46656 :copy-rectangles 1
+               :flip t :user-data 4 :expected-user-data 4 :wait-ms 16.6
+               :elapsed 1.5)))
+    (ok (search "px=empty cpy=46656/1" line)
+        (format nil "painted nothing, copied the debt: ~A" line))
+    (ok (search " req=20,20,216,216" line)
+        "and still says what it owed, so the copy does not hide the debt"))
+  (let ((line (vt:format-vt-frame-line
+               :frame 5 :sequence 5 :buffer 1 :damage nil :flip nil :elapsed 1.6)))
+    (ok (search " px=empty cpy=empty flip=none" line)
+        (format nil "a frame that copied nothing says empty, not zero: ~A" line))))
 
 (deftest a-damaged-frame-leaves-the-pixels-it-did-not-damage-alone
   ;; The claim a full repaint would hide: the buffer this frame draws into is not
@@ -1364,11 +1428,15 @@ descriptor back."
         (ok (= 30 (floor (vt:vt-output-sleep-gap output))) "with how long it lasted")
         (ok (zerop (vt:vt-output-frame-sequence output))
             "the buffers' pixels cannot be trusted, so the history is gone")
-        (cf:render-frame compositor)
-        (ok (eq :full (cf:output-damage-bounds compositor))
-            "and the frame after a resume is full, not whatever changed")
-        (ok (zerop (cf:compositor-partial-frame-count compositor))
-            "counted as a full frame")))))
+        (let ((partials (cf:compositor-partial-frame-count compositor)))
+          (cf:render-frame compositor)
+          (ok (eq :full (cf:output-damage-bounds compositor))
+              "and the frame after a resume is full, not whatever changed")
+          ;; The count is read as a delta: an earlier frame of this test repaired a
+          ;; fresh buffer by copying it (D74), which is partial work too, and what
+          ;; this assertion is about is *this* frame.
+          (ok (= partials (cf:compositor-partial-frame-count compositor))
+              "counted as a full frame"))))))
 
 (deftest a-resume-that-finds-the-screen-not-ours-programs-it-again
   (with-vt-frames (output compositor :width 200 :height 150)
@@ -1565,7 +1633,7 @@ check that a frame drawn into one buffer was not flipped over another."
                :damage nil :change nil :client nil :required nil :flip nil)))
     (ok (search "dmg=empty chg=empty cli=empty req=empty t=" line)
         (format nil "an empty frame is a line that says empty: ~A" line))
-    (ok (search "px=empty flip=none" line)
+    (ok (search "px=empty cpy=empty flip=none" line)
         (format nil "and paints no pixels: ~A" line))))
 
 (deftest a-frame-line-says-how-many-pixels-it-painted

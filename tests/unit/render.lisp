@@ -647,6 +647,13 @@ tests can read."
         (recording-target-calls target))
   target)
 
+(defmethod render:copy-target-region ((source recording-target) (target recording-target)
+                                      region)
+  (declare (ignore source))
+  (push (list :copy-target-region (render:region-area region))
+        (recording-target-calls target))
+  t)
+
 (deftest the-reference-renderer-is-what-an-unnamed-target-is-made-from
   (let ((target (render:make-target 8 4)))
     (unwind-protect
@@ -674,11 +681,42 @@ tests can read."
     (render:fill-rect target 1 2 3 4 #xFF445566)
     (render:target-set-clip target (render:make-region :width 5 :height 5))
     (render:target-clear-clip target)
-    (ok (equal '((:clear-clip) (:set-clip (0 0 5 5))
+    (let ((other (render:make-render-target renderer 20 10)))
+      (unwind-protect
+           (render:copy-target-region other target (render:make-region :width 5 :height 4))
+        (render:destroy-target other)))
+    (ok (equal '((:copy-target-region 20) (:clear-clip) (:set-clip (0 0 5 5))
                  (:fill-rect 1 2 3 4 #xFF445566) (:fill-target #xFF112233)
                  (:make 20 10))
                (recording-target-calls target))
         "every drawing call reaches the renderer's own method, in order")))
+
+(deftest copying-a-region-moves-exactly-those-pixels
+  ;; The primitive D74's repair is made of: SRC, not OVER -- what was in the
+  ;; destination is replaced -- and only the rectangles in the region are touched.
+  (let ((source (render:make-target 12 8))
+        (target (render:make-target 12 8)))
+    (unwind-protect
+         (let ((copied (render:make-region)))
+           (unwind-protect
+                (progn
+                  (render:fill-target source #xFF204060)
+                  (render:fill-target target #xFF808080)
+                  (render:region-add copied 2 1 4 3)
+                  (render:region-add copied 8 5 2 2)
+                  (ok (render:copy-target-region source target copied)
+                      "the copy was made")
+                  (ok (= #xFF204060 (render:target-pixel target 3 2))
+                      "a pixel inside the region is the source's")
+                  (ok (= #xFF204060 (render:target-pixel target 8 5))
+                      "and so is the second rectangle's")
+                  (ok (= #xFF808080 (render:target-pixel target 7 2))
+                      "a pixel beside it keeps what it held -- replaced, not blended")
+                  (ok (= #xFF808080 (render:target-pixel target 3 5))
+                      "below the first rectangle, likewise"))
+             (render:destroy-region copied)))
+      (render:destroy-target source)
+      (render:destroy-target target))))
 
 (deftest a-target-over-someone-elses-memory-keeps-their-stride
   (let* ((renderer (make-recording-renderer))

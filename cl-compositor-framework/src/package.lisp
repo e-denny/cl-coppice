@@ -44,6 +44,7 @@ libpixman is this package's dependency and its only one: the seam draws nothing.
    #:target-octets-copy
    #:target-set-clip
    #:target-clear-clip
+   #:copy-target-region
    #:target-pixel
    #:fill-target
    #:fill-rect
@@ -88,6 +89,7 @@ libpixman is this package's dependency and its only one: the seam draws nothing.
                 #:target-octets-copy
                 #:target-set-clip
                 #:target-clear-clip
+                #:copy-target-region
                 #:target-pixel
                 #:fill-target
                 #:fill-rect
@@ -144,6 +146,7 @@ wl_shm buffers, which are read in place: no copy, no texture, no upload.")
                 #:target-octets-copy
                 #:target-set-clip
                 #:target-clear-clip
+                #:copy-target-region
                 #:target-pixel
                 #:fill-target
                 #:fill-rect
@@ -881,6 +884,7 @@ frame clock, and `read-pixels' for golden tests (docs/memory-and-rendering.md §
    #:invalidate-output
    #:output-damage-bounds
    #:compositor-frame-change
+   #:compositor-frame-copy
    #:compositor-client-damage
    #:compositor-client-damage-region
    #:compositor-draw-ms
@@ -1133,6 +1137,7 @@ that, so a compositor chooses it by binding START-SWITCHER.")
                 #:invalidate-output
                 #:output-damage-bounds
                 #:compositor-frame-change
+                #:compositor-frame-copy
                 #:compositor-client-damage
                 #:compositor-client-damage-region
                 #:compositor-renderer
@@ -1287,6 +1292,7 @@ docs/framework.md §1 follow.")
    #:invalidate-output
    #:output-damage-bounds
    #:compositor-frame-change
+   #:compositor-frame-copy
    #:compositor-client-damage
    #:compositor-draw-ms
    #:compositor-background-bounds

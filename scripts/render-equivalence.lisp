@@ -186,6 +186,72 @@
                (cf.scene:set-node-position
                 (cf.scene:scene-cursor (cf:compositor-scene *compositor*)) 33 22)))))
 
+;;; ---------------------------------------------------------------------------
+;;; The debt repair (D74)
+;;; ---------------------------------------------------------------------------
+;;
+;; Two buffers alternate, so the second one is repaired by copying the first.  The
+;; claim to pin is that the copy is *exactly* the frame it stands for: a copy that
+;; flipped a row, or sampled the wrong corner, would produce a frame that no
+;; comparison of full repaints would ever catch, because nothing else draws that way.
+(defun repaired-and-painted (renderer width height)
+  "Two octet vectors: a frame repaired by copying, and the same frame painted whole.
+
+Neither renderer draws a scene here -- this is about the copy itself -- so the frames
+are a background and two rectangles, with a translucent veil painted *over the copied
+pixels*, because blending over a copied frame is the one thing a wrong copy would turn
+into a subtly wrong colour rather than a visibly wrong corner."
+  (let* ((renderer (or renderer (cf.render:reference-renderer)))
+         (a (cf.render:make-target width height :renderer renderer))
+         (b (cf.render:make-target width height :renderer renderer))
+         (c (cf.render:make-target width height :renderer renderer))
+        (whole (cf.render:make-region :width width :height height)))
+    (unwind-protect
+         (progn
+           (flet ((paint (target)
+                    (cf.render:fill-target target *background*)
+                    (cf.render:fill-rect target 8 8 60 40 #xFF00FF00)
+                    (cf.render:fill-rect target 40 30 40 30 #xFF0000FF))
+                  (veil (target)
+                    (cf.render:fill-rect target 20 20 50 50 #x80808080)))
+             (paint a)
+             (cf.render:copy-target-region a b whole)
+             (veil b)
+             (paint c)
+             (veil c))
+           (values (cf.render:target-octets-copy b)
+                   (cf.render:target-octets-copy c)))
+      (cf.render:destroy-target a)
+      (cf.render:destroy-target b)
+      (cf.render:destroy-target c)
+      (cf.render:destroy-region whole))))
+
+(defun the-copy-case ()
+  (format t "~%7. a buffer repaired by copying the other, against a full repaint (D74)~%")
+  (let ((width 120) (height 90))
+    (multiple-value-bind (pixman-copied pixman-painted)
+        (repaired-and-painted nil width height)
+      (multiple-value-bind (gpu-copied gpu-painted)
+          (repaired-and-painted *gl* width height)
+        (let ((index (first-difference pixman-copied pixman-painted)))
+          (record-check (null index)
+                        "pixman: a copied frame equals the same frame painted whole"
+                        (if index
+                            (describe-difference pixman-copied pixman-painted index)
+                            (format nil "~D bytes, all equal" (length pixman-copied)))))
+        (let ((index (first-difference gpu-copied gpu-painted)))
+          (record-check (null index)
+                        "the GPU: a copied frame equals the same frame painted whole"
+                        (if index
+                            (describe-difference gpu-copied gpu-painted index)
+                            (format nil "~D bytes, all equal" (length gpu-copied)))))
+        (let ((index (first-difference pixman-copied gpu-copied)))
+          (record-check (null index)
+                        "and the GPU's copied frame equals pixman's"
+                        (if index
+                            (describe-difference pixman-copied gpu-copied index)
+                            (format nil "~D bytes, all equal" (length pixman-copied)))))))))
+
 (defun main ()
   ;; The socket goes where the client will look for it: the driver script's
   ;; XDG_RUNTIME_DIR, which it also hands to the child.
@@ -206,7 +272,8 @@
   (unwind-protect
        (handler-case
            (progn (the-client-cases)
-                  (the-scene-case))
+                  (the-scene-case)
+                  (the-copy-case))
          (error (condition)
            (format t "  FAIL the comparison itself failed: ~A~%" condition)
            (incf *failures*)))

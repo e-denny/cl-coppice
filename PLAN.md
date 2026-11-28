@@ -598,6 +598,27 @@ deliberately does not have yet: a target over a dma-buf (so GL scanout is still 
 slice), a per-buffer texture cache (every draw uploads), `linux-dmabuf`, an atomic commit
 or a plane, and any frame-time measurement.
 
+**5c** landed as D71 (the scanout buffer *is* the render target), and the debt repair
+landed as D74 -- the half of D73 that is a rendering change rather than a damage rule.  With two scanout
+buffers, the buffer being drawn missed the frame that went to the other one; the backends
+repaired that by re-compositing the windows from their live client buffers, so a window
+above another client's animation was re-sampled at the animation's rate -- and a client
+that paints in place (Emacs used one shm buffer for thousands of frames) could be sampled
+mid-paint, which is a one-refresh flash of that window.  `copy-target-region` copies the
+missed region out of the other scanout buffer instead: it holds exactly that frame, with
+pixels that were committed when they were painted, so the repair reads no client at all
+and is a blit rather than a composite.  The VT preparer now answers three values (target,
+what must still be painted, what it copied), the frame log says `cpy=` beside `px=`, and
+the copy is pinned by a pixman unit test, a byte-for-byte case in clause 27 (a copied
+frame against the same frame painted whole) and a copy between two imported scanout
+targets in clause 28.  It is confirmed on the screen (`frames5.log`: whole-window
+re-composites fell from 449 frames in frames4 to 116, all inside two window-drag clusters,
+and 670 frames copied a whole window instead).  What it deliberately does not have yet: a
+*translucent* window above another client's visible change is still re-sampled (the general
+answer is the per-buffer texture cache, which snapshots a buffer at commit); the copy is one
+draw per rectangle, not a scissored blit; and the copy is unconditional, so a steady
+animation copies the box it then paints (D74's next slice: copy `debt \ change`).
+
 ### Phase 6 — `cl-coppice` v1: daily driver (12-17 weeks)
 
 Reduced from 14-20 by D14: the IPC message layer, its schemas and its conformance tests are

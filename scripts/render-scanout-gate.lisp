@@ -137,7 +137,47 @@
                                      (word-at b (+ (* 12 (cf.backend.drm:dumb-buffer-pitch gpu))
                                                    (* 12 4)))))))
                (cf.render:destroy-target gpu-target)
-               (cf.render:destroy-target reference-target))))
+               (cf.render:destroy-target reference-target))
+           ;; The repair D74 is made of: one scanout target copied into another.  This is
+           ;; the path the VT backend takes on every second frame, so the pair has to be
+           ;; two imports -- and a copy that disagreed about which row is first would be
+           ;; a frame upside down in the buffer the CRTC reads, which is exactly what
+           ;; this comparison would show.
+           (let ((whole (cf.render:make-region :width 120 :height 90))
+                 (copy-target nil))
+             (unwind-protect
+                  (let ((gpu-target (cf.render.gles2:make-target-from-dmabuf
+                                     gl (cf.backend.drm:dumb-buffer-dmabuf-fd gpu)
+                                     120 90 (cf.backend.drm:dumb-buffer-pitch gpu)
+                                     (cf.backend.drm:dumb-buffer-fourcc gpu))))
+                    (setf copy-target
+                          (cf.render.gles2:make-target-from-dmabuf
+                           gl (cf.backend.drm:drm-export-dmabuf device reference)
+                           120 90 (cf.backend.drm:dumb-buffer-pitch reference)
+                           (cf.backend.drm:dumb-buffer-fourcc reference)))
+                    (unwind-protect
+                         (progn
+                           (draw-scene gpu-target)
+                           (cf.render:flush-target gpu-target)
+                           (check (cf.render:copy-target-region gpu-target copy-target whole)
+                                  "one scanout target copies into another")
+                           (cf.render:flush-target copy-target)
+                           (let* ((a (frame-octets gpu))
+                                  (b (frame-octets reference))
+                                  (first (loop for index below (min (length a) (length b))
+                                               unless (or (= 3 (mod index 4))
+                                                          (= (aref a index) (aref b index)))
+                                                 return index)))
+                             (check (null first)
+                                    "and the copied buffer holds the same frame (RGB)"
+                                    (if first
+                                        (format nil "first differing byte ~D: ~D vs ~D"
+                                                first (aref a first) (aref b first))
+                                        (format nil "~D pixels, all equal" (floor (length a) 4))))))
+                      (cf.render:destroy-target gpu-target)))
+               (when copy-target
+                 (cf.render:destroy-target copy-target))
+               (cf.render:destroy-region whole)))))
       (mapc (lambda (buffer)
               (when buffer
                 (ignore-errors (cf.backend.drm:drm-destroy-dumb device buffer))))

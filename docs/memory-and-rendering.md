@@ -221,6 +221,16 @@ Semantics:
   +1 is the frame's top (a target the renderer reads back) or its bottom (a target the
   display reads).  Client `linux-dmabuf` buffers are the same import with the client's own
   format and modifier.
+- **A target may be copied into another one** (D74).  `copy-target-region` takes a region
+  of one target to the same place in another, as a copy rather than a composite: pixman
+  composites with `SRC`, GL draws the source's texture with the clip set to the region and
+  with the quad built the other way up — `:flip-y nil` and texture coordinates 0..1, so
+  destination row *R* samples source row *R* — because a *target's* first row in memory is
+  not a *buffer's* first row (an owned target's row 0 is the frame's bottom).  The pair
+  must agree about `target-flip-y`, and a renderer whose pair disagrees answers `NIL`
+  rather than copy the frame upside down.  This is what a two-buffer backend repairs a
+  missed frame with: the other buffer holds exactly that frame, with pixels that were
+  committed when they were painted, so no client's live buffer is read outside its commit.
 
 ## 7. The pixman renderer
 

@@ -411,6 +411,24 @@ kept the pointer would be a use-after-free waiting for a frame boundary."))
 (defgeneric target-clear-clip (target)
   (:documentation "Remove TARGET's clip: draw everywhere again."))
 
+(defgeneric copy-target-region (source target region)
+  (:documentation
+   "Copy REGION of SOURCE into the same place in TARGET, pixel for pixel.
+
+This is the primitive a two-buffer backend needs to repair the frames one buffer
+missed: the other buffer holds exactly that frame, and holds pixels that were
+committed when whoever painted them said so (D74).  It is a copy, not a composite --
+nothing is read out of a client's buffer, which is the whole point, because a client
+that paints in place (Emacs uses one shm buffer for thousands of frames) is otherwise
+read at a moment it did not choose, and a sample taken mid-paint is a one-refresh
+flash of that window.
+
+REGION is the source and destination rectangle at once, so the two targets must be
+the same size and agree about which row is first; a renderer whose pair disagrees
+answers NIL rather than draw the frame upside down.  The copy ignores TARGET's clip
+and takes REGION as its own, because its caller is repairing a region, not drawing an
+item."))
+
 (defgeneric fill-target (target argb)
   (:documentation
    "Fill TARGET with a premultiplied 0xAARRGGBB colour, through its clip.
