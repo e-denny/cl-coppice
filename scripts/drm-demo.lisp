@@ -87,24 +87,24 @@ and not a default."
 
 (defun draw-frame (target frame width height)
   "Paint frame number FRAME of the animation into TARGET."
-  (cf.render.pixman:fill-target target #xFF0A0A12)
+  (cf.render:fill-target target #xFF0A0A12)
   ;; A band that sweeps left to right once a second at 60 Hz.
   (let* ((period 60)
          (phase (mod frame period))
          (x (- (round (* phase (- width 140)) (1- period)))))
-    (cf.render.pixman:fill-rect target x 0 140 height #xFF14243C))
+    (cf.render:fill-rect target x 0 140 height #xFF14243C))
   ;; A block whose vertical position is the frame number: smooth motion, and a
   ;; stall anywhere in the loop shows as a jump.
   (let ((y (mod (* frame 3) (max 1 (- height 64)))))
-    (cf.render.pixman:fill-rect target (- width 180) y 64 64 #xFF00C060))
+    (cf.render:fill-rect target (- width 180) y 64 64 #xFF00C060))
   ;; The frame number in binary, sixteen squares, top left.  Bit 0 is on the left
   ;; so the picture counts up as the squares fill in.
   (dotimes (bit 16)
     (let ((on (logbitp bit frame)))
-      (cf.render.pixman:fill-rect target (+ 8 (* bit 22)) 8 18 18
+      (cf.render:fill-rect target (+ 8 (* bit 22)) 8 18 18
                                   (if on #xFFFFB000 #xFF2A2A35))))
   ;; A progress bar along the bottom, so a run that stops early looks stopped.
-  (cf.render.pixman:fill-rect target 8 (- height 12) (- width 16) 4 #xFF2A2A35))
+  (cf.render:fill-rect target 8 (- height 12) (- width 16) 4 #xFF2A2A35))
 
 (defun draw-tear-frame (target frame width height)
   "One of two flat pictures, for a tear test; FRAME is 0 or 1.
@@ -117,11 +117,11 @@ a scanout that switched at a vblank.  Greys rather than black and white because 
 60 Hz alternation of white and black is a strobe, and this test asks somebody to look
 at it for ten seconds."
   (declare (ignore width height))
-  (cf.render.pixman:fill-target target (if (zerop frame) #xFF5A5A5A #xFFA5A5A5))
+  (cf.render:fill-target target (if (zerop frame) #xFF5A5A5A #xFFA5A5A5))
   target)
 
 (defun target-for (buffer)
-  (cf.render.pixman:make-target-over-pointer
+  (cf.render:make-target-over-pointer
    (cf.backend.drm:dumb-buffer-mapping buffer)
    (cf.backend.drm:dumb-buffer-width buffer)
    (cf.backend.drm:dumb-buffer-height buffer)
@@ -229,7 +229,7 @@ shade is a scanout that switches at a vblank.~%" frames))
             (error (condition)
               (format t "~&drm-demo: closing the scanout failed: ~A~%" condition)
               (uiop:quit 1))))
-        (mapc #'cf.render.pixman:destroy-target targets)
+        (mapc #'cf.render:destroy-target targets)
         (when scanout
           (let ((restored (cf.backend.drm:drm-crtc-state
                            device (cf.backend.drm:drm-scanout-crtc-id scanout))))

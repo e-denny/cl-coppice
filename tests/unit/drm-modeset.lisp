@@ -29,7 +29,8 @@
                     (#:session #:cf.session)
                     (#:vt #:cf.backend.vt)
                     (#:headless #:cf.backend.headless)
-                    (#:render #:cf.render.pixman)
+                    (#:render #:cf.render)
+                    (#:pix #:cf.render.pixman)
                     (#:srv #:wayland.server)
                     (#:ffi #:wayland.ffi))
   (:documentation "Tests for the DRM screen path: modes written back, events

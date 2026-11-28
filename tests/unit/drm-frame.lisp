@@ -23,7 +23,8 @@
   (:use #:cl #:rove)
   (:local-nicknames (#:drm #:cf.backend.drm)
                     (#:ffi #:wayland.ffi)
-                    (#:render #:cf.render.pixman)
+                    (#:render #:cf.render)
+                    (#:pix #:cf.render.pixman)
                     (#:scene #:cf.scene))
   (:documentation "Rendering a scene -- cursor included -- into a padded scanout
 buffer (D58)."))

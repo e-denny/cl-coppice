@@ -7,38 +7,57 @@
 ;;; module is how docs/framework.md §1 lays the framework out, and CF is the face
 ;;; a compositor author writes against.
 
-(defpackage #:cf.render.pixman
+(defpackage #:cf.render
   (:use #:cl)
   (:documentation
-   "The pixman renderer: the reference implementation, and by definition the
-output golden tests compare against (docs/memory-and-rendering.md §6-§7).
+   "The renderer seam: what a frame is drawn *with*, as opposed to what is in it
+(docs/memory-and-rendering.md §6-§7, D69).
 
-It draws into a `target' -- a pixman image over an octet vector -- from wl_shm
-buffers, which are read in place: no copy, no texture, no upload.")
+A renderer owns whatever it takes to draw -- nothing for the reference pixman
+renderer, a device and a context for a GPU one.  A target is one drawable surface:
+a renderer behind it, a size and a stride in device pixels, and whatever that
+renderer keeps in order to write into it.
+
+Regions live here because they are the currency of *where* to draw -- frame
+damage, an item's clip, the area an opaque surface hides -- and every renderer
+consumes the same rectangles, so there is one implementation of one answer.
+libpixman is this package's dependency and its only one: the seam draws nothing.")
   (:export
+   ;; renderers
+   #:renderer
+   #:renderer-name
+   #:renderer-description
+   #:reference-renderer
+   #:*reference-renderer*
+   ;; targets
+   #:render-target
+   #:target-renderer
+   #:target-width
+   #:target-height
+   #:target-stride
+   #:make-render-target
+   #:make-render-target-over-mapping
    #:make-target
    #:make-target-over-pointer
    #:destroy-target
    #:target-octets-copy
-   #:target-width
-   #:target-height
-   #:target-stride
    #:target-set-clip
    #:target-clear-clip
    #:fill-target
    #:fill-rect
    #:composite-buffer
    #:composite-bitmap
-   #:pixman-format-for-shm
+   ;; geometry both renderers must agree about
    #:buffer-display-size
    #:transform-matrix
+   ;; regions: damage, clip, opaque
    #:region
    #:make-region
    #:destroy-region
+   #:region-pointer-or-nil
    #:region-clear
    #:region-empty-p
    #:region-add
-   #:region-add-box
    #:region-add-box
    #:region-union
    #:region-intersect
@@ -48,9 +67,99 @@ buffers, which are read in place: no copy, no texture, no upload.")
    #:region-set-rect
    #:region-translate
    #:region-rectangles
-   #:region-bounds
-   #:+pixman-op-src+
-   #:+pixman-op-over+))
+   #:region-bounds))
+
+(defpackage #:cf.render.pixman
+  (:use #:cl)
+  (:import-from #:cf.render
+                #:renderer
+                #:render-target
+                #:target-renderer
+                #:target-width
+                #:target-height
+                #:target-stride
+                #:make-render-target
+                #:make-render-target-over-mapping
+                #:destroy-target
+                #:target-octets-copy
+                #:target-set-clip
+                #:target-clear-clip
+                #:fill-target
+                #:fill-rect
+                #:composite-buffer
+                #:composite-bitmap
+                #:region
+                #:make-region
+                #:destroy-region
+                #:region-pointer-or-nil
+                #:region-clear
+                #:region-empty-p
+                #:region-add
+                #:region-add-box
+                #:region-union
+                #:region-intersect
+                #:region-subtract
+                #:region-copy
+                #:region-intersect-rect
+                #:region-set-rect
+                #:region-translate
+                #:region-rectangles
+                #:region-bounds
+                #:transform-matrix
+                #:buffer-display-size)
+  (:documentation
+   "The pixman renderer: the reference implementation, and by definition the
+renderer golden tests compare against (docs/memory-and-rendering.md §6-§7, D69).
+
+It draws into a `pixman-target' -- a pixman image over foreign memory -- from
+wl_shm buffers, which are read in place: no copy, no texture, no upload.")
+  (:export
+   #:make-pixman-renderer
+   #:pixman-renderer
+   #:pixman-target
+   #:pixman-format-for-shm
+   #:op-for-shm-format
+   #:target-pixel
+   #:fill-boxes-with))
+
+(defpackage #:cf.render.gles2
+  (:use #:cl)
+  (:import-from #:cf.render
+                #:renderer
+                #:renderer-name
+                #:renderer-description
+                #:render-target
+                #:target-renderer)
+  (:documentation
+   "The GPU renderer: EGL on the render node, GLES2 (D69).
+
+A GPU renderer needs a device and a context before it can be asked anything, and
+this package's first slice is exactly that: the renderer object, the device it
+opened, the context it made current, and what that context can do -- the EGL and
+GL versions, the driver's name, and the dma-buf formats and modifiers it can
+import.  It draws nothing yet: MAKE-RENDER-TARGET on a GLES2 renderer is a shape
+of the next slice, not of this one.
+
+The context is surfaceless (EGL_PLATFORM_SURFACELESS_MESA) rather than GBM, and
+that is a measured choice (D69): Mesa imports a linear dma-buf into a texture and
+renders into it through a framebuffer, which is the whole path a scanout buffer
+needs, so libgbm's allocator buys nothing here and costs an API and a dependency.")
+  (:export
+   #:gles2-renderer
+   #:make-gles2-renderer
+   #:close-gles2-renderer
+   #:gles2-error
+   #:gles2-error-detail
+   #:gles2-renderer-egl-vendor
+   #:gles2-renderer-egl-version
+   #:gles2-renderer-egl-extensions
+   #:gles2-renderer-gl-version
+   #:gles2-renderer-gl-renderer
+   #:gles2-renderer-dmabuf-import-p
+   #:gles2-renderer-dmabuf-import-modifiers-p
+   #:gles2-renderer-dmabuf-formats
+   #:fourcc-string
+   #:check-gles2-renderer))
 
 (defpackage #:cf.input
   (:use #:cl)
@@ -133,7 +242,7 @@ rather than upscaled.")
 
 (defpackage #:cf.scene
   (:use #:cl)
-  (:local-nicknames (#:render #:cf.render.pixman)
+  (:local-nicknames (#:render #:cf.render)
                     (#:font #:cf.font))
   (:import-from #:wayland.server
                 #:surface-current-buffer
@@ -323,7 +432,8 @@ a debugging artefact and a test fixture, not a compression benchmark.")
 (defpackage #:cf.backend.drm
   (:use #:cl)
   (:local-nicknames (#:ffi #:wayland.ffi)
-                    (#:render #:cf.render.pixman)
+                    (#:render #:cf.render)
+                    (#:pix #:cf.render.pixman)
                     (#:scene #:cf.scene))
   (:documentation
    "The DRM backend, first half (docs/framework.md §2, PLAN.md phase 4).
@@ -693,7 +803,8 @@ tests drive; the context and the event pointers are the C half.")
 
 (defpackage #:cf.backend.headless
   (:use #:cl)
-  (:local-nicknames (#:render #:cf.render.pixman)
+  (:local-nicknames (#:render #:cf.render)
+                    (#:pix #:cf.render.pixman)
                     (#:png #:cf.backend.headless.png)
                     (#:input #:cf.input)
                     (#:scene #:cf.scene)
@@ -710,7 +821,7 @@ tests drive; the context and the event pointers are the C half.")
                 #:wl-output.name
                 #:wl-output.description
                 #:wl-output.done)
-  (:import-from #:cf.render.pixman
+  (:import-from #:cf.render
                 #:target-octets-copy)
   (:documentation
    "The headless backend: an in-memory target of a configured size, an idle-driven
@@ -801,7 +912,8 @@ frame clock, and `read-pixels' for golden tests (docs/memory-and-rendering.md §
                     (#:drm #:cf.backend.drm)
                     (#:headless #:cf.backend.headless)
                     (#:session #:cf.session)
-                    (#:render #:cf.render.pixman)
+                    (#:render #:cf.render)
+                    (#:pix #:cf.render.pixman)
                     (#:scene #:cf.scene))
   (:documentation
    "The card a seat hands out -- the VT backend (docs/framework.md §2, 4d-3).
@@ -868,7 +980,8 @@ the compositor's (D58's DRM-SCANOUT-RENDER is what draws into the buffer).")
   (:use #:cl)
   (:local-nicknames (#:wc #:wayland.client)
                     (#:srv #:wayland.server)
-                    (#:render #:cf.render.pixman)
+                    (#:render #:cf.render)
+                    (#:pix #:cf.render.pixman)
                     (#:input #:cf.input)
                     (#:headless #:cf.backend.headless)
                     (#:reactor #:wayland.reactor)
@@ -1049,14 +1162,30 @@ that, so a compositor chooses it by binding START-SWITCHER.")
                 #:nested-parent-keymap-size
                 #:nested-closing-p
                 #:nested-mapped-p)
-  (:import-from #:cf.render.pixman
+  (:import-from #:cf.render
+                #:renderer
+                #:renderer-name
+                #:reference-renderer
+                #:render-target
+                #:target-renderer
+                #:target-width
+                #:target-height
+                #:target-stride
                 #:make-target
                 #:make-target-over-pointer
                 #:destroy-target
+                #:target-set-clip
+                #:target-clear-clip
                 #:fill-target
                 #:fill-rect
                 #:composite-buffer
                 #:composite-bitmap
+                #:make-region
+                #:destroy-region
+                #:region-empty-p
+                #:region-bounds
+                #:region-rectangles)
+  (:import-from #:cf.render.pixman
                 #:pixman-format-for-shm)
   (:import-from #:cf.backend.headless.png
                 #:write-png)

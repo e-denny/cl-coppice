@@ -446,6 +446,28 @@ else
   fail 'vt' 'the seat did not hand over a card, a frame was not retired, or the screen was not restored' "$log_dir/drm-tinywl.log"
 fi
 
+# 26. The GPU renderer: a context and what it can import ---------------------
+#
+# Phase 5's first half.  A render node is enough: no card, no master, no VT, so
+# this clause always runs on a machine with a GPU and never touches the screen.
+# It checks that a GLES2 context can be opened, that the driver offers the dma-buf
+# import path (with modifiers), that XRGB8888 and ARGB8888 are among the formats --
+# those two are every wl_shm buffer we serve and therefore what a GL client and a
+# fallback share -- and that the context can be closed and opened again (D69).
+# 77 means no libEGL, no GPU or no usable driver, which is a skip: a GPU is what
+# phase 5 adds, not what the framework requires.
+printf '\nphase 5 gate: a GPU renderer and its dma-buf capability\n\n'
+
+gles2_status=0
+gb "$log_dir/render-gles2.log" "$repo_root/scripts/render-gles2-gate.sh" || gles2_status=$?
+if [ "$gles2_status" -eq 0 ]; then
+  pass 'gpu context' "$(grep -a '^render-gles2-gate: ' "$log_dir/render-gles2.log" | tail -n 1 | sed 's/^render-gles2-gate: //')"
+elif [ "$gles2_status" -eq 77 ]; then
+  skip 'gpu context' "$(grep -a '^render-gles2-gate: skip ' "$log_dir/render-gles2.log" | tail -n 1 | sed 's/^render-gles2-gate: skip //')"
+else
+  fail 'gpu context' 'no context was made, or the driver could not import a dma-buf' "$log_dir/render-gles2.log"
+fi
+
 # Purity (D1) ---------------------------------------------------------------
 if gb "$log_dir/purity.log" "$repo_root/scripts/purity-check.sh"; then
   pass 'purity' 'no libwayland or libwlroots in the image'
@@ -465,7 +487,7 @@ elif [ "$todo" -gt 0 ]; then
   rm -rf "$log_dir"
   exit 2
 else
-  printf '  gate: PASSED (phase 0, 1, 2a, 2b, 3a, 3b, 3c, 3d, 3e, tinywl parity, popups, the focus stack, the switcher, the card, the screen, the input, the keymap and the VT)\n\n'
+  printf '  gate: PASSED (phase 0, 1, 2a, 2b, 3a, 3b, 3c, 3d, 3e, tinywl parity, popups, the focus stack, the switcher, the card, the screen, the input, the keymap, the VT and the GPU context)\n\n'
   rm -rf "$log_dir"
   exit 0
 fi

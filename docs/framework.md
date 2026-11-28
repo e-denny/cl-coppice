@@ -24,9 +24,9 @@ decomposition is the part worth copying.
 | `cf.backend.libinput` | `wlr_backend_libinput` | 4 | device enumeration and hotplug (udev), one flat event stream decoded into seat calls, pointer accumulation and clamping, key naming (D56) |
 | `cf.backend.multi` | `wlr_backend_multi` | 4 | several backends in one session (DRM + nested for debugging) |
 | `cf.session` | `wlr_session` (libseat) | 4 | seat availability, device open and close, acknowledging a disable, switching VT (D56), and a hook *list* so more than one module can want the same enable (D59) |
-| `cf.render` | `wlr_renderer` | 2 | renderer protocol, format tables, `init-wl-display` |
-| `cf.render.pixman` | `wlr_renderer_pixman` | 2 | CPU reference renderer |
-| `cf.render.gles2` | `wlr_renderer_gles2` | 5 | GPU renderer, EGL/GBM, shaders |
+| `cf.render` | `wlr_renderer` | 2, 5a | the renderer interface: renderer and target objects, the drawing generics, the shared transform geometry, and the regions every renderer clips with (D69) |
+| `cf.render.pixman` | `wlr_renderer_pixman` | 2 | CPU reference renderer: pixman images over foreign memory, the definition of correct |
+| `cf.render.gles2` | `wlr_renderer_gles2` | 5 | GPU renderer: surfaceless EGL context, GLES2, dma-buf import and the driver's formats/modifiers (5a); textures, FBO targets and shaders next (D69) |
 | `cf.render.damage` | `wlr_damage_ring` | 2 | damage regions, buffer age — landed inside `cf.scene` and `cf.backend.*` (D48, D50) rather than as a module of its own: a region wrapper in the renderer, the diff in the scene, the buffer ring in the backend |
 | `cf.render.allocator`, `cf.render.swapchain`, `cf.render.dmabuf` | same names | 5 | GPU buffer lifecycle |
 | `cf.scene` | `wlr_scene` | 2, 5, 7 | retained node tree, output layers, hit testing, damage |

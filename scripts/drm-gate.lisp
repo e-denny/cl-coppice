@@ -114,15 +114,15 @@ framebuffer, and release everything."
            (check (cf.backend.drm:dumb-buffer-mapped-p buffer) "~A: the buffer mapped" name)
            ;; Paint through the renderer that will draw the frame: a background,
            ;; then a rectangle at the origin.
-           (let ((target (cf.render.pixman:make-target-over-pointer
+           (let ((target (cf.render:make-target-over-pointer
                           (cf.backend.drm:dumb-buffer-mapping buffer)
                           width height
                           :stride (cf.backend.drm:dumb-buffer-pitch buffer))))
              (unwind-protect
                   (progn
-                    (cf.render.pixman:fill-target target #xFF101820)
-                    (cf.render.pixman:fill-rect target 0 0 64 48 #xFFFF8000))
-               (cf.render.pixman:destroy-target target)))
+                    (cf.render:fill-target target #xFF101820)
+                    (cf.render:fill-rect target 0 0 64 48 #xFFFF8000))
+               (cf.render:destroy-target target)))
            (check (= #xFFFF8000 (cf.backend.drm:dumb-buffer-pixel buffer 0 0))
                   "~A: pixel (0,0) is the rectangle we drew" name)
            (check (= #xFFFF8000 (cf.backend.drm:dumb-buffer-pixel buffer 63 47))

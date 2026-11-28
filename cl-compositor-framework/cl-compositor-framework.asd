@@ -13,7 +13,9 @@ scene graph, seat and focus policy, and the shell protocol state machines."
                "cl-wayland-client")
   :serial t
   :components ((:file "src/package")
+               (:file "src/render")
                (:file "src/render-pixman")
+               (:file "src/render-gles2")
                (:file "src/font")
                (:file "src/scene")
                (:file "src/grab")

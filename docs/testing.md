@@ -61,7 +61,7 @@ The scripts go through `wayland.test.runner`, which names the nineteen suites in
 Rove find them from the system. Rove's lookup maps each fasl back to its source, which only
 holds when the fasl is in ASDF's user cache; a build with a different output translation (a
 cold-cache check, a packager) would otherwise run zero suites and report success. The runner
-also fails when a named suite is missing or empty, so "green" always means 502 tests ran.
+also fails when a named suite is missing or empty, so "green" always means 506 tests ran.
 
 `wayland.test.data-device` is the newest suite and the reason it exists is worth a sentence:
 GDK binds `wl_seat` only after it has seen `wl_compositor` **and** `wl_data_device_manager`
@@ -413,14 +413,20 @@ Phase 2b (rendering) adds the nineteenth:
     120x90), at least one frame must be partial, and — the invariant the whole slice rests on —
     the incrementally painted frame must equal a full repaint of the same scene *pixel for
     pixel* (`cf:frame-octets` on both sides), with `cf:invalidate-output` producing exactly that
-    full repaint. Unit tests (`tests/unit/render.lisp`, suite 12, 22 tests) cover what the gate cannot
+    full repaint. Unit tests (`tests/unit/render.lisp`, suite 12, 26 tests) cover what the gate cannot
     isolate: region union/intersect/subtract/translate, the eight transform matrices as numbers,
     a scaled bitmap's blocks, a 64x32 buffer at scale 2 being a 32x16 *window* to hit testing,
     the damage a moved node reports, an opaque window uncovering what it hid, the blend of a
     premultiplied translucent rectangle, and the nested backend's buffer-age arithmetic (a slot
     nobody has seen, a slot that missed one frame, one that missed a full frame, one whose
     missing frame was never recorded, and a history that keeps two frames and reuses two
-    regions).
+    regions).  Four of the twenty-six are phase 5a's (D69), and they are what make the renderer
+    interface an interface rather than a rename: an unnamed target comes from the reference
+    renderer and knows its own geometry; a second renderer, **defined in the test file** with
+    nothing imported from the pixman renderer, sees every drawing call reach its own method in
+    order; a target over somebody else's memory keeps the stride it was given and names the
+    renderer that made it; and the transform geometry both renderers share is answered by the
+    seam.  A renderer that needed a line changed in `cf.render` would have failed the second.
 
 The visible switcher (phase 3i) adds the twentieth:
 
@@ -719,7 +725,30 @@ Phase 4's fifth slice is the VT, and it adds the twenty-fifth:
     suspend can answer is the §11 item, and it was **walked 2026-11-27**: several suspends from
     the console, the desktop fully redrawn on each return.
 
-All twenty-five clauses pass. Two details worth knowing: the protocol clause
+Phase 5's first slice adds the twenty-sixth:
+
+26. **A GPU renderer and its dma-buf capability** (`scripts/render-gles2-gate.sh`,
+    `scripts/render-gles2-gate.lisp`). A render node is enough — no card, no master, no
+    VT — so this clause runs on any machine with a GPU and never touches the screen.
+    It checks, in order: the loaded image maps **no** `libwayland` before any context
+    exists (0 mappings); `cf.render.gles2:make-gles2-renderer` opens a surfaceless EGL
+    display and a GLES2 context; the context reports its own `GL_VERSION` and that it
+    is GLES rather than desktop GL; `EGL_EXT_image_dma_buf_import` and its `_modifiers`
+    extension are offered; the driver lists dma-buf formats and `XRGB8888` and
+    `ARGB8888` are among them with modifiers (those two are every `wl_shm` buffer this
+    compositor serves, and what a GL client falls back to); `check-gles2-renderer`
+    answers yes to the three things phase 5 needs; a **second** context can be opened
+    after the first was closed and closing a closed renderer is a no-op (a compositor
+    restarts); and after a context exists the process does map the driver's own
+    `libwayland-client` — which is printed as the fact D69 states, not as a failure.
+    **Measured here on 2026-11-28**: EGL 1.5, `OpenGL ES 3.2 Mesa 26.3.1-arch1.3` on
+    `AMD Radeon Graphics (radeonsi, renoir)`, **71 formats**, 10 modifiers each for
+    `XR24` and `AR24`, 12 checks, 0 failed. A machine with no libEGL, no GPU or no
+    usable driver answers **77** and the clause skips: a GPU is what phase 5 adds, and
+    the framework requires only the reference renderer — libEGL is loaded on demand,
+    which is why `check-loads.sh` still reports the image pure.
+
+All twenty-six clauses pass. Two details worth knowing: the protocol clause
 compiles all 69 files into throwaway packages without loading them (duplicate interface
 versions across the corpus make loading unsafe, compiling is local), and the demo clause is
 skipped rather than failed when there is no `WAYLAND_DISPLAY` socket, so the gate runs
@@ -862,7 +891,11 @@ scene fixture → render → read-pixels → PNG → hash
   hash tells you it changed, an assertion tells you which quadrant moved); the single PNG it
   writes is evidence, not a comparison.
 - Every fixture also runs through the GL renderer in phase 5 and must match within tolerance;
-  that is the acceptance test for "the GPU path is correct".
+  that is the acceptance test for "the GPU path is correct".  The seam makes that comparison a
+  loop over one target type rather than two harnesses (D69): both renderers answer
+  `target-octets-copy` on the same geometry, so a fixture is drawn twice and the two octet
+  vectors are compared.  It is not possible yet — the GL renderer has a context and no target
+  — and it is the first thing the next slice makes possible.
 
 ## 7. Scripted end-to-end
 
@@ -898,6 +931,14 @@ nm -D ./cl-tinywl | grep -E 'wl_display_create|wlr_backend_autocreate' && exit 1
 ```
 
 Runs in CI for every phase-0+ commit. It is the one test that cannot be waived.
+
+`scripts/purity-check.sh` is the mechanical form, with one honest refinement phase 5 forced
+(D69): creating **any** EGL context makes Mesa dlopen and map its own `libwayland-client`, so a
+probe of a live GL process would fail while our code had done nothing wrong.  The three probes
+therefore mean three different things — what we *link* (probe 2) is the invariant for every
+image; what a *process maps* (probe 3, and `check-loads.sh`) is checked on the image as built,
+before a GPU context exists; and the source scan skips a line that is entirely a comment,
+because prose about the library we are replacing is the point of the rule.
 
 ## 9. Performance
 

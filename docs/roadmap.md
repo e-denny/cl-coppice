@@ -348,15 +348,19 @@ explicitly authorized step (it maps a window on the user's desktop).
 
 ## Phase 5 — GPU (5-8 weeks)
 
-- [ ] EGL context via GBM/surfaceless; GLES2 bindings generated from the Khronos registry
-- [ ] texture upload from shm; FBO targets; damage scissor
-- [ ] `wl_shm` → texture cache with eviction
+- [x] the renderer interface `cf.render`: renderer and target objects, drawing generics,
+      shared transform geometry, regions (D69, 5a)
+- [x] a surfaceless EGL context and the driver's dma-buf formats/modifiers (`cf.render.gles2`, 5a)
+- [ ] GLES2 entry points through `eglGetProcAddress` (no libGLESv2 link); shaders
+- [ ] targets over imported dma-bufs; texture upload from shm; FBO targets; damage scissor
 - [ ] atomic KMS: property enumeration, test/commit, rollback
 - [ ] planes: primary, cursor, overlay (cursor plane first)
-- [ ] `linux-dmabuf`: params, modifiers, `EGL_EXT_image_dma_buf_import(_modifiers)`,
+- [x] `EGL_EXT_image_dma_buf_import(_modifiers)` advertised and format/modifier lists queried (5a)
+- [ ] `linux-dmabuf`: params, plane fds, modifiers,
       format/modifier feedback, fallback -- named for the import and not for the client,
       since a Vulkan client never asks for EGL (GTK 4.16 defaults GSK to Vulkan on Wayland,
       Qt 6 goes through QRhi; both present dmabufs)
+- [ ] `wl_shm` → texture cache with eviction
 - [ ] direct scanout for fullscreen single-surface frames
 - [ ] golden-image equivalence: pixman vs GL within tolerance
 

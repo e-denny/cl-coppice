@@ -21,7 +21,8 @@
   (:use #:cl #:rove)
   (:local-nicknames (#:scene #:cf.scene)
                     (#:grab #:cf.grab)
-                    (#:render #:cf.render.pixman)
+                    (#:render #:cf.render)
+                    (#:pix #:cf.render.pixman)
                     (#:srv #:wayland.server))
   (:documentation "Tests for cf.scene: hit testing, stacking, positions, cursor."))
 

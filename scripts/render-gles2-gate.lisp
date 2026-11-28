@@ -1,0 +1,121 @@
+;;;; SPDX-FileCopyrightText: 2026 Edgar Denny
+;;;; SPDX-License-Identifier: GPL-3.0-or-later
+;;;;
+;;;; The phase-5 gate (clause 26): a GPU renderer is openable, and what it can do is
+;;;; asked rather than assumed (D69).
+;;;;
+;;;; Run by scripts/render-gles2-gate.sh.  Three things are checked, and they fail
+;;;; for different reasons:
+;;;;
+;;;;   * a context -- EGL surfaceless, GLES2, on whatever GPU the driver picks;
+;;;;   * its dma-buf capability -- the import extension, the modifier extension, and
+;;;;     the formats themselves, because linux-dmabuf's format feedback is this
+;;;;     answer and a compositor that guesses it will hand a client a modifier it
+;;;;     cannot import;
+;;;;   * its teardown -- close, reopen, close, because a compositor restarts and a
+;;;;     context that cannot be made twice is a context that leaks once.
+;;;;
+;;;; It also records where libwayland comes from: none of it is mapped before the
+;;;; first context, and creating one maps the driver's own copy.  That is the fact
+;;;; D69 states, and a gate is a better place to see it than a decision record.
+
+(asdf:load-system "cl-compositor-framework")
+
+(in-package #:cl-user)
+
+(defparameter *failures* 0)
+(defparameter *checks* 0)
+
+(defun check (value description &optional (detail ""))
+  "Count and report one check; VALUE is what the check answers, DETAIL is its evidence."
+  (incf *checks*)
+  (if value
+      (format t "  ok   ~A~@[ — ~A~]~%" description (and (plusp (length detail)) detail))
+      (progn
+        (incf *failures*)
+        (format t "  FAIL ~A~@[ — ~A~]~%" description (and (plusp (length detail)) detail)))))
+
+(defun wayland-mappings ()
+  "How many /proc/self/maps lines name libwayland."
+  (let ((count 0))
+    (with-open-file (maps "/proc/self/maps" :external-format :ascii)
+      (loop for line = (read-line maps nil nil)
+            while line
+            when (search "libwayland" line) do (incf count)))
+    count))
+
+(defun non-empty-string-p (value)
+  (and (stringp value) (plusp (length value))))
+
+(defun formats-for (formats fourcc)
+  (cdr (assoc fourcc formats)))
+
+(defun main ()
+  (let ((before (wayland-mappings)))
+    (format t "render-gles2-gate: the GPU renderer's context (phase 5, D69)~%")
+    (check (zerop before)
+           "the image before any GPU context maps no libwayland"
+           (format nil "~D mappings" before))
+    (let ((renderer nil))
+      (handler-case
+          (setf renderer (cf.render.gles2:make-gles2-renderer))
+        (cf.render.gles2:gles2-error (condition)
+          (format t "  SKIP no GPU renderer on this machine: ~A~%"
+                  (cf.render.gles2:gles2-error-detail condition))
+          (uiop:quit 77))
+        (error (condition)
+          (format t "  FAIL opening the GPU renderer signalled ~A: ~A~%"
+                  (type-of condition) condition)
+          (uiop:quit 1)))
+      (unwind-protect
+           (progn
+             (format t "  ---- EGL ~A, ~A; ~A on ~A~%"
+                     (cf.render.gles2:gles2-renderer-egl-version renderer)
+                     (cf.render.gles2:gles2-renderer-egl-vendor renderer)
+                     (cf.render.gles2:gles2-renderer-gl-version renderer)
+                     (cf.render.gles2:gles2-renderer-gl-renderer renderer))
+             (check (non-empty-string-p
+                     (cf.render.gles2:gles2-renderer-gl-version renderer))
+                    "GL_VERSION is reported by the context")
+             (check (search "OpenGL ES" (cf.render.gles2:gles2-renderer-gl-version renderer))
+                    "the context is GLES, not desktop GL"
+                    (cf.render.gles2:gles2-renderer-gl-version renderer))
+             (check (cf.render.gles2:gles2-renderer-dmabuf-import-p renderer)
+                    "EGL_EXT_image_dma_buf_import is offered")
+             (check (cf.render.gles2:gles2-renderer-dmabuf-import-modifiers-p renderer)
+                    "EGL_EXT_image_dma_buf_import_modifiers is offered")
+             (let* ((formats (cf.render.gles2:gles2-renderer-dmabuf-formats renderer))
+                    (xrgb (formats-for formats #x34325258))   ; DRM_FORMAT_XRGB8888
+                    (argb (formats-for formats #x34325241)))  ; DRM_FORMAT_ARGB8888
+               (check (plusp (length formats))
+                      "the driver lists dma-buf formats"
+                      (format nil "~D formats" (length formats)))
+               (check (plusp (length (or xrgb '())))
+                      "XRGB8888 is importable, which is every shm buffer we serve"
+                      (format nil "~D modifiers" (length xrgb)))
+               (check (plusp (length (or argb '())))
+                      "ARGB8888 is importable, which is a client with alpha"
+                      (format nil "~D modifiers" (length argb)))
+               (format t "  ---- XR24 ~S, AR24 ~S~%"
+                       (cf.render.gles2:fourcc-string #x34325258)
+                       (cf.render.gles2:fourcc-string #x34325241)))
+             (check (cf.render.gles2:check-gles2-renderer renderer)
+                    "the renderer answers yes to the three things phase 5 needs"))
+        (cf.render.gles2:close-gles2-renderer renderer))
+      ;; A compositor restarts; opening twice must work and closing twice must be
+      ;; harmless, or the second session starts on a dead driver.
+      (let ((second nil))
+        (setf second (cf.render.gles2:make-gles2-renderer))
+        (check (cf.render.gles2:check-gles2-renderer second)
+               "a second context can be opened after the first was closed")
+        (cf.render.gles2:close-gles2-renderer second)
+        (cf.render.gles2:close-gles2-renderer second)
+        (check t "closing a closed renderer is a no-op"))
+      (let ((after (wayland-mappings)))
+        (check (plusp after)
+               "the driver maps its own libwayland once a context exists"
+               (format nil "~D mappings, none of them ours (D69)" after))))
+    (format t "  ~D checks, ~D failed~%" *checks* *failures*)
+    (uiop:quit (if (zerop *failures*) 0 1))))
+
+(main)

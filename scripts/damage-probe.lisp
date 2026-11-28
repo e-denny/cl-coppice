@@ -255,7 +255,7 @@ buffer filled is the one *not* on screen, so nothing flickers."
          (old-x (+ x 40))
          (new-x (+ x 60))
          (before (partial)))
-    (cf.render.pixman:fill-target (cf.backend.vt:vt-output-frame-target output buffer)
+    (cf.render:fill-target (cf.backend.vt:vt-output-frame-target output buffer)
                                   sentinel)
     (cf:inject-pointer-motion *compositor* new-x y)
     (let ((flips-before (cf.backend.drm:drm-scanout-frames scanout)))

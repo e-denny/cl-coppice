@@ -1,28 +1,27 @@
 ;;;; SPDX-FileCopyrightText: 2026 Edgar Denny
 ;;;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;;;
-;;;; The pixman renderer: the reference (docs/memory-and-rendering.md §6-§7).
+;;;; The pixman renderer: the reference implementation (docs/memory-and-rendering.md
+;;;; §6-§7).
 ;;;;
 ;;;; Everything here is libpixman through CFFI -- CPU compositing, no EGL, no GPU
 ;;;; (D3: shm first, pixman as the definition of correct).  A target is a pixman
-;;;; image over a Lisp octet vector; a source is a pixman image over the client's
-;;;; wl_shm buffer, read in place.  Nothing is copied per frame unless the
-;;;; platform makes us.
+;;;; image over foreign memory; a source is a pixman image over a client's wl_shm
+;;;; buffer, read in place.  Nothing is copied per frame unless the platform makes
+;;;; us.
+;;;;
+;;;; This file implements `cf.render' for pixman (D69).  It is the interface's first
+;;;; implementation and its definition of correct: a golden test comparing a GPU
+;;;; frame against this one is comparing the GPU against the thing that was right
+;;;; first, which is the only reason to have a reference renderer at all.
+
+(in-package #:cl-user)
 
 (in-package #:cf.render.pixman)
 
-;;; ---------------------------------------------------------------------------
-;;; The library
-;;; ---------------------------------------------------------------------------
-;;
-;; CFFI does not load a library because a DEFCFUN mentions it, so say it once,
-;; here: libpixman is a leaf dependency of the reference renderer (D3), and it is
-;; loaded by this system and nothing else.
-
-(cffi:define-foreign-library libpixman
-  (:unix (:or "libpixman-1.so.0" "libpixman-1.so")))
-
-(cffi:use-foreign-library libpixman)
+;; The library is loaded by the seam, which needs it for regions; the DEFCFUNs
+;; below refer to that same loaded libpixman, so D3 and D4 still name one library
+;; and one loader.
 
 ;;; ---------------------------------------------------------------------------
 ;;; pixman, by hand
@@ -70,209 +69,48 @@ Getting this the other way round is both slower and, for XRGB sources, wrong:
 the x bits are undefined and OVER would blend them."
   (if (= shm-format 1) +op-src+ +op-over+))
 
+
 ;;; ---------------------------------------------------------------------------
-;;; Regions: damage and clip
+;;; The renderer
+;;; ---------------------------------------------------------------------------
+
+(defclass pixman-renderer (renderer)
+  ()
+  (:documentation
+   "The reference renderer: libpixman over whatever memory it is handed.
+
+It owns no device, no context and no pixels of its own, so it has nothing to
+destroy -- which is exactly why it can be the default that a caller does not have
+to pass."))
+
+(defun make-pixman-renderer ()
+  "The reference renderer.  Targets made from it composite on the CPU."
+  (make-instance 'pixman-renderer
+                 :name "pixman"
+                 :description "libpixman, CPU compositing"))
+
+;;; ---------------------------------------------------------------------------
+;;; Targets
 ;;; ---------------------------------------------------------------------------
 ;;
-;; A pixman region is a set of rectangles kept normalised by pixman (unioned,
-;; sorted, merged, emptied), and it is the currency of everything that decides *where*
-;; to draw: the damage a frame has to repaint, the clip an item is drawn through, and
-;; the area an opaque surface hides from the surfaces under it (docs/memory-and-rendering.md §7).
+;; The pixels live in foreign memory, never in a Lisp vector.  pixman keeps the
+;; address for the image's whole life, and SBCL's GC may move a vector that has
+;; been handed out as a SAP (found the hard way: a full GC between creating the
+;; target and drawing turned every frame into background).  A wl_shm mapping and
+;; a headless target are therefore the same shape -- someone else's memory that
+;; nothing in Lisp moves -- and readback copies.
 ;;
-;; pixman_region32_t is a box (four int32s) and a pointer to its rectangle array, so
-;; the Lisp side holds one address and pixman owns everything behind it.  The struct is
-;; never read field by field: the accessors below are the whole interface.
+;; The size and stride are the seam's (RENDER-TARGET); what is pixman's is the
+;; image, the address, and whether this target is the one that has to free it.
 
-(cffi:defcstruct pixman-region32
-  (x1 :int32) (y1 :int32) (x2 :int32) (y2 :int32)
-  (data :pointer))
-
-(cffi:defcfun ("pixman_region32_init" %region-init) :void
-  (region :pointer))
-
-(cffi:defcfun ("pixman_region32_init_rect" %region-init-rect) :void
-  (region :pointer) (x :int) (y :int) (width :unsigned-int) (height :unsigned-int))
-
-(cffi:defcfun ("pixman_region32_fini" %region-fini) :void
-  (region :pointer))
-
-(cffi:defcfun ("pixman_region32_clear" %region-clear-foreign) :void
-  (region :pointer))
-
-(cffi:defcfun ("pixman_region32_union" %region-union-foreign) :pointer
-  (destination :pointer) (a :pointer) (b :pointer))
-
-(cffi:defcfun ("pixman_region32_union_rect" %region-union-rect-foreign) :pointer
-  (destination :pointer) (source :pointer)
-  (x :int) (y :int) (width :unsigned-int) (height :unsigned-int))
-
-(cffi:defcfun ("pixman_region32_intersect" %region-intersect-foreign) :pointer
-  (destination :pointer) (a :pointer) (b :pointer))
-
-(cffi:defcfun ("pixman_region32_intersect_rect" %region-intersect-rect-foreign) :pointer
-  (destination :pointer) (source :pointer)
-  (x :int) (y :int) (width :unsigned-int) (height :unsigned-int))
-
-(cffi:defcfun ("pixman_region32_subtract" %region-subtract-foreign) :pointer
-  (destination :pointer) (a :pointer) (b :pointer))
-
-(cffi:defcfun ("pixman_region32_copy" %region-copy-foreign) :pointer
-  (destination :pointer) (source :pointer))
-
-(cffi:defcfun ("pixman_region32_translate" %region-translate-foreign) :void
-  (region :pointer) (x :int) (y :int))
-
-(cffi:defcfun ("pixman_region32_not_empty" %region-not-empty) :int
-  (region :pointer))
-
-(cffi:defcfun ("pixman_region32_n_rects" %region-n-rects) :int
-  (region :pointer))
-
-(cffi:defcfun ("pixman_region32_rectangles" %region-rectangles-foreign) :pointer
-  (region :pointer) (n :pointer))
-
-(cffi:defcfun ("pixman_region32_extents" %region-extents-foreign) :pointer
-  (region :pointer))
-
-(defstruct (region (:constructor %make-region (pointer)))
-  ;; A region is one allocation that pixman may resize behind it; the Lisp object
-  ;; is the address and nothing else.  Every function below takes regions, never
-  ;; bare pointers, so the address never leaks into the scene.
-  (pointer (cffi:null-pointer) :type cffi:foreign-pointer))
-
-(defun make-region (&key (x 0) (y 0) (width 0) (height 0))
-  "An empty region, or the single WIDTH x HEIGHT rectangle at X, Y.
-
-INIT-RECT initialises as well as sets, so calling INIT first would allocate a
-rectangle block that is then leaked."
-  (let* ((pointer (cffi:foreign-alloc '(:struct pixman-region32)))
-         (region (%make-region pointer)))
-    (if (and (plusp width) (plusp height))
-        (%region-init-rect pointer x y width height)
-        (%region-init pointer))
-    region))
-
-(defun destroy-region (region)
-  "Free REGION's rectangles and the region itself; a second call is a no-op."
-  (let ((pointer (region-pointer region)))
-    (unless (cffi:null-pointer-p pointer)
-      (%region-fini pointer)
-      (cffi:foreign-free pointer)
-      (setf (region-pointer region) (cffi:null-pointer))))
-  nil)
-
-(declaim (inline region-pointer-or-nil))
-(defun region-pointer-or-nil (region)
-  (and region (region-pointer region)))
-
-(defun region-clear (region)
-  "Empty REGION; returns it."
-  (%region-clear-foreign (region-pointer region))
-  region)
-
-(defun region-empty-p (region)
-  "True when REGION covers no pixels."
-  (or (null region)
-      (zerop (%region-not-empty (region-pointer region)))))
-
-(defun region-add (region x y width height)
-  "Add a WIDTH x HEIGHT rectangle at X, Y to REGION; returns REGION.
-
-A degenerate rectangle adds nothing -- a client is allowed to damage zero pixels,
-and pixman would rather not be asked."
-  (when (and (plusp width) (plusp height))
-    (%region-union-rect-foreign (region-pointer region) (region-pointer region)
-                                x y width height))
-  region)
-
-(defun region-add-box (region box)
-  "Add a (X Y WIDTH HEIGHT) rectangle to REGION."
-  (region-add region (first box) (second box) (third box) (fourth box)))
-
-(defun region-union (into a b)
-  "INTO := A union B.  Returns INTO; INTO may be A or B."
-  (%region-union-foreign (region-pointer into) (region-pointer a) (region-pointer b))
-  into)
-
-(defun region-intersect (into a b)
-  "INTO := A intersected with B.  Returns INTO; INTO may be A or B."
-  (%region-intersect-foreign (region-pointer into) (region-pointer a) (region-pointer b))
-  into)
-
-(defun region-subtract (into a b)
-  "INTO := A minus B.  Returns INTO; INTO may be A or B (pixman handles the alias)."
-  (%region-subtract-foreign (region-pointer into) (region-pointer a) (region-pointer b))
-  into)
-
-(defun region-copy (into from)
-  "INTO := FROM.  Returns INTO."
-  (%region-copy-foreign (region-pointer into) (region-pointer from))
-  into)
-
-(defun region-intersect-rect (into from x y width height)
-  "INTO := FROM intersected with a WIDTH x HEIGHT rectangle at X, Y."
-  (if (and (plusp width) (plusp height))
-      (%region-intersect-rect-foreign (region-pointer into) (region-pointer from)
-                                      x y width height)
-      (region-clear into))
-  into)
-
-(defun region-set-rect (region x y width height)
-  "REGION := the single WIDTH x HEIGHT rectangle at X, Y; returns REGION."
-  (region-clear region)
-  (region-add region x y width height))
-
-(defun region-translate (region dx dy)
-  "Move every rectangle of REGION by (DX, DY); returns it."
-  (%region-translate-foreign (region-pointer region) dx dy)
-  region)
-
-(defun region-rectangles (region)
-  "REGION as a list of (X Y WIDTH HEIGHT) rectangles.
-
-Read straight off pixman's array -- four int32 per box -- so this does not need the
-box struct to have been declared yet and cannot disagree with it about layout."
-  (if (region-empty-p region)
-      '()
-      (cffi:with-foreign-object (count :int)
-        (let ((pointer (%region-rectangles-foreign (region-pointer region) count))
-              (n (cffi:mem-ref count :int)))
-          (loop for index below n
-                for base = (* index 4)
-                collect (list (cffi:mem-aref pointer :int32 base)
-                              (cffi:mem-aref pointer :int32 (+ base 1))
-                              (- (cffi:mem-aref pointer :int32 (+ base 2))
-                                 (cffi:mem-aref pointer :int32 base))
-                              (- (cffi:mem-aref pointer :int32 (+ base 3))
-                                 (cffi:mem-aref pointer :int32 (+ base 1)))))))))
-
-(defun region-bounds (region)
-  "The smallest rectangle containing REGION, as (X Y WIDTH HEIGHT); NIL when empty."
-  (unless (region-empty-p region)
-    (let ((extents (%region-extents-foreign (region-pointer region))))
-      (let ((x1 (cffi:mem-aref extents :int32 0))
-            (y1 (cffi:mem-aref extents :int32 1))
-            (x2 (cffi:mem-aref extents :int32 2))
-            (y2 (cffi:mem-aref extents :int32 3)))
-        (list x1 y1 (- x2 x1) (- y2 y1))))))
-
-
-(defstruct (target (:constructor %make-target (pointer width height stride image
-                                                         &aux (owned-p nil))))
-  ;; The pixels live in foreign memory, never in a Lisp vector.  pixman keeps the
-  ;; address for the image's whole life, and SBCL's GC may move a vector that has
-  ;; been handed out as a SAP (found the hard way: a full GC between creating the
-  ;; target and drawing turned every frame into background).  A wl_shm mapping and
-  ;; a headless target are therefore the same shape -- someone else's memory that
-  ;; nothing in Lisp moves -- and readback copies.
-  (pointer (cffi:null-pointer) :type cffi:foreign-pointer)
-  (width 0 :type fixnum)
-  (height 0 :type fixnum)
-  (stride 0 :type fixnum)
-  (image (cffi:null-pointer) :type cffi:foreign-pointer)
-  ;; True only for a target that allocated its own pixels, so DESTROY-TARGET knows
-  ;; whether freeing the pointer would free someone else's mapping.
-  (owned-p nil :type boolean))
+(defclass pixman-target (render-target)
+  ((pointer :initarg :pointer :accessor target-pointer)
+   (image :initarg :image :accessor target-image)
+   ;; True only for a target that allocated its own pixels, so DESTROY-TARGET
+   ;; knows whether freeing the pointer would free someone else's mapping.
+   (owned-p :initarg :owned-p :initform nil :accessor target-owned-p))
+  (:documentation
+   "A pixman image over foreign memory, with the address it was made from."))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Solid colours and boxes
@@ -371,24 +209,24 @@ wrong pixel would be on the screen."
                      argb))
            t))))))
 
-;;; ---------------------------------------------------------------------------
-;;; Targets
-;;; ---------------------------------------------------------------------------
 
-(defun make-target (width height)
+(defmethod make-render-target ((renderer pixman-renderer) width height)
   "A cleared ARGB8888 target of WIDTH x HEIGHT, in allocated foreign memory."
   (let* ((stride (* width 4))
          (size (* stride height))
          (pointer (cffi:foreign-alloc :unsigned-char :count size :initial-element 0))
          (image (%create-bits +format-a8r8g8b8+ width height pointer stride)))
-    (unless image
+    (when (cffi:null-pointer-p image)
       (cffi:foreign-free pointer)
       (error "pixman_image_create_bits failed for ~Dx~D" width height))
-    (let ((target (%make-target pointer width height stride image)))
-      (setf (target-owned-p target) t)
-      target)))
+    (make-instance 'pixman-target
+                   :renderer renderer
+                   :width width :height height :stride stride
+                   :pointer pointer :image image :owned-p t)))
 
-(defun make-target-over-pointer (pointer width height &key (stride (* width 4)))
+(defmethod make-render-target-over-mapping ((renderer pixman-renderer)
+                                            pointer width height
+                                            &key (stride (* width 4)))
   "An ARGB8888 target over memory someone else owns (a wl_shm mapping).
 
 The caller keeps the memory alive and of the stated stride for as long as the
@@ -398,13 +236,17 @@ target is drawn into; nothing is copied and nothing is unmapped or freed here."
   (let ((image (%create-bits +format-a8r8g8b8+ width height pointer stride)))
     (when (cffi:null-pointer-p image)
       (error "pixman_image_create_bits failed for ~Dx~D over a mapping" width height))
-    (%make-target pointer width height stride image)))
+    (make-instance 'pixman-target
+                   :renderer renderer
+                   :width width :height height :stride stride
+                   :pointer pointer :image image)))
 
-(defun destroy-target (target)
+(defmethod destroy-target ((target pixman-target))
   "Unref the image, and free the pixels when this target allocated them.
 
-A target made over a wl_shm mapping (nested) releases only its pixman image: the
-mapping belongs to the pool.  A second call is a no-op."
+A target made over a mapping (a nested session's parent buffer, a scanout
+buffer) releases only its pixman image: the mapping belongs to whoever owns it.
+A second call is a no-op."
   (unless (cffi:null-pointer-p (target-image target))
     (%image-unref (target-image target))
     (setf (target-image target) (cffi:null-pointer)))
@@ -414,7 +256,7 @@ mapping belongs to the pool.  A second call is a no-op."
     (setf (target-pointer target) (cffi:null-pointer)))
   nil)
 
-(defun target-octets-copy (target)
+(defmethod target-octets-copy ((target pixman-target))
   "The target's pixels as a Lisp octet vector, copied out of the mapping.
 
 For screenshots and tests.  The render path never calls this: it draws through
@@ -429,7 +271,7 @@ pixman straight into the memory POINTER names."
 (cffi:defcfun ("pixman_image_set_clip_region32" %set-clip-region) :int
   (image :pointer) (region :pointer))
 
-(defun target-set-clip (target region)
+(defmethod target-set-clip ((target pixman-target) region)
   "Draw only inside REGION from now on; NIL removes the clip.
 
 pixman copies the region into the image, so the caller may free or reuse REGION as
@@ -437,12 +279,12 @@ soon as this returns -- which is what the scene's per-item clips rely on."
   (%set-clip-region (target-image target) (region-pointer-or-nil region))
   target)
 
-(defun target-clear-clip (target)
+(defmethod target-clear-clip ((target pixman-target))
   "Remove TARGET's clip region: draw everywhere again."
   (%set-clip-region (target-image target) (cffi:null-pointer))
   target)
 
-(defun fill-target (target argb)
+(defmethod fill-target ((target pixman-target) argb)
   "Fill TARGET with a premultiplied 0xAARRGGBB colour.
 
 Through pixman, so the target's clip region applies: a partial repaint sets the
@@ -458,7 +300,12 @@ An opaque colour is written exactly (OVER with alpha 255), not blended."
 
 (declaim (inline target-pixel))
 (defun target-pixel (target x y)
-  "The premultiplied 0xAARRGGBB pixel at X, Y, read straight from the target."
+  "The premultiplied 0xAARRGGBB pixel at X, Y, read straight from the target.
+
+A pixman target's pixels are memory, so a test can read one word without
+compositing anything -- which is what makes the pixel-level assertions in the
+suites cheap.  A GPU target has no such thing and says so by being a different
+class."
   (cffi:mem-aref (target-pointer target) :uint32
                  (ash (+ (* y (target-stride target)) (* x 4)) -2)))
 
@@ -522,35 +369,6 @@ Compositing is single-threaded and pixman copies nothing out of the transform, s
 frame that scales ten surfaces writes this ten times rather than allocating ten of
 them (docs/memory-and-rendering.md §11).")
 
-(defun buffer-display-size (buffer-width buffer-height transform)
-  "The size a BUFFER-WIDTH x BUFFER-HEIGHT buffer occupies, after TRANSFORM.
-
-A quarter turn swaps the axes; everything else keeps them."
-  (if (oddp transform)
-      (values buffer-height buffer-width)
-      (values buffer-width buffer-height)))
-
-(defun transform-matrix (buffer-width buffer-height display-width display-height transform)
-  "Nine 16.16 values, row-major, mapping a destination point to a source point.
-
-W/H are the buffer's pixels and DW/DH the rectangle it is drawn into.  For the
-rotated transforms the two disagree by a swap, which is why they are passed
-separately rather than derived here."
-  (let ((w buffer-width) (h buffer-height)
-        (dw (max 1 display-width)) (dh (max 1 display-height)))
-    (multiple-value-bind (a b tx c d ty)
-        (ecase transform
-          ;; Each case is sx = a*dx + b*dy + tx, sy = c*dx + d*dy + ty.
-          (0 (values (/ w dw) 0 0 0 (/ h dh) 0))
-          (1 (values 0 (- (/ w dh)) w (/ h dw) 0 0))          ; 90 CCW
-          (2 (values (- (/ w dw)) 0 w 0 (- (/ h dh)) h))     ; 180
-          (3 (values 0 (/ w dh) 0 (- (/ h dw)) 0 h))         ; 270 CCW
-          (4 (values (- (/ w dw)) 0 w 0 (/ h dh) 0))         ; flipped
-          (5 (values 0 (/ w dh) 0 (/ h dw) 0 0))             ; flipped 90
-          (6 (values (/ w dw) 0 0 0 (- (/ h dh)) h))         ; flipped 180
-          (7 (values 0 (- (/ w dh)) w (- (/ h dw)) 0 h)))    ; flipped 270
-      (list a b tx c d ty 0 0 1))))
-
 (defun %set-image-transform (image buffer-width buffer-height display-width display-height transform)
   "Map IMAGE's destination rectangle back onto its pixels; returns IMAGE."
   (let ((scratch (or *transform-scratch*
@@ -567,8 +385,8 @@ separately rather than derived here."
     (%set-transform image scratch)
     image))
 
-(defun composite-buffer (target buffer &key (x 0) (y 0) width height (transform 0)
-                                             (filter :nearest))
+(defmethod composite-buffer ((target pixman-target) buffer &key (x 0) (y 0) width height
+                                                             (transform 0) (filter :nearest))
   "Draw BUFFER into the WIDTH x HEIGHT rectangle at X, Y of TARGET.
 
 WIDTH and HEIGHT default to the buffer's own size, which is the 1:1 case; a
@@ -608,7 +426,7 @@ clip region), so a window hanging off the edge loses the outside part."
 ;; cursor).  FILL-RECT and COMPOSITE-BITMAP are those two, and both go through
 ;; pixman so a clip region is honoured without a Lisp pixel loop anywhere.
 
-(defun fill-rect (target x y width height argb)
+(defmethod fill-rect ((target pixman-target) x y width height argb)
   "Fill a X, Y, WIDTH x HEIGHT rectangle of TARGET with premultiplied ARGB.
 
 A rectangle hanging off the edge is drawn as much as fits; a degenerate one draws
@@ -631,8 +449,8 @@ The scene draws a window dragged past the left edge through exactly this call."
                 (cffi:foreign-slot-value box '(:struct pixman-box32) 'y2) y2)
           (fill-boxes-with target box 1 argb))))))
 
-(defun composite-bitmap (target octets width height &key (x 0) (y 0)
-                                                  dest-width dest-height)
+(defmethod composite-bitmap ((target pixman-target) octets width height &key (x 0) (y 0)
+                                                                         dest-width dest-height)
   "Draw premultiplied ARGB8888 OCTETS (WIDTH x HEIGHT) over TARGET at X, Y.
 
 OVER, not SRC: a bitmap has transparent pixels and the thing underneath must
@@ -655,3 +473,13 @@ scale 2 draws it 32x32), nearest-neighbour so it stays an arrow."
                              0 0 0 0 x y draw-width draw-height)
                t)
           (%image-unref image))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Installing the reference renderer
+;;; ---------------------------------------------------------------------------
+;;
+;; The seam cannot instantiate a renderer it does not know, so the reference one
+;; announces itself here, once, when its own file loads.  MAKE-TARGET uses it
+;; whenever a caller does not name a renderer.
+
+(setf cf.render:*reference-renderer* (make-pixman-renderer))

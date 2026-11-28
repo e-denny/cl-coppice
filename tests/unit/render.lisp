@@ -24,7 +24,8 @@
   (:use #:cl #:rove)
   (:local-nicknames (#:scene #:cf.scene)
                     (#:srv #:wayland.server)
-                    (#:render #:cf.render.pixman))
+                    (#:render #:cf.render)
+                    (#:pix #:cf.render.pixman))
   (:documentation "Tests for the renderer's regions, transforms, scale and damage."))
 
 (in-package #:wayland.test.render)
@@ -207,7 +208,7 @@ no buffer, no surface and no protocol: just the transform and the pixels."
                                     :x 0 :y 0 :dest-width 4 :dest-height 4)
            (let ((pixels (loop for y below 4
                                collect (loop for x below 4
-                                             collect (render::target-pixel target x y)))))
+                                             collect (pix::target-pixel target x y)))))
              (ok (equal '((#xFFFF0000 #xFFFF0000 #xFF00FF00 #xFF00FF00)
                           (#xFFFF0000 #xFFFF0000 #xFF00FF00 #xFF00FF00)
                           (#xFF0000FF #xFF0000FF #xFFFFFFFF #xFFFFFFFF)
@@ -488,9 +489,9 @@ test makes, and it has to mean the same thing as a frame that damaged everything
            (multiple-value-bind (drawn items) (scene:scene-render scene target)
              (declare (ignore drawn))
              (ok (= 1 (length items)) "the scene has one item to draw")
-             (ok (= #xFF00FF00 (render::target-pixel target 3 3))
+             (ok (= #xFF00FF00 (pix::target-pixel target 3 3))
                  "and it was drawn into the target")
-             (ok (= 0 (render::target-pixel target 10 10))
+             (ok (= 0 (pix::target-pixel target 10 10))
                  "while the rest of the target was left alone")))
       (render:destroy-target target))))
 
@@ -529,11 +530,11 @@ tests can read."
          (progn
            (render:fill-target target #xFF101820)
            (render:fill-rect target -15 0 140 32 #xFF00FF00)
-           (ok (= #xFF00FF00 (render::target-pixel target 0 0))
+           (ok (= #xFF00FF00 (pix::target-pixel target 0 0))
                "the visible part of the rectangle is painted, from column 0")
-           (ok (= #xFF00FF00 (render::target-pixel target 63 31))
+           (ok (= #xFF00FF00 (pix::target-pixel target 63 31))
                "and reaches the right edge, because the rectangle is 140 wide")
-           (ok (= #xFF00FF00 (render::target-pixel target 0 31))
+           (ok (= #xFF00FF00 (pix::target-pixel target 0 31))
                "the rectangle is 32 rows tall, so its last row reaches the bottom")
            (ok (zerop (cffi:mem-aref guard :uint8 (1- guard-length)))
                "and nothing was written before the target's first pixel"))
@@ -545,7 +546,7 @@ tests can read."
          (progn
            (render:fill-target target #xFF101820)
            (render:fill-rect target -200 0 100 32 #xFF00FF00)
-           (ok (= #xFF101820 (render::target-pixel target 0 0))
+           (ok (= #xFF101820 (pix::target-pixel target 0 0))
                "the target is untouched")
            (ok (zerop (cffi:mem-aref guard :uint8 0)) "and so is the guard page"))
       (render:destroy-target target))))
@@ -556,11 +557,144 @@ tests can read."
          (progn
            (render:fill-target target #xFF101820)
            (render:fill-rect target 32 -8 200 200 #xFF00FF00)
-           (ok (= #xFF00FF00 (render::target-pixel target 32 0))
+           (ok (= #xFF00FF00 (pix::target-pixel target 32 0))
                "the top row is painted where the rectangle starts")
-           (ok (= #xFF00FF00 (render::target-pixel target 63 31))
+           (ok (= #xFF00FF00 (pix::target-pixel target 63 31))
                "and so is the bottom-right corner")
-           (ok (= #xFF101820 (render::target-pixel target 31 31))
+           (ok (= #xFF101820 (pix::target-pixel target 31 31))
                "while the columns before x=32 keep the background")
            (ok (zerop (cffi:mem-aref guard :uint8 0)) "and the guard page is clean"))
       (render:destroy-target target))))
+
+;;; ---------------------------------------------------------------------------
+;;; The seam
+;;; ---------------------------------------------------------------------------
+;;
+;; The pixman renderer is the interface's first implementation, so every test above
+;; this point would still pass if the seam were a rename.  These tests are what make
+;; it an interface: a second renderer that is not pixman at all, defined here, in a
+;; test, with nothing imported from the pixman renderer -- which is the thing the GPU
+;; renderer will be.  If adding it needed a line changed in the seam, the seam was
+;; not one.
+
+(defclass recording-renderer (render:renderer) ())
+
+(defclass recording-target (render:render-target)
+  ((calls :initarg :calls :accessor recording-target-calls)
+   (clip :initform nil :accessor recording-target-clip)))
+
+(defun make-recording-renderer ()
+  (make-instance 'recording-renderer :name "recording" :description "a test renderer"))
+
+(defmethod render:make-render-target ((renderer recording-renderer) width height)
+  (make-instance 'recording-target
+                 :renderer renderer :width width :height height :stride (* width 4)
+                 :calls (list (list :make width height))))
+
+(defmethod render:make-render-target-over-mapping ((renderer recording-renderer)
+                                                   pointer width height
+                                                   &key (stride (* width 4)))
+  (declare (ignore pointer))
+  (make-instance 'recording-target
+                 :renderer renderer :width width :height height :stride stride
+                 :calls (list (list :make-over-mapping width height stride))))
+
+(defmethod render:destroy-target ((target recording-target))
+  (push (list :destroy) (recording-target-calls target))
+  nil)
+
+(defmethod render:target-octets-copy ((target recording-target))
+  (declare (ignore target))
+  (make-array 0 :element-type '(unsigned-byte 8)))
+
+(defmethod render:target-set-clip ((target recording-target) region)
+  (setf (recording-target-clip target) region)
+  (push (list :set-clip (and region (render:region-bounds region)))
+        (recording-target-calls target))
+  target)
+
+(defmethod render:target-clear-clip ((target recording-target))
+  (setf (recording-target-clip target) nil)
+  (push (list :clear-clip) (recording-target-calls target))
+  target)
+
+(defmethod render:fill-target ((target recording-target) argb)
+  (push (list :fill-target argb) (recording-target-calls target))
+  target)
+
+(defmethod render:fill-rect ((target recording-target) x y width height argb)
+  (push (list :fill-rect x y width height argb) (recording-target-calls target))
+  target)
+
+(defmethod render:composite-buffer ((target recording-target) buffer
+                                    &key x y width height transform filter)
+  (declare (ignore buffer transform filter))
+  (push (list :composite-buffer x y width height) (recording-target-calls target))
+  target)
+
+(defmethod render:composite-bitmap ((target recording-target) octets width height
+                                    &key x y dest-width dest-height)
+  (declare (ignore octets))
+  (push (list :composite-bitmap width height x y dest-width dest-height)
+        (recording-target-calls target))
+  target)
+
+(deftest the-reference-renderer-is-what-an-unnamed-target-is-made-from
+  (let ((target (render:make-target 8 4)))
+    (unwind-protect
+         (progn
+           (ok (typep (render:target-renderer target) 'render:renderer)
+               "a target knows its renderer")
+           (ok (string= "pixman" (render:renderer-name (render:target-renderer target)))
+               "and the default one is the reference renderer")
+           (ok (eq (render:target-renderer target) (render:reference-renderer))
+               "the same object, so a session has one renderer, not one per target")
+           (ok (equal '(8 4 32) (list (render:target-width target)
+                                      (render:target-height target)
+                                      (render:target-stride target)))
+               "the geometry the seam promises: width, height and stride"))
+      (render:destroy-target target))))
+
+(deftest a-second-renderer-needs-nothing-from-the-first
+  (let* ((renderer (make-recording-renderer))
+         (target (render:make-render-target renderer 20 10)))
+    (ok (typep target 'recording-target)
+        "make-render-target dispatches on the renderer it is given")
+    (ok (eq renderer (render:target-renderer target))
+        "and the target carries it back")
+    (render:fill-target target #xFF112233)
+    (render:fill-rect target 1 2 3 4 #xFF445566)
+    (render:target-set-clip target (render:make-region :width 5 :height 5))
+    (render:target-clear-clip target)
+    (ok (equal '((:clear-clip) (:set-clip (0 0 5 5))
+                 (:fill-rect 1 2 3 4 #xFF445566) (:fill-target #xFF112233)
+                 (:make 20 10))
+               (recording-target-calls target))
+        "every drawing call reaches the renderer's own method, in order")))
+
+(deftest a-target-over-someone-elses-memory-keeps-their-stride
+  (let* ((renderer (make-recording-renderer))
+         (memory (cffi:foreign-alloc :unsigned-char :count 640))
+         (target (render:make-target-over-pointer memory 4 4 :stride 16
+                                                  :renderer renderer)))
+    (unwind-protect
+         (progn
+           (ok (eq renderer (render:target-renderer target))
+               "the renderer that was named made it, not the reference one")
+           (ok (= 16 (render:target-stride target))
+               "a mapped target keeps the stride it was given, not width*4")
+           (ok (equal '((:make-over-mapping 4 4 16))
+                      (recording-target-calls target))
+               "and it was a mapping target, not an allocated one"))
+      (render:destroy-target target)
+      (cffi:foreign-free memory))))
+
+(deftest the-seam-owns-the-geometry-both-renderers-share
+  (ok (equal '(32 64) (multiple-value-list (render:buffer-display-size 64 32 1)))
+      "a quarter turn swaps the axes, and the seam answers for every renderer")
+  (ok (equal '(1 0 0 0 1 0 0 0 1)
+             (render:transform-matrix 4 4 4 4 0))
+      "identity for an untransformed, unscaled buffer")
+  (ok (equal '(0 -1 4 1 0 0 0 0 1)
+             (render:transform-matrix 4 4 4 4 1))
+      "and the same 90-degree matrix the pixman renderer applies"))

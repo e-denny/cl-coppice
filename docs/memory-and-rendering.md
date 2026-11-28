@@ -155,35 +155,56 @@ otherwise; until then, no implicit conversions.
 
 ## 6. The renderer interface
 
-Everything draws through one protocol, so the pixman and GLES2 implementations are
-interchangeable and separately testable:
+Everything draws through one interface, `cf.render` (D69), so the pixman and GLES2
+implementations are interchangeable and separately testable.  The sketch this section
+carried before phase 5 (`begin`/`end`/`render-buffer`/`read-pixels` on a renderer)
+was a guess about what a compositor needs; what it needs turned out to be a *target*
+rather than a frame, so that is what landed:
 
 ```lisp
-(defgeneric begin (renderer output width height))
-(defgeneric end (renderer))
+;; a renderer: what a target is made from, and what it costs to own
+(defclass renderer () ((name …) (description …)))
+(defclass render-target () ((renderer …) (width …) (height …) (stride …)))
 
-(defgeneric render-buffer (renderer buffer
-                           &key x y width height
-                                transform scale filter
-                                alpha clip))
+;; creation, generic on the renderer
+(defgeneric make-render-target (renderer width height))
+(defgeneric make-render-target-over-mapping (renderer pointer width height &key stride))
+(defun make-target (width height &key (renderer (reference-renderer))))  ; the reference one
 
-(defgeneric clear (renderer colour &key damage))
-(defgeneric read-pixels (renderer &key x y width height))  ; → (values octets format w h)
-(defgeneric supported-shm-formats (renderer))
-(defgeneric buffer-usable-p (renderer buffer))             ; dmabuf fallback decisions
+;; drawing, generic on the target
+(defgeneric fill-target (target argb))
+(defgeneric fill-rect (target x y width height argb))
+(defgeneric composite-buffer (target buffer &key x y width height transform filter))
+(defgeneric composite-bitmap (target octets width height &key x y dest-width dest-height))
+(defgeneric target-set-clip (target region))
+(defgeneric target-clear-clip (target))
+(defgeneric destroy-target (target))
+(defgeneric target-octets-copy (target))
+
+;; geometry both renderers must agree about
+(defun buffer-display-size (buffer-width buffer-height transform))
+(defun transform-matrix (buffer-width buffer-height display-width display-height transform))
 ```
 
 Semantics:
 
-- `begin` acquires a target for an output: an shm mapping (headless/nested) or a dumb buffer
-  mapping (DRM). `end` publishes it (PNG write, `wl_surface.attach`+`commit` to the parent,
-  or page flip).
-- Coordinates are output-local, in device pixels after `scale` and `transform` are applied
-  by the caller (`cf.output`). The renderer never knows about layout coordinates.
-- `clip` is a region (pixman region or an array of rects for GL scissor).
-- `read-pixels` exists for screenshots, screencopy and golden tests; it must work with every
-  renderer, which is why the pixman renderer is the reference: its output is the definition
-  of correct.
+- **A target is one drawable surface**, not a frame: an in-memory image (headless), a
+  mapping somebody else owns (a nested session's parent buffer, a DRM dumb buffer), and
+  later a framebuffer object over an imported dma-buf.  Presenting is the backend's, not
+  the renderer's — the same target call serves a PNG, a parent's buffer and a page flip,
+  which is what made phase 4's scanout one call (D58).
+- **Coordinates are device pixels**, after `scale` and `transform`; the renderer never
+  knows about layout coordinates (D49).  `transform` is a `wl_output.transform` value and
+  `filter` is `:nearest` or `:bilinear`: the matrices live in the seam so that both
+  renderers apply the same eight.
+- **A clip is a region**, the same region type as damage and the opaque area; pixman
+  clips with it and a GL renderer scissors with it.
+- **The renderer is part of the target**, so every drawing call dispatches on the thing
+  being drawn into.  A target also remembers its renderer, so a session with two
+  renderers cannot mix them by accident.
+- **`target-octets-copy` is the readback** — for screenshots, thumbnails and tests, never
+  on the render path.  The pixman renderer's output is the definition of correct, which
+  is why golden-image tests compare against it rather than against a checked-in PNG.
 
 ## 7. The pixman renderer
 
@@ -335,9 +356,12 @@ completion is the output's clock rather than a timer.
 Known limitations that phase 5 removes: no hardware cursor plane, no overlay planes, no
 dmabuf, no VRR/HDR, no direct scanout. Software cursor is composited into the scanout buffer.
 
-### 8.4 GBM/EGL and atomic KMS (phase 5)
+### 8.4 EGL and atomic KMS (phase 5)
 
-Swapchain of GBM buffers with modifiers, EGL render target, `eglSwapBuffersWithDamageKHR`,
+A surfaceless EGL context and a render target over a dma-buf we already own (D69: a
+libdrm dumb buffer imports and renders exactly like a GBM bo, so there is no swapchain
+of GBM buffers and no libgbm); `eglSwapBuffersWithDamageKHR` for a GBM surface if one
+is ever needed,
 `drmModeAtomicCommit` with plane properties, hardware cursor plane, `IN_FENCE_FD`/
 `OUT_FENCE_PTR` for explicit sync, plane offloading for direct scanout. Everything behind
 the same renderer interface, with an automatic fallback to the dumb-buffer path if context

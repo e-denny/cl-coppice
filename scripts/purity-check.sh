@@ -11,9 +11,14 @@
 #
 # The source scan is a heuristic: it flags foreign-loading forms whose text
 # names a forbidden library on the same line.  Comments and documentation may
-# name these libraries freely -- they are what we are replacing.  The exact
-# check is the binary/process probe, and scripts/check-loads.sh probes the
-# loaded Lisp image.
+# name these libraries freely -- they are what we are replacing -- so a line that
+# is entirely a comment is skipped.  The exact check is the binary/process probe,
+# and scripts/check-loads.sh probes the loaded Lisp image.
+#
+# With a GPU renderer (phase 5) the *driver* maps its own libwayland-client when a
+# context is created; that is the driver's dependency and not ours, it is stated in
+# D69, and it is why probe 3 is a check for the image as built (no GL context yet)
+# while probe 2 -- what we link -- is the one that stays true of every image.
 
 set -uo pipefail
 
@@ -50,7 +55,8 @@ done
 # 1. Sources: no foreign-loading form may name these libraries.
 hits="$(grep -rInE --include='*.lisp' --include='*.asd' \
           '\b(load-foreign-library|define-foreign-library|load-shared-object|dlopen)\b' \
-          "$root" 2>/dev/null | grep -E "$forbidden" || true)"
+          "$root" 2>/dev/null | grep -E "$forbidden" \
+          | grep -vE '^[^:]+:[0-9]+:[[:space:]]*;' || true)"
 if [ -n "$hits" ]; then
   while IFS= read -r line; do
     [ -n "$line" ] && fail "foreign library load in source: $line"

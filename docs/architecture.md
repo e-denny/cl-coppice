@@ -34,8 +34,10 @@ cl-wayland-project/
 │   └── demo/ server-demo.lisp
 ├── cl-compositor-framework/
 │   ├── cl-compositor-framework.asd
-│   └── src/  package.lisp  render-pixman.lisp  scene.lisp  grab.lisp
-│             keybindings.lisp  xkb.lisp  png.lisp  headless.lisp  nested.lisp
+│   └── src/  package.lisp  render.lisp  render-pixman.lisp  render-gles2.lisp
+│             scene.lisp  grab.lisp  keybindings.lisp  xkb.lisp  png.lisp
+│             headless.lisp  nested.lisp  drm.lisp  session.lisp  vt.lisp
+│             libinput.lisp  switcher.lisp  font.lisp
 │       ├── backend/   (phase 3+) protocol.lisp headless.lisp nested.lisp drm.lisp
 │       │              libinput.lisp multi.lisp session.lisp
 │       ├── render/    protocol.lisp pixman.lisp gles2.lisp target.lisp
@@ -68,12 +70,15 @@ cl-wayland-project/
 One ASDF system per directory; each system declares the protocols it needs, so a build
 does not compile the world.
 
-The framework's files are flat (`render-pixman.lisp`, `scene.lisp`, `xkb.lisp`, `png.lisp`,
+The framework's files are flat (`render.lisp`, `render-pixman.lisp`, `render-gles2.lisp`,
+`scene.lisp`, `xkb.lisp`, `png.lisp`,
 `headless.lisp`) and will move into `render/`, `scene/` and `backend/` when there is more than
 one of each; the module tree drawn below the core is the plan for phases 2b-5, and 2b's part of
 it (damage, buffer age, scale and transforms) landed inside `render-pixman.lisp`, `scene.lisp`
 and the two backends rather than as the separate `cf.render.damage` module the table in
-`docs/framework.md` §1 still lists.
+`docs/framework.md` §1 still lists.  Phase 5a split the first of those out: `render.lisp` is
+`cf.render`, the renderer interface and the regions both renderers use (D69), and the GLES2
+renderer is a second implementation of it.
 
 What is built, so a reader can tell the shape from the plan: the core (`wayland.wire`,
 `wayland.ffi`, `wayland.object`, `wayland.io`, `wayland.reactor`, `wayland.protocol`,

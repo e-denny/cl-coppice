@@ -85,17 +85,17 @@ faux device and /sys says `faux_driver' while the driver says `vkms'."
 (defun paint (buffer argb rectangle)
   "Fill BUFFER with ARGB and draw RECTANGLE (x y w h colour) through the renderer
 that will draw frames."
-  (let ((target (cf.render.pixman:make-target-over-pointer
+  (let ((target (cf.render:make-target-over-pointer
                  (cf.backend.drm:dumb-buffer-mapping buffer)
                  (cf.backend.drm:dumb-buffer-width buffer)
                  (cf.backend.drm:dumb-buffer-height buffer)
                  :stride (cf.backend.drm:dumb-buffer-pitch buffer))))
     (unwind-protect
          (progn
-           (cf.render.pixman:fill-target target argb)
+           (cf.render:fill-target target argb)
            (destructuring-bind (x y width height colour) rectangle
-             (cf.render.pixman:fill-rect target x y width height colour)))
-      (cf.render.pixman:destroy-target target))))
+             (cf.render:fill-rect target x y width height colour)))
+      (cf.render:destroy-target target))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; The probe

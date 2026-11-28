@@ -533,9 +533,13 @@ still owed.
 
 **Build**
 
-- `cf.render.gles2`: EGL context on GBM (`EGL_PLATFORM_GBM_KHR`) or surfaceless; texture
-  upload from shm; FBO render targets; damage-scissored redraw; shader stubs for later
-  effects.
+- The renderer interface, `cf.render` (D69): a renderer object and a target, the
+  drawing generics, the transform geometry both renderers share, and the regions
+  they clip with.  **Landed as 5a**, with `cf.render.pixman` as its first
+  implementation and the existing call sites unchanged.
+- `cf.render.gles2`: an EGL context on a render node (`EGL_PLATFORM_SURFACELESS_MESA`,
+  no GBM), texture upload from shm with a cache, FBO render targets, damage-scissored
+  redraw, shader stubs for later effects.  **The context is 5a**; the drawing is next.
 - `cf.backend.drm` gains the atomic path: property enumeration, `ATOMIC` commits with
   `ALLOW_MODESET`/`NONBLOCK`, plane assignment (primary, cursor, overlay), test commits
   for mode changes, rollback on failure.
@@ -561,6 +565,24 @@ still owed.
 - Direct scanout engages for a fullscreen 1080p client and disengages on popup.
 
 **Demo:** the same desktop, now with the CPU near idle at 4K.
+
+Phase 5 is sliced at the interface first, because the second implementation is what
+decides where an interface is, and a seam with one implementation is a rename.
+**5a** landed as D69: `cf.render` (renderer and target objects, the drawing generics,
+the shared transform geometry, and the region type all of them clip with), the pixman
+renderer as its first implementation, and `cf.render.gles2` opening a surfaceless EGL
+context and asking the driver what it can import -- 71 dma-buf formats with modifiers,
+`XRGB8888` and `ARGB8888` among them.  Two measurements in that slice cut phase 5's
+dependency list: a libdrm dumb buffer imports through `EGL_EXT_image_dma_buf_import`
+and renders through an FBO (read back out of its own mapping), so there is no
+swapchain of GBM buffers and no libgbm; and creating any EGL context makes Mesa map
+its own `libwayland-client`, which is why the purity rule is stated as "our code links
+and calls neither" rather than as a claim about a process's maps.  Clause 26 checks
+the context, the import path, the two formats every `wl_shm` buffer needs, and a
+close/reopen cycle: 12 checks.  What it deliberately does not have yet: a GL target,
+a texture, a shader, a shm release, the `linux-dmabuf` protocol, an atomic commit or a
+plane.  The next slice is the GL renderer's drawing half, and it is comparable against
+pixman by construction -- that is what the seam was for.
 
 ### Phase 6 — `cl-coppice` v1: daily driver (12-17 weeks)
 
