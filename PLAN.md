@@ -549,8 +549,15 @@ still owed.
 
 - Same session as phase 4 but with the GL renderer, measured: frame time, CPU time,
   GPU time, and no visual difference in golden-image tests (within tolerance).
-- A dmabuf client (a GL app) renders correctly, and falls back cleanly when we reject its
-  modifiers.
+- A dmabuf client renders correctly, and falls back cleanly when we reject its modifiers --
+  and it is tested with **both** kinds of GPU client, because the toolkit defaults are no
+  longer GL: GTK 4.16's GSK picks Vulkan on Wayland (`vulkan > ngl > gl > cairo`) and Qt 6's
+  Qt Quick renders through QRhi, which chooses Vulkan, GL, or the software backend at runtime.
+  A Vulkan client never asks us for EGL: it hands us dmabufs through `zwp_linux_dmabuf_v1`,
+  and EGL is *our* way to import them.  So the slice is named for the import, not for the
+  client, and `vkcube` (Vulkan WSI) and a GTK 4 app stand next to the GL one in the gate.
+  Until this exists, the fallback chain is what saves phase 4: with no dmabuf offered, GSK's
+  ultimate fallback is its cairo renderer over `wl_shm`, which is exactly the path we serve.
 - Direct scanout engages for a fullscreen 1080p client and disengages on popup.
 
 **Demo:** the same desktop, now with the CPU near idle at 4K.

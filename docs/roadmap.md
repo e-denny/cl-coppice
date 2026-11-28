@@ -354,12 +354,15 @@ explicitly authorized step (it maps a window on the user's desktop).
 - [ ] atomic KMS: property enumeration, test/commit, rollback
 - [ ] planes: primary, cursor, overlay (cursor plane first)
 - [ ] `linux-dmabuf`: params, modifiers, `EGL_EXT_image_dma_buf_import(_modifiers)`,
-      format/modifier feedback, fallback
+      format/modifier feedback, fallback -- named for the import and not for the client,
+      since a Vulkan client never asks for EGL (GTK 4.16 defaults GSK to Vulkan on Wayland,
+      Qt 6 goes through QRhi; both present dmabufs)
 - [ ] direct scanout for fullscreen single-surface frames
 - [ ] golden-image equivalence: pixman vs GL within tolerance
 
 **Gate:** phase 4 session on the GL renderer with measured frame/CPU/GPU times; dmabuf
-client renders and falls back correctly; direct scanout engages/disengages.
+clients render and fall back correctly -- one GL and one **Vulkan** (`vkcube` or a GTK 4
+app), because the toolkits' defaults moved; direct scanout engages/disengages.
 
 **Demo:** 4K session with the CPU near idle.
 

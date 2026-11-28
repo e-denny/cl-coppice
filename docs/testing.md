@@ -822,7 +822,7 @@ needs `xdg-shell` has one either.
 | server | `kitty` | keyboard, clipboard-adjacent paths, resize, popups |
 | server | GTK4 app | subsurfaces, buffer scale, fractional scale, decoration negotiation |
 | server | Qt app | buffer formats, `xdg_popup`, activation |
-| server | a dmabuf client | import, modifier negotiation, fallback to shm |
+| server | a dmabuf client, GL **and Vulkan** | import, modifier negotiation, fallback to shm; a Vulkan client (`vkcube`, or a GTK 4 app, whose GSK defaults to Vulkan on Wayland) never asks for EGL, it presents dmabufs |
 | client | our own server (the nested backend) | surface + shm pool + buffers + attach/commit, the xdg-shell handshake, seat devices and keymap fd -- **passes** (`scripts/nested-gate.sh`) |
 | client | `sway`, `weston` | registry, bind, roundtrip, fd passing, seat events |
 | both | ourselves (nested) | each side exercises the other; the nested compositor is a test |

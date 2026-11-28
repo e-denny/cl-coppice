@@ -217,3 +217,11 @@ copying is tempting.
   every client at once and looks like a compositor crash. Hence D9 and the watchdog.
 - **Animations and effects retrofitted** onto an immediate-mode renderer are a rewrite.
   Hence the retained scene graph from phase 2, even though v1 does not animate.
+- **"GPU client" stopped meaning "EGL client".** GTK 4.16 made GSK's default renderer Vulkan on
+  Wayland (`vulkan > ngl > gl > cairo`, cairo the ultimate fallback), and Qt 6's Qt Quick has
+  no direct-OpenGL path left: it renders through QRhi, which picks Vulkan, GL or software at
+  runtime. Both present frames as dmabufs through `zwp_linux_dmabuf_v1`, and a Vulkan client
+  never asks the compositor for an EGL context -- EGL is the *compositor's* import mechanism,
+  not the client's API. So phase 5's slice is `linux-dmabuf` import, tested with a Vulkan
+  client as well as a GL one (`PLAN.md` phase 5). The trap is a compositor that tests only
+  against GL apps: it passes everything it has ever tried and fails the toolkit default.
