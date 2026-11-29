@@ -133,6 +133,12 @@ promises they will stay open.")
    ;; devices after a VT switch needs the names, not just the fds: the ids and the
    ;; fds from before the switch are gone.
    (devices :initform (make-hash-table) :reader session-devices)
+   ;; device id -> descriptor.  The descriptor is the seat's *and* ours: libseat's
+   ;; close_device drops the provider's bookkeeping and does not close(2) anything,
+   ;; so a session that only called it leaked every descriptor it ever opened --
+   ;; 19 a VT switch on this machine (D86).  It is kept here so closing a device is
+   ;; one call that closes the file.
+   (device-fds :initform (make-hash-table) :reader session-device-fds)
    (on-enabled :initarg :on-enabled :initform '() :accessor session-on-enabled)
    (on-disabled :initarg :on-disabled :initform '() :accessor session-on-disabled)
    (enables :initform 0 :accessor session-enable-count)
@@ -321,16 +327,20 @@ close after the provider revoked it is a close that reports EBADF."
   t)
 
 (defun close-all-session-devices (session)
-  "Close every device the seat holds, counting the closes that failed.
+  "Close every device the seat holds, descriptor included, and return their ids.
 
 Idempotent, and safe to call on a disabled seat: it is the first thing a disable
-does and the first thing a close does."
+does and the first thing a close does.  This is the call that has to be right: a VT
+switch runs it before the compositor's hooks, and every descriptor it misses is a
+descriptor no later close will find, because the bookkeeping is about to be cleared
+(D86)."
   (let ((ids '()))
     (maphash (lambda (id path) (declare (ignore path)) (push id ids))
              (session-devices session))
     (dolist (id ids)
       (close-session-device session id))
     (clrhash (session-devices session))
+    (clrhash (session-device-fds session))
     ids))
 
 ;;; ---------------------------------------------------------------------------
@@ -413,20 +423,36 @@ hook."
   (unless (session-enabled-p session)
     (error 'session-not-enabled :path path :errno ffi:+ebusy+))
   (multiple-value-bind (fd id) (%open-device session path)
-    (setf (gethash id (session-devices session)) path)
+    (setf (gethash id (session-devices session)) path
+          (gethash id (session-device-fds session)) fd)
     (values fd id)))
 
 (defun close-session-device (session id)
-  "Close device ID through the seat.  Returns T when it was open, NIL when not.
+  "Close device ID through the seat, descriptor included.  T when it was open.
 
-Unknown ids are not an error: a disable may already have removed it, and a close
+Two closes, and both are needed: `%CLOSE-DEVICE' tells the provider the device is
+given back, and `close(2)' is the one that returns the descriptor to the kernel.
+The second is not decoration -- libseat's own header says nothing about it, and the
+measurement is unambiguous: with only the first, a session that opened 19 devices
+leaked all 19 across a VT switch, because every other close path in this project
+delegates to this function and this function delegated to libseat (D86).
+
+The descriptor is checked before it is closed: a caller whose open already failed
+has closed it itself (ADOPT-DRM-DEVICE does), and closing a number twice is a close
+of whatever the kernel has since handed to somebody else.
+
+Unknown ids are not an error: a disable may already have closed it, and a close
 that arrives twice is a caller being tidy rather than a caller being wrong."
   (multiple-value-bind (path known-p) (gethash id (session-devices session))
     (declare (ignore path))
     (when known-p
-      (remhash id (session-devices session))
-      (handler-case (%close-device session id)
-        (error () (incf (session-failed-closes session)))))
+      (let ((fd (gethash id (session-device-fds session))))
+        (remhash id (session-devices session))
+        (remhash id (session-device-fds session))
+        (handler-case (%close-device session id)
+          (error () (incf (session-failed-closes session))))
+        (when (and fd (integerp fd) (not (minusp fd)) (ffi:fd-open-p fd))
+          (ffi:close-fd fd))))
     known-p))
 
 (defun switch-session-to (session vt)

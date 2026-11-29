@@ -20,7 +20,8 @@
 
 (defpackage #:wayland.test.session
   (:use #:cl #:rove)
-  (:local-nicknames (#:session #:cf.session))
+  (:local-nicknames (#:session #:cf.session)
+                    (#:ffi #:wayland.ffi))
   (:documentation "Tests for cf.session: the availability machine (D56)."))
 
 (in-package #:wayland.test.session)
@@ -37,7 +38,6 @@
   ((log :initform '() :accessor fake-log)
    (pending :initarg :pending :initform '() :accessor fake-pending)
    (next-device-id :initform 0 :accessor fake-next-device-id)
-   (next-fd :initform 10 :accessor fake-next-fd)
    (fail-close-once :initform nil :accessor fake-fail-close-once)))
 
 (defmethod session:%open-seat ((session fake-session))
@@ -53,10 +53,12 @@
   t)
 
 (defmethod session:%open-device ((session fake-session) path)
+  ;; A real descriptor, not a number: closing a device closes the *file* now (D86),
+  ;; and a fabricated fd would either close some unrelated descriptor of the test
+  ;; process or prove nothing.  A memfd is an fd with exactly the lifetime wanted.
   (push (list :open-device path) (fake-log session))
-  (let ((id (incf (fake-next-device-id session)))
-        (fd (incf (fake-next-fd session))))
-    (values fd id)))
+  (values (ffi:memfd-create "cl-wayland-session-test-device")
+          (incf (fake-next-device-id session))))
 
 (defmethod session:%close-device ((session fake-session) id)
   (push (list :close-device id) (fake-log session))
@@ -197,7 +199,7 @@ behaves for a session that is already active."
                "a disabled seat refuses: the provider has revoked the device")
            (session:note-seat-enabled session)
            (multiple-value-bind (fd id) (session:open-session-device session "/dev/input/event0")
-             (ok (= 11 fd))
+             (ok (ffi:fd-open-p fd) "an open descriptor, closed by the session when it is done")
              (ok (= 1 id))
              (ok (equal (list "/dev/input/event0") (session:session-device-paths session)))
              (ok (= 1 (session:session-open-device-count session)))
@@ -302,3 +304,58 @@ behaves for a session that is already active."
       (ok (= enables (session:session-enable-count session))
           "a late enable is not counted")
       (ok (= disables (session:session-disable-count session))))))
+
+;;; ---------------------------------------------------------------------------
+;;; A descriptor is closed by close(2), not by the provider (D86)
+;;; ---------------------------------------------------------------------------
+;;
+;; libseat's CLOSE_DEVICE drops the provider's bookkeeping and closes nothing: the
+;; descriptor is the caller's.  This module called it and stopped there, which made
+;; every close in the project a bookkeeping event -- and the measurement was 19
+;; descriptors surviving each VT switch on card1, with the compositor's own
+;; `seat='/`input=' counts already at zero (D86).
+
+(deftest closing-a-device-closes-its-descriptor
+  (let ((session (make-fake :pending '(:enable))))
+    (unwind-protect
+         (multiple-value-bind (fd id) (session:open-session-device session
+                                                                  "/dev/dri/card0")
+           (ok (ffi:fd-open-p fd) "the seat handed out an open descriptor")
+           (ok (= 1 (session:session-open-device-count session)))
+           (ok (session:close-session-device session id)
+               "closing the device reports that it was open")
+           (ok (not (ffi:fd-open-p fd))
+               "and the descriptor is closed, not just forgotten")
+           (ok (zerop (session:session-open-device-count session))))
+      (session:close-session session))))
+
+(deftest a-disable-closes-every-descriptor-the-seat-handed-out
+  ;; The order a VT switch takes: NOTE-SEAT-DISABLED closes every device before the
+  ;; compositor's hooks run, so this is the last moment any descriptor can be found.
+  (let ((session (make-fake :pending '(:enable))))
+    (unwind-protect
+         (let ((fds (list (multiple-value-bind (fd id)
+                              (session:open-session-device session "/dev/input/event0")
+                            (declare (ignore id))
+                            fd)
+                          (multiple-value-bind (fd id)
+                              (session:open-session-device session "/dev/dri/card0")
+                            (declare (ignore id))
+                            fd))))
+           (ok (every #'ffi:fd-open-p fds) "two open descriptors")
+           (session:note-seat-disabled session)
+           (ok (notany #'ffi:fd-open-p fds)
+               "a disable closes both, before any hook sees the session disabled")
+           (ok (zerop (session:session-open-device-count session))))
+      (session:close-session session))))
+
+(deftest closing-a-device-twice-closes-one-descriptor
+  (let ((session (make-fake :pending '(:enable))))
+    (unwind-protect
+         (multiple-value-bind (fd id) (session:open-session-device session
+                                                                  "/dev/input/event0")
+           (session:close-session-device session id)
+           (ok (null (session:close-session-device session id))
+               "the second close is a no-op, which is what makes it safe")
+           (ok (not (ffi:fd-open-p fd))))
+      (session:close-session session))))

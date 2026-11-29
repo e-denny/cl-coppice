@@ -1001,6 +1001,7 @@ tests drive; the context and the event pointers are the C half.")
    #:input-driver-device-removed-count
    #:input-driver-config-applied-count
    #:input-driver-open-count
+   #:input-driver-open-fds
    #:input-driver-suspended-p
    #:input-driver-callback-errors
    #:input-driver-source
@@ -1012,6 +1013,7 @@ tests drive; the context and the event pointers are the C half.")
    #:stop-input
    #:suspend-input
    #:resume-input
+   #:input-driver-open-fds
    #:suspend-input
    #:resume-input
    #:poll-input
@@ -1488,7 +1490,8 @@ that, so a compositor chooses it by binding START-SWITCHER.")
                 #:start-input
                 #:stop-input
                 #:suspend-input
-                #:resume-input)
+                #:resume-input
+                #:input-driver-open-fds)
   (:import-from #:cf.backend.vt
                 #:vt-output
                 #:open-vt-output
@@ -1582,6 +1585,7 @@ docs/framework.md §1 follow.")
    #:stop-input
    #:suspend-input
    #:resume-input
+   #:input-driver-open-fds
    #:compositor-frame-count
    #:write-png
    #:write-frame-png

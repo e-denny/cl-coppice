@@ -856,7 +856,7 @@ not a leak -- but only allocation and collection time can say so (D63's item 4).
   #-sbcl nil)
 
 (defun format-stats (&key uptime rss fds frames partial flips sequence hotplugs resumes
-                           switches lost consed gc)
+                           switches lost seat input consed gc)
   "One line of numbers; the VT-only fields are omitted when the session has no output.
 
 Pure, so its shape is a test: a soak's log is read by eye and by grep, and a field that
@@ -865,18 +865,28 @@ silently disappears is a measurement that looks like a regression.
 SWITCHES is how many times the seat took the screen away, and LOST is how many frames
 were drawn and never shown because the card was not ours any more (D84) -- so a soak's
 log says whether its own run was uninterrupted instead of leaving that to be inferred
-from a frame rate, and a screen that vanished mid-frame is a number and not a guess."
+from a frame rate, and a screen that vanished mid-frame is a number and not a guess.
+
+SEAT and INPUT split FDS into the two owners a VT session has: devices the seat handed
+out (and knows it must take back at a VT switch) and descriptors libinput is holding
+for its devices.  FDS alone cannot say which side opened something and left it open,
+which is exactly the question a descriptor that survives a switch asks (D86)."
   (concatenate 'string
                (format nil "tinywl: stats uptime=~Ds rss=~DkB fds=~D frames=~D partial=~D"
                        uptime rss fds frames partial)
                (if flips (format nil " flips=~D sequence=~D" flips sequence) "")
                (if hotplugs (format nil " cables=~D resumes=~D" hotplugs resumes) "")
-               (if switches (format nil " switches=~D lost=~D" switches lost) "")
+               (if switches
+                   (format nil " switches=~D lost=~D seat=~@[~D~] input=~@[~D~]"
+                           switches lost seat input)
+                   "")
                (if consed (format nil " consed=~DMB gctime=~,1Fs" consed gc) "")))
 
 (defun stats-line (session)
   (let* ((compositor (session-compositor session))
          (output (session-vt-output session))
+         (seat (session-seat session))
+         (input (session-input session))
          (scanout (and output (vt:vt-output-scanout output))))
     (format-stats
      :uptime (round (- (get-internal-real-time) (session-started-at session))
@@ -891,6 +901,8 @@ from a frame rate, and a screen that vanished mid-frame is a number and not a gu
      :resumes (and output (vt:vt-output-resume-count output))
      :switches (and output (vt:vt-output-disable-count output))
      :lost (and output (vt:vt-output-lost-frames output))
+     :seat (and seat (seat:session-open-device-count seat))
+     :input (and input (hash-table-count (cf:input-driver-open-fds input)))
      :consed (self-consed-mb)
      :gc (self-gc-seconds))))
 
