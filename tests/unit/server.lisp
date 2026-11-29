@@ -2298,3 +2298,46 @@ Returns (values x y width height serial)."
                        (search "has no role" message))
                    (format nil "and it says which rule was broken: ~S" message))))
         (ffi:close-fd socket)))))
+
+;;; ---------------------------------------------------------------------------
+;;; The client's list of what it created (D85)
+;;; ---------------------------------------------------------------------------
+;;
+;; CLIENT-RESOURCES exists so TEARDOWN-CLIENT can destroy resources in reverse
+;; creation order, and it was append-only: DESTROY-RESOURCE unlinked the id, recycled
+;; it and told the client, and left the object in this list.  A wl_callback is created
+;; once per frame by every animating client, so the list grew at the frame rate -- 58 a
+;; second for four hours is 835,200 live objects that nothing would ever look at again.
+;; The first four-hour soak attempt died of it (it was the smaller of the two leaks).
+
+(deftest a-destroyed-resource-leaves-the-clients-list
+  (with-demo (display)
+    (let* ((socket (raw-connect display))
+           (client (only-client display)))
+      (unwind-protect
+           (let* ((before (length (srv:client-resources client)))
+                  (resource (srv:make-resource client 5
+                                               (wayland.protocol:resolve-interface "wl_output"))))
+             (ok (= (1+ before) (length (srv:client-resources client)))
+                 "creating a resource adds it, which is what teardown walks")
+             (srv:destroy-resource resource)
+             (ok (= before (length (srv:client-resources client)))
+                 "destroying it takes it back out: the list is the client's live
+resources, not a history of everything it ever made")
+             (ok (not (member resource (srv:client-resources client)))
+                 "and the object itself is not still held by the list"))
+        (ffi:close-fd socket)))))
+
+(deftest destroying-a-resource-twice-removes-it-once
+  (with-demo (display)
+    (let* ((socket (raw-connect display))
+           (client (only-client display)))
+      (unwind-protect
+           (let* ((before (length (srv:client-resources client)))
+                  (resource (srv:make-resource client 5
+                                               (wayland.protocol:resolve-interface "wl_output"))))
+             (srv:destroy-resource resource)
+             (srv:destroy-resource resource)
+             (ok (= before (length (srv:client-resources client)))
+                 "the second destroy is the no-op it claims to be"))
+        (ffi:close-fd socket)))))

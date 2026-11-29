@@ -106,6 +106,9 @@ name one of them: an id that is not there is memory a dead process freed (D83)."
    ;; answers, and the difference is what D84 is about.
    (flip-error-errno :initarg :flip-error-errno :initform 22
                      :accessor recording-flip-error-errno)
+   ;; How many times the kernel was asked for an object's property table: a cache that
+   ;; misses every time is a syscall per query, and D85's soak found exactly that.
+   (property-reads :initform 0 :accessor recording-property-reads)
    (fail-add-on :initarg :fail-add-on :initform nil :accessor recording-fail-add-on)
    (program-error :initarg :program-error :initform nil :accessor recording-program-error)
    (add-count :initform 0 :accessor recording-add-count)
@@ -148,6 +151,13 @@ the recorded ones."
   (push :drop-master (recording-calls device))
   (setf (recording-master device) nil)
   (values))
+
+(defmethod drm:drm-object-properties ((device recording-screen-device)
+                                       object-id object-type)
+  "A fixed property set, counted: what a cache test needs is the number of asks."
+  (declare (ignore object-id object-type))
+  (incf (recording-property-reads device))
+  (list (cons 1 60) (cons 2 7)))
 
 (defmethod drm:drm-inventory ((device recording-screen-device))
   (recording-inventory device))
@@ -2094,3 +2104,46 @@ check that a frame drawn into one buffer was not flipped over another."
         "a lost frame was presented, not skipped")
     (ok (not (search "flip=ud=" line))
         "and there is no completion for it to name")))
+
+;;; ---------------------------------------------------------------------------
+;;; The property cache caches (D85)
+;;; ---------------------------------------------------------------------------
+;;
+;; Every atomic commit names properties, and every name is an id that has to be read
+;; from the kernel once per object.  The cache that exists to make that "once" was keyed
+;; by a cons in a hash table with EQL -- and a fresh cons is never EQL to a stored one,
+;; so it missed every time, grew an entry (and a property table) per query, and asked
+;; the kernel again as well.  Six queries a frame on a VT: that was 20 KB a frame and
+;; the reason the first four-hour soak ran out of heap in ten minutes.
+
+(deftest a-property-table-is-read-once-per-object-and-kind
+  (let ((device (new-screen-device)))
+    ;; The detail cache is what turns an id into a name; seed it so the fake's two
+    ;; properties are describable without a kernel.
+    (setf (gethash 1 (drm::drm-device-property-detail-cache device))
+          '(:id 1 :name "CRTC_ID" :flags 0 :enums nil)
+          (gethash 2 (drm::drm-device-property-detail-cache device))
+          '(:id 2 :name "FB_ID" :flags 0 :enums nil))
+    (let ((first (drm:drm-property-table device 60 :object-type drm::+drm-mode-object-crtc+))
+          (second (drm:drm-property-table device 60 :object-type drm::+drm-mode-object-crtc+)))
+      (ok (eq first second) "the second ask is the same table, not a second read")
+      (ok (= 1 (recording-property-reads device)) "the kernel was asked once")
+      (ok (= 60 (drm:drm-property-value device 60 "CRTC_ID"
+                                        :object-type drm::+drm-mode-object-crtc+))
+          "and the values it read are what a commit names")
+      (ok (equal '("CRTC_ID" "FB_ID")
+                 (drm:drm-property-names device 60
+                                         :object-type drm::+drm-mode-object-crtc+))
+          "in the kernel's order")
+      (dotimes (i 10)
+        (drm:drm-property-table device 60 :object-type drm::+drm-mode-object-crtc+))
+      (ok (= 1 (recording-property-reads device))
+          "ten more frames' worth of asks, and still one read")
+      (ok (= 1 (hash-table-count (drm::drm-device-property-cache device)))
+          "and one entry: a cache that grows per lookup is a leak with a syscall in it"))
+    ;; D83's lesson, kept: the id space is shared, so the key carries the kind.
+    (drm:drm-property-table device 60 :object-type drm::+drm-mode-object-plane+)
+    (ok (= 2 (recording-property-reads device))
+        "the same id asked about as a plane is a different object")
+    (ok (= 2 (hash-table-count (drm::drm-device-property-cache device)))
+        "and its own entry")))

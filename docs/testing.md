@@ -1265,6 +1265,13 @@ Preconditions the automated clauses cannot arrange for themselves:
       place, plus allocation and collector time so a growing `rss` can be told from a leak). A
       pass is a constant `fds`, `rss` returning to a plateau, `partial` close to `frames`,
       `sequence - flips` not growing, and no error or stall in the log.
+      **Two failed attempts first, both worth recording.** 2026-11-29: the first died four
+      seconds in because a frame was in flight when the VT was switched away (D84 — a lost
+      frame now, counted as `lost=`), and the second died at ten minutes of heap exhaustion
+      with flat `fds`, 59.4 fps and `partial` = `frames - 4`: two leaks, one per frame
+      (`client-resources` append-only, and a property cache that missed every lookup), found
+      with a heap census and fixed in D85. A run whose `rss` climbs while `consed` climbs at
+      the same rate is this; a run whose `rss` climbs while `consed` is flat is the OS.
       **Partial run 2026-11-27 (38 minutes, not the eight hours):** 136,830 frames at 59.0-60.0
       fps in every sample, `fds` constant at 34, 136,826 of 136,830 frames partial (four full
       frames at startup), no empty frames, and no error, warning or lag line in the log. `rss`

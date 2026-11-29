@@ -535,7 +535,14 @@ between was refused EACCES straight out of `main`. **D84** made a frame the card
 from a *lost* frame -- counted, visible as `lost=`, and the next frame painted whole -- and made
 the teardown of a screen somebody else took record its refusals rather than signal them. That
 is exit-gate item 2 made true for a compositor that is actually drawing, which is the only kind
-a soak can measure.
+a soak can measure. The second attempt then ran for ten minutes and died of heap exhaustion --
+the compositor retaining 70-90 MB a minute with flat descriptors, 59.4 frames a second and
+`partial` exactly `frames - 4`. **D85** found two leaks with a heap census rather than a test:
+`client-resources` was append-only (a `wl_callback` per frame stayed alive until the connection
+ended) and the DRM property cache was keyed by a cons in an `EQL` table, so it missed every
+lookup, grew an entry per query and did the kernel read per query it exists to avoid -- 24 KB and
+six syscalls a frame on a VT. After both fixes the same in-process workload grows the live heap
+by 0.3 bytes a frame. The four hours are still owed, and they are now runnable.
 
 ### Phase 5 — GPU acceleration, only where it earns its place (5-8 weeks)
 

@@ -80,6 +80,14 @@ handler claims it here."
     (let* ((client (resource-client resource))
            (id (resource-id resource)))
       (object-table-remove (client-objects client) id)
+      ;; And out of the client's creation-ordered list: TEARDOWN-CLIENT walks it, and
+      ;; a list that only ever grows is a leak that looks like a lifetime bug -- every
+      ;; wl_callback a client asks for (one per frame, 60 a second for an animating
+      ;; client) stayed alive until the connection ended (D85).  The removal is O(n)
+      ;; on a list of *live* resources, which is what the number of objects a client
+      ;; holds at once is; the list this used to be was the number it ever created.
+      (setf (client-resources client)
+            (delete resource (client-resources client) :test #'eq))
       ;; Only a client-chosen id is recyclable, and only a live client needs to
       ;; hear about it: on teardown there is nobody left to reuse it.
       (if (client-id-p id)

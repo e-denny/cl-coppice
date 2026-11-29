@@ -747,7 +747,7 @@ never reports a disconnect."
    ;; Per-object property tables, per-property descriptions, and the plane list.
    ;; All three are fixed for the life of the card's objects, which is why they are
    ;; caches rather than queries; DRM-FORGET-PROPERTIES is the way out (D83).
-   (property-cache :initform (make-hash-table :test #'eql)
+   (property-cache :initform (make-hash-table :test #'equal)
                    :reader drm-device-property-cache)
    (property-detail-cache :initform (make-hash-table :test #'eql)
                           :reader drm-device-property-detail-cache)
@@ -1141,8 +1141,36 @@ then fails for a reason nobody can see."
   (setf (drm-device-plane-cache device) nil)
   device)
 
+(defgeneric drm-object-properties (device object-id object-type)
+  (:documentation
+   "OBJECT-ID's property ids and what they are set to, read from the kernel: an alist
+of (id . value), in the kernel's order.
+
+One call, no cache: this is the syscall DRM-PROPERTY-TABLE is a cache *of*, and
+splitting the two is what makes the cache testable -- the recording devices in the
+tests answer it, count it, and can therefore say whether a second frame asked the
+kernel again (D85).")
+  (:method ((device drm-device) object-id object-type)
+    (let ((properties (%drm-mode-object-get-properties
+                       (device-fd device) object-id object-type)))
+      (when (cffi:null-pointer-p properties)
+        (drm-failed 'drm-mode-object-get-properties
+                    :errno nil :path (drm-device-path device)))
+      (unwind-protect
+           (let ((count (cffi:foreign-slot-value
+                         properties '(:struct drm-mode-object-properties) 'count-props))
+                 (ids (cffi:foreign-slot-value
+                       properties '(:struct drm-mode-object-properties) 'props))
+                 (prop-values (cffi:foreign-slot-value
+                               properties '(:struct drm-mode-object-properties)
+                               'prop-values)))
+             (loop for index below count
+                   collect (cons (cffi:mem-aref ids :uint32 index)
+                                 (cffi:mem-aref prop-values :uint64 index))))
+        (%drm-mode-free-object-properties properties)))))
+
 (defun drm-property-table (device object-id &key (object-type +drm-mode-object-crtc+))
-  "OBJECT-ID's properties as a list of (:NAME :ID :VALUE), read from the kernel.
+  "OBJECT-ID's properties as a list of (:NAME :ID :VALUE), read from the kernel once.
 
 Cached on the device: the property set of an object is fixed for its lifetime, and
 a frame that asked the kernel for a CRTC's property list would be a syscall per
@@ -1150,45 +1178,30 @@ property per frame, which is how a compositor spends 4% of a core on a syscall.
 
 :VALUE is what the kernel says the property is *now*, which is what an immutable
 property has to be read for: a plane's `type' is a number in an enum table, and the
-table has an entry per kind of plane, so the value is what says which kind this one
-is -- looking up a name would answer for whichever plane we asked about last."
+entry per kind of plane means the value is what says which kind this one is --
+looking up a name would answer for whichever plane we asked about last."
   (let* ((cache (drm-device-property-cache device))
          ;; Keyed by the object *and* the type it was asked about: drmModeObject's
          ;; id space is shared, and asking for a plane's properties as if it were a
          ;; connector answers with the plane's list -- which the cache would then
          ;; hand to a caller that asked the right question (D83).
-         (key (cons object-id object-type))
-         (cached (gethash key cache)))
-    (or cached
-        (let ((properties (%drm-mode-object-get-properties
-                           (device-fd device) object-id object-type)))
-          (if (cffi:null-pointer-p properties)
-              (drm-failed 'drm-mode-object-get-properties
-                          :errno nil :path (drm-device-path device))
-              (let ((table '()))
-                (unwind-protect
-                     (let ((count (cffi:foreign-slot-value
-                                   properties '(:struct drm-mode-object-properties)
-                                   'count-props))
-                           (ids (cffi:foreign-slot-value
-                                 properties '(:struct drm-mode-object-properties)
-                                 'props))
-                           (prop-values (cffi:foreign-slot-value
-                                         properties '(:struct drm-mode-object-properties)
-                                         'prop-values)))
-                       (dotimes (index count)
-                         (let* ((id (cffi:mem-aref ids :uint32 index))
-                                (detail (or (gethash id (drm-device-property-detail-cache device))
-                                            (setf (gethash id (drm-device-property-detail-cache device))
-                                                  (drm-property-description device id)))))
-                           (when detail
-                             (push (list :name (getf detail :name)
-                                         :id id
-                                         :value (cffi:mem-aref prop-values :uint64 index))
-                                   table)))))
-                  (%drm-mode-free-object-properties properties))
-                (setf table (nreverse table)
-                      (gethash key cache) table)))))))
+         ;;
+         ;; The key is a cons and the table is EQUAL, which is not a detail: it was
+         ;; EQL, every lookup built a fresh cons that could never be EQL to a stored
+         ;; one, so the cache missed every time and grew an entry per query -- six a
+         ;; frame, each with a table of eleven properties, which is a soak's 20 KB a
+         ;; frame and a kernel read per property per frame as well (D85).
+         (key (cons object-id object-type)))
+    (or (gethash key cache)
+        (setf (gethash key cache)
+              (loop for (id . value) in (drm-object-properties device object-id object-type)
+                    for detail = (or (gethash id (drm-device-property-detail-cache device))
+                                     (setf (gethash id (drm-device-property-detail-cache device))
+                                           (drm-property-description device id)))
+                    when detail
+                      collect (list :name (getf detail :name)
+                                    :id id
+                                    :value value))))))
 
 (defun drm-property-description (device property-id)
   "What PROPERTY-ID is: a plist of :ID, :NAME, :FLAGS and :ENUMS.

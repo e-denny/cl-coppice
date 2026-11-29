@@ -810,6 +810,7 @@ project keeps rather than works around.")
    #:drm-device-atomic-p
    #:drm-atomic-available-p
    #:drm-forget-properties
+   #:drm-object-properties
    #:drm-property-table
    #:drm-property-id
    #:drm-property-value
