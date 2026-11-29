@@ -898,8 +898,8 @@ not a leak -- but only allocation and collection time can say so (D63's item 4).
   #+sbcl (/ (float sb-ext:*gc-run-time*) internal-time-units-per-second)
   #-sbcl nil)
 
-(defun format-stats (&key uptime rss fds frames partial flips sequence hotplugs resumes
-                           switches lost seatclosed seat input consed gc)
+(defun format-stats (&key uptime rss fds frames partial callbacks flips sequence
+                           hotplugs resumes switches lost seatclosed seat input consed gc)
   "One line of numbers; the VT-only fields are omitted when the session has no output.
 
 Pure, so its shape is a test: a soak's log is read by eye and by grep, and a field that
@@ -909,6 +909,10 @@ SWITCHES is how many times the seat took the screen away, and LOST is how many f
 were drawn and never shown because the card was not ours any more (D84) -- so a soak's
 log says whether its own run was uninterrupted instead of leaving that to be inferred
 from a frame rate, and a screen that vanished mid-frame is a number and not a guess.
+CALLBACKS is how many frame callbacks have been handed to clients, cumulative, and it is
+here because a client that never gets one stops drawing and holds its buffer: that reads
+as an idle desktop in FDS, FRAMES and FLIPS alike, and as nothing else at all (D91).
+
 SEATCLOSED is how many of those teardowns found the card's descriptor already closed by
 the seat, which is the ordinary path at a VT switch and the one that used to answer
 EBADF (D86, D90): a walk whose SEATCLOSED is smaller than its SWITCHES ran teardowns
@@ -919,8 +923,8 @@ out (and knows it must take back at a VT switch) and descriptors libinput is hol
 for its devices.  FDS alone cannot say which side opened something and left it open,
 which is exactly the question a descriptor that survives a switch asks (D86)."
   (concatenate 'string
-               (format nil "tinywl: stats uptime=~Ds rss=~DkB fds=~D frames=~D partial=~D"
-                       uptime rss fds frames partial)
+               (format nil "tinywl: stats uptime=~Ds rss=~DkB fds=~D frames=~D partial=~D~@[ cb=~D~]"
+                       uptime rss fds frames partial callbacks)
                (if flips (format nil " flips=~D sequence=~D" flips sequence) "")
                (if hotplugs (format nil " cables=~D resumes=~D" hotplugs resumes) "")
                (if switches
@@ -942,6 +946,7 @@ which is exactly the question a descriptor that survives a switch asks (D86)."
      :fds (self-fd-count)
      :frames (cf:compositor-frame-count compositor)
      :partial (cf:compositor-partial-frame-count compositor)
+     :callbacks (cf:compositor-presented-count compositor)
      :flips (and scanout (cf.backend.drm:drm-scanout-frames scanout))
      :sequence (and output (vt:vt-output-frame-sequence output))
      :hotplugs (and output (vt:vt-output-hotplug-count output))

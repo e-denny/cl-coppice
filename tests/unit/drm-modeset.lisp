@@ -1698,6 +1698,28 @@ check that a frame drawn into one buffer was not flipped over another."
              (position drawn (drm::drm-scanout-buffers scanout)))
           "and the flip goes to the buffer that was drawn"))))
 
+(deftest an-empty-frame-still-hands-the-client-its-frame-callback
+  ;; The property D86's stall needs to hold and D91 makes visible: a frame with
+  ;; nothing to show still releases every mapped surface's buffer and fires its
+  ;; callback, because a client waiting for one does not draw again.  A compositor
+  ;; that then keeps preparing empty frames looks exactly like an idle desktop --
+  ;; same zero damage, same flat descriptors -- while the screen is stale, which is
+  ;; why the callbacks are counted separately from the frames.
+  (with-vt-frames (output compositor :width 200 :height 150)
+    (let* ((buffer (make-client-buffer 60 40 #xFF202020))
+           (scanout (vt:vt-output-scanout output)))
+      (client-surface compositor buffer :x 20 :y 20)
+      (cf:render-frame compositor)        ; 1: full, into A
+      (ok (= 1 (cf:compositor-presented-count compositor))
+          "one mapped surface, one callback")
+      (cf:render-frame compositor)        ; 2: B, repaired by a copy, so it flips
+      (let ((flips (drm:drm-scanout-frames scanout)))
+        (cf:render-frame compositor)      ; 3: nothing changed and nothing to copy
+        (ok (= flips (drm:drm-scanout-frames scanout))
+            "a frame with nothing to show presents nothing")
+        (ok (= 3 (cf:compositor-presented-count compositor))
+            "and still fires the callback, which is what unsticks a waiting client")))))
+
 (deftest a-double-buffered-client-never-shows-a-stale-highlight
   ;; The window sits at (40,30), clear of the cursor's 16x16 arrow at the origin:
   ;; the first version of this test read pixels under the pointer and could not tell

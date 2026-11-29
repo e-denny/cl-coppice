@@ -507,14 +507,16 @@ connection would make this a gate rather than a test."
 
 (deftest a-stats-line-is-one-line-of-numbers
   (let ((line (tinywl::format-stats :uptime 60 :rss 12345 :fds 40 :frames 700
-                                    :partial 690 :flips 700 :sequence 700
+                                    :partial 690 :callbacks 1400
+                                    :flips 700 :sequence 700
                                     :hotplugs 1 :resumes 2 :switches 1 :lost 0
                                     :seatclosed 1 :seat 19 :input 18
                                     :consed 4096 :gc 3.25)))
     (ok (search "uptime=60s" line) "uptime in seconds")
     (ok (search "rss=12345kB" line) "RSS in kilobytes")
     (ok (search "fds=40" line) "the descriptor count")
-    (ok (search "frames=700 partial=690" line) "frames, and how many were partial")
+    (ok (search "frames=700 partial=690 cb=1400" line)
+        "frames, how many were partial, and how many callbacks went out (D91)")
     (ok (search "flips=700" line) "flips, when there is a VT output")
     (ok (search "cables=1 resumes=2" line) "and the two counters a soak watches")
     (ok (search "switches=1 lost=0" line)
@@ -530,7 +532,9 @@ connection would make this a gate rather than a test."
     (ok (search "switches=2 lost=5 seatclosed=0" line)
         "a run the seat interrupted says so too, with a zero when no teardown saw a closed descriptor")
     (ok (not (search "flips" line))
-        "no VT output means no flip count, rather than a zero that reads like a stop")))
+        "no VT output means no flip count, rather than a zero that reads like a stop")
+    (ok (not (search "cb=" line))
+        "and no callback count either, rather than a zero nobody measured")))
 
 (deftest the-soak-numbers-are-readable-from-proc
   (ok (plusp (tinywl::self-rss-kb)) "RSS is a positive number of kilobytes")

@@ -109,6 +109,12 @@ SLOT-VALUE shows a different one."))
    ;; the last frame's damage (:full or (X Y WIDTH HEIGHT)): evidence a gate can
    ;; read instead of inferring it from timing.
    (partial-frame-count :initform 0 :accessor compositor-partial-frame-count)
+   ;; Frame callbacks handed to clients, cumulative.  Not the same count as FRAMES:
+   ;; a frame fires one per mapped surface, and -- the reason this exists -- a client
+   ;; whose callback is never sent stops drawing and holds its buffer, which looks
+   ;; exactly like a client that has nothing to draw unless the two are counted apart
+   ;; (D86's switch-back stall, D91).
+   (presented-count :initform 0 :accessor compositor-presented-count)
    (last-damage :initform :full :accessor compositor-last-damage)
    (background :initarg :background :initform #xFF000000 :reader compositor-background)
    (target :initarg :target :accessor compositor-target)
@@ -1520,7 +1526,8 @@ because those are answers to clients, not to pixels (D48)."
           ;; callback already knows which buffer is free.  A double-buffered client
           ;; deadlocks without this (D25).
           (srv:release-surface-buffer surface)
-          (srv:surface-presented surface))
+          (srv:surface-presented surface)
+          (incf (compositor-presented-count compositor)))
         ;; The damage has been paid; the next frame starts from this one's list.
         (setf (compositor-frame-history-p compositor) t
               (compositor-last-items compositor) items)

@@ -1110,6 +1110,7 @@ frame clock, and `read-pixels' for golden tests (docs/memory-and-rendering.md §
    #:compositor-renderer
    #:compositor-background-bounds
    #:compositor-partial-frame-count
+   #:compositor-presented-count
    #:frame-pixel-device
    #:frame-octets
    #:resize-compositor
@@ -1376,6 +1377,7 @@ that, so a compositor chooses it by binding START-SWITCHER.")
                 #:compositor-draw-ms
                 #:compositor-background-bounds
                 #:compositor-partial-frame-count
+                #:compositor-presented-count
                 #:frame-pixel-device
                 #:frame-octets
                 #:resize-compositor
@@ -1536,6 +1538,7 @@ docs/framework.md §1 follow.")
    #:compositor-draw-ms
    #:compositor-background-bounds
    #:compositor-partial-frame-count
+   #:compositor-presented-count
    #:frame-pixel-device
    #:frame-octets
    #:resize-compositor
