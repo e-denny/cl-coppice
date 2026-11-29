@@ -242,6 +242,24 @@ Semantics:
   texture stays for what is transient (the cursor bitmap, a switcher thumbnail); the
   renderer counts what it reads from client memory (`upload-count`, `upload-bytes`), because
   the cache is a claim about not reading.
+- **That cache has a bound, and giving a texture back is the same operation as a buffer
+  dying** (D82).  A texture that lives until its buffer dies is an allocation whose size
+  the client chooses — a toolkit that allocates a pool per resize, a player rotating half
+  a dozen large buffers — so each context keeps at most `*SHM-CACHE-BUDGET*` bytes (64 MiB
+  by default, an argument to `make-gles2-renderer`) of client textures.  Age is a *pass of
+  drawing*: the seam's `RENDERER-BEGIN-PASS` is called once per `SCENE-RENDER-ITEMS`, the
+  renderer counts passes, and every upload stamps its cache with the pass it served.  When
+  a pass starts over budget, `SHM-CACHE-VICTIMS` picks the least-recently-drawn entries
+  first — a pure function of entries, budget and pass, tested without a GPU — and
+  `RELEASE-BUFFER-TEXTURE` frees them, which is exactly what a destroyed buffer's hook
+  calls, so a texture has one way to die.  The pass that is starting and the one before it
+  are exempt: a buffer drawn last frame is on screen, and re-reading visible buffers every
+  frame is the cost the cache exists to remove.  What makes eviction correct rather than
+  hopeful is D81's own invariant — a buffer with no texture uploads whole — so a buffer
+  that comes back after being given away costs one full read and is then tracked by damage
+  again.  The bound bounds what is kept for buffers *not* being drawn; a visible set larger
+  than the budget holds more than the budget, which is the honest statement of a working
+  set and is why the gate checks held bytes against `budget + one buffer`.
 - **A target may be the scanout buffer itself** (D71).  `make-target-from-dmabuf` imports a
   libdrm dumb buffer (linear modifier) as a texture through an EGLImage, so a VT session
   draws into the memory the CRTC reads with nothing copied; `flush-target` is what makes

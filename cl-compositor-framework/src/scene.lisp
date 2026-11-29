@@ -603,7 +603,7 @@ SURFACE-RECT-TO-BUFFER-RECT, which is the seam's transform table read backwards,
 the copy and the draw cannot disagree about which pixel is which.
 
 The rectangles are unioned into one region with a generation count rather than kept as a
-list of "last time's" rectangles: two commits between two frames are one upload, and the
+list of the previous frame's rectangles: two commits between two frames are one upload, and the
 region is only cleared when every renderer's copy has caught up with it -- so a copy that
 is behind, by one frame or ten, is handed everything it missed rather than a guess (D81)."
   (multiple-value-bind (layout-width layout-height) (surface-layout-size surface)
@@ -1119,6 +1119,10 @@ cursor images expect (D41)."
   (let* ((items (or items (scene-draw-list scene)))
          (clips (scene-clip-regions scene items damage))
          (drawn '()))
+    ;; The draw is about to start, so the renderer is told: this is where a renderer
+    ;; that keeps textures between frames ages them, before anything can have used
+    ;; them -- so a bound on that cache can never give back something visible (D82).
+    (render:renderer-begin-pass (render:target-renderer target))
     (loop for item in items
           for clip in clips
           do (setf (draw-item-clip item) (if (eq clip :empty) nil clip))

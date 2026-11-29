@@ -33,6 +33,14 @@
  * Then it exits 0 after the frame callback the compositor owes it.  Like
  * wayland-probe.c this is the *peer*, not the product: it links libwayland-client on
  * purpose (D1 applies to what we ship).
+ *
+ * --buffers N keeps N buffers alive in one pool and cycles them, which is the client a
+ * cache with no bound grows on: each buffer is drawn on its own turn, so each gets a
+ * texture of its own, and none of them dies while the client lives.  The sequence
+ * becomes one whole-buffer frame per buffer, then the same three rectangles into the
+ * buffers in turn; a change is painted into *the buffer it damages*, so every buffer
+ * holds the picture as of the last time it was used.  With N = 1 the output and the
+ * pixels are exactly what they were, which is why the gate can keep its numbers.
  */
 
 #define _GNU_SOURCE
@@ -66,6 +74,7 @@ static const struct rect changes[] = {
 #define N_CHANGES ((int)(sizeof(changes) / sizeof(changes[0])))
 
 static int buffer_transform;
+static int buffer_count = 1;
 
 static struct wl_display *display;
 static struct wl_registry *registry;
@@ -202,17 +211,24 @@ static int commit_and_wait(struct wl_surface *surface)
 int main(int argc, char **argv)
 {
 	struct wl_surface *surface;
-	struct wl_buffer *buffer;
+	struct wl_buffer **buffers;
+	uint32_t **pixels;
 	struct wl_shm_pool *pool;
 	int stride = BUFFER_WIDTH * 4;
-	int size = stride * BUFFER_HEIGHT;
+	int buffer_size = stride * BUFFER_HEIGHT;
+	int size;
 	int fd;
-	uint32_t *pixels;
 	void *mapping;
 
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--transform") == 0 && i + 1 < argc) {
 			buffer_transform = atoi(argv[++i]);
+		} else if (strcmp(argv[i], "--buffers") == 0 && i + 1 < argc) {
+			buffer_count = atoi(argv[++i]);
+			if (buffer_count < 1 || buffer_count > 64) {
+				fprintf(stderr, "damage-client: --buffers takes 1..64\n");
+				return 2;
+			}
 		} else {
 			fprintf(stderr, "damage-client: unknown option: %s\n", argv[i]);
 			return 2;
@@ -232,6 +248,7 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
+	size = buffer_size * buffer_count;
 	fd = create_shm_file((size_t)size);
 	if (fd < 0)
 		return 1;
@@ -240,12 +257,25 @@ int main(int argc, char **argv)
 		perror("mmap");
 		return 1;
 	}
-	pixels = mapping;
-	paint_pattern(pixels);
+	buffers = calloc((size_t)buffer_count, sizeof(*buffers));
+	pixels = calloc((size_t)buffer_count, sizeof(*pixels));
+	if (!buffers || !pixels) {
+		fprintf(stderr, "damage-client: out of memory\n");
+		return 1;
+	}
 
 	pool = wl_shm_create_pool(shm, fd, size);
-	buffer = wl_shm_pool_create_buffer(pool, 0, BUFFER_WIDTH, BUFFER_HEIGHT,
-					   stride, WL_SHM_FORMAT_ARGB8888);
+	for (int index = 0; index < buffer_count; index++) {
+		/* One pool, one subrange per buffer: the pool is the allocation and the
+		 * buffers are views of it, which is how a real client with a small pool
+		 * behaves (and why a cache keyed on the buffer, not the pool, is the
+		 * thing that can grow). */
+		buffers[index] = wl_shm_pool_create_buffer(pool, index * buffer_size,
+							   BUFFER_WIDTH, BUFFER_HEIGHT,
+							   stride, WL_SHM_FORMAT_ARGB8888);
+		pixels[index] = (uint32_t *)mapping + index * (BUFFER_WIDTH * BUFFER_HEIGHT);
+		paint_pattern(pixels[index]);
+	}
 	wl_shm_pool_destroy(pool);
 	close(fd);
 
@@ -253,27 +283,39 @@ int main(int argc, char **argv)
 	if (buffer_transform != 0)
 		wl_surface_set_buffer_transform(surface, buffer_transform);
 
-	/* frame 0: everything, and the client says so. */
-	wl_surface_attach(surface, buffer, 0, 0);
-	wl_surface_damage(surface, 0, 0, BUFFER_WIDTH, BUFFER_HEIGHT);
-	printf("damage-client: frame 0 whole buffer %dx%d\n", BUFFER_WIDTH, BUFFER_HEIGHT);
-	fflush(stdout);
-	if (commit_and_wait(surface) < 0)
-		return 1;
+	/* one whole-buffer frame per buffer, and the client says so. */
+	for (int index = 0; index < buffer_count; index++) {
+		wl_surface_attach(surface, buffers[index], 0, 0);
+		wl_surface_damage(surface, 0, 0, BUFFER_WIDTH, BUFFER_HEIGHT);
+		printf("damage-client: frame %d whole buffer %dx%d", index,
+		       BUFFER_WIDTH, BUFFER_HEIGHT);
+		if (buffer_count > 1)
+			printf(" buffer %d", index);
+		printf("\n");
+		fflush(stdout);
+		if (commit_and_wait(surface) < 0)
+			return 1;
+	}
 
-	/* frames 1..n: one rectangle each, and only that rectangle is damaged. */
+	/* one rectangle each, and only that rectangle is damaged.  The rectangle is
+	 * painted into the buffer it is stated against, so a buffer that comes back
+	 * after a few frames away is still the picture as of its last use. */
 	for (int index = 0; index < N_CHANGES; index++) {
 		const struct rect *rect = &changes[index];
+		int which = index % buffer_count;
 		int sx, sy, sw, sh;
 
-		paint_rect(pixels, rect);
+		paint_rect(pixels[which], rect);
 		surface_rect(rect->x, rect->y, rect->width, rect->height,
 			     &sx, &sy, &sw, &sh);
-		wl_surface_attach(surface, buffer, 0, 0);
+		wl_surface_attach(surface, buffers[which], 0, 0);
 		wl_surface_damage(surface, sx, sy, sw, sh);
-		printf("damage-client: frame %d rect %d,%d %dx%d damage %d,%d %dx%d\n",
-		       index + 1, rect->x, rect->y, rect->width, rect->height,
+		printf("damage-client: frame %d rect %d,%d %dx%d damage %d,%d %dx%d",
+		       buffer_count + index, rect->x, rect->y, rect->width, rect->height,
 		       sx, sy, sw, sh);
+		if (buffer_count > 1)
+			printf(" buffer %d", which);
+		printf("\n");
 		fflush(stdout);
 		if (commit_and_wait(surface) < 0)
 			return 1;

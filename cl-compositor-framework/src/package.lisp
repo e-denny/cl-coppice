@@ -50,6 +50,7 @@ libpixman is this package's dependency and its only one: the seam draws nothing.
    #:fill-rect
    #:composite-buffer
    #:composite-bitmap
+   #:renderer-begin-pass
    ;; geometry both renderers must agree about
    #:buffer-display-size
    #:transform-matrix
@@ -187,6 +188,7 @@ wl_shm buffers, which are read in place: no copy, no texture, no upload.")
                 #:fill-rect
                 #:composite-buffer
                 #:composite-bitmap
+                #:renderer-begin-pass
                 #:buffer-pixel-width
                 #:buffer-pixel-height
                 #:buffer-opaque-p
@@ -244,6 +246,17 @@ needs, so libgbm's allocator buys nothing here and costs an API and a dependency
    #:make-target-from-dmabuf
    #:gles2-renderer-upload-count
    #:gles2-renderer-upload-bytes
+   ;; the per-buffer texture cache: what it costs, and the policy that bounds it
+   #:gles2-renderer-shm-cache-pass
+   #:gles2-renderer-shm-cache-budget
+   #:gles2-renderer-shm-cache-bytes
+   #:gles2-renderer-shm-cache-count
+   #:gles2-renderer-shm-cache-evictions
+   #:*shm-cache-budget*
+   #:make-shm-texture
+   #:shm-texture-bytes
+   #:shm-texture-used
+   #:shm-cache-victims
    #:+drm-format-argb8888+
    #:+drm-format-xrgb8888+
    #:+drm-format-mod-linear+
@@ -1370,6 +1383,7 @@ that, so a compositor chooses it by binding START-SWITCHER.")
                 #:fill-rect
                 #:composite-buffer
                 #:composite-bitmap
+                #:renderer-begin-pass
                 #:make-region
                 #:destroy-region
                 #:region-empty-p

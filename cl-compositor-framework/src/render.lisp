@@ -722,3 +722,22 @@ it drew, NIL for a buffer format the renderer cannot draw."))
 
 OVER, not SRC: a bitmap has transparent pixels and what is underneath must survive
 them, which is what a cursor needs.  DEST-WIDTH and DEST-HEIGHT scale it."))
+
+(defgeneric renderer-begin-pass (renderer)
+  (:documentation
+   "Tell RENDERER that a pass of drawing is about to start on one of its targets.
+
+This is the seam's one statement about *when*: a renderer is told that the drawing
+it is about to do belongs to a new pass, and the scene calls it exactly once per
+call to SCENE-RENDER-ITEMS, so no backend can forget it.  A renderer that keeps
+something between draws -- a texture of a client's pixels, for one -- ages it here:
+nothing the pass that is starting will draw can be older than the pass itself, which
+is the whole safety property a policy that evicts what a renderer does not need has
+to have (D82).
+
+The default does nothing, which is the truth for a renderer that keeps nothing.
+Nothing a caller does depends on the answer, so a renderer that ignores this is
+correct, just unbounded.")
+  (:method ((renderer renderer))
+    (declare (ignore renderer))
+    nil))

@@ -652,6 +652,21 @@ void main() {
       (%gl-delete-shader vertex)
       (%gl-delete-shader fragment))))
 
+(defparameter *shm-cache-budget* (* 64 1024 1024)
+  "How many bytes of client pixels one GPU context may keep for buffers it is not drawing.
+
+A texture is kept per client buffer per context so that a draw need not read the
+buffer again (D81).  Kept unconditionally that is a leak with a client's cooperation:
+a client that allocates a buffer per frame -- a pool of a hundred, a resize that makes
+a new pool each time -- grows the cache by a buffer of VRAM every time it draws.  The
+bound is a budget because bytes are the cost; see SHM-CACHE-VICTIMS for what it does
+not bound (the current pass's own working set), which is the only honest way to write
+it (D82).
+
+64 MiB is two 3840x2160 buffers: enough that a fullscreen window and its neighbour
+keep their textures between frames, small enough that a pathological client is stopped
+long before the machine is.")
+
 (defclass gles2-renderer (renderer)
   ((display :initarg :display :reader gles2-renderer-display)
    (context :initarg :context :reader gles2-renderer-context)
@@ -673,6 +688,17 @@ void main() {
    ;; uploaded, so that closing the context can free what is still alive and a draw
    ;; can find the texture it already has (D81).
    (shm-caches :initform nil :accessor renderer-shm-caches)
+   ;; The number of drawing passes this context has been told about.  A cache records
+   ;; the pass it was last used in, which is the age SHM-CACHE-VICTIMS orders by (D82).
+   (shm-cache-pass :initform 0 :type integer :accessor gles2-renderer-shm-cache-pass)
+   ;; What the cache may cost, in bytes of texture: see *SHM-CACHE-BUDGET*.
+   (shm-cache-budget :initarg :shm-cache-budget :initform *shm-cache-budget*
+                     :type integer :accessor gles2-renderer-shm-cache-budget)
+   ;; How many textures the budget has made this context give back.  A count of the
+   ;; work eviction did, so that "the bound held" can be told apart from "the bound
+   ;; was never reached" (D82).
+   (shm-cache-evictions :initform 0 :type integer
+                        :accessor gles2-renderer-shm-cache-evictions)
    ;; How much client memory this context has read: calls and octets.  A cache is a
    ;; claim about *not* reading, so the claim has to be countable -- the gate's
    ;; evidence is these two numbers over a frame, and the frame log's DRAW= is the
@@ -1072,16 +1098,125 @@ now, and a draw uploads only what the client damaged (D81)."
 ;; is handed everything it missed; an upload it did not need costs a copy, and an upload
 ;; it skipped is a stale pixel on screen.
 
-(defstruct (shm-texture (:constructor make-shm-texture (texture width height generation)))
+(defstruct (shm-texture (:constructor make-shm-texture (texture width height generation used)))
   (texture 0 :type fixnum)
   (width 0 :type fixnum)
   (height 0 :type fixnum)
   ;; The buffer's damage generation this texture has been brought up to.  Comparing
   ;; two integers is the whole test for "is this texture the picture or not".
-  (generation 0 :type integer))
+  (generation 0 :type integer)
+  ;; The drawing pass this texture was last drawn in, which is what its age means.  A
+  ;; texture that has just been made counts as used in the pass that made it, so the
+  ;; eviction policy never has to special-case a new one (D82).
+  (used 0 :type integer))
 
-(defun allocate-shm-texture (width height)
-  "An empty BGRA texture of WIDTH x HEIGHT, with no pixels in it yet."
+(defun shm-texture-bytes (cache)
+  "How much texture CACHE holds, in bytes: what the budget counts."
+  (* 4 (shm-texture-width cache) (shm-texture-height cache)))
+
+;;; ---------------------------------------------------------------------------
+;;; What the cache may keep, and how it decides what to give back
+;;; ---------------------------------------------------------------------------
+;;
+;; A cache with no bound is a leak that a client can drive: one texture per buffer the
+;; client has *ever* drawn from, held until the buffer dies, and a client that makes a
+;; buffer per frame (a pool of a hundred, a resize that allocates a new pool each time,
+;; a video player rotating a handful of large buffers) never has to destroy any of them.
+;; D81's cache is only worth keeping if it is also given back (D82).
+;;
+;; The policy is the smallest one that can be stated honestly.  Age is the pass a cache
+;; was last drawn in; the oldest goes first; and what was drawn in this pass or the one
+;; before it is never a candidate.  The last part is not a frill: a frame draws what is
+;; on screen, so evicting a visible buffer would charge every frame a whole-buffer
+;; upload forever -- the exact cost the cache exists to avoid -- and a bound that makes
+;; the compositor slower than no cache is not a bound worth having.  The consequence is
+;; stated rather than hidden: the budget bounds what is kept for buffers *not* being
+;; drawn, and a frame whose visible set is larger than the budget holds more than it.
+;;
+;; What makes eviction safe is D81's own invariant, not a new one: a buffer with no
+;; texture uploads whole.  Giving a texture back puts the buffer back in exactly that
+;; state, so a client buffer that comes back after being given away is re-read once in
+;; full and then tracked by damage again.  The gate's eviction case is a client that
+;; cycles eight buffers under a three-buffer budget and compares the final frame against
+;; the reference renderer's.
+
+(defparameter *shm-cache-hot-passes* 2
+  "How many passes keep a cache even when the budget says it could go.
+
+The pass that is starting and the one before it: a buffer drawn last frame is on
+screen, and re-reading it whole every frame is the cost caching exists to remove.")
+
+(defun shm-cache-victims (entries budget pass &key (hot-passes *shm-cache-hot-passes*))
+  "The entries of ENTRIES to give back so that the cache costs at most BUDGET bytes.
+
+ENTRIES is the renderer's (BUFFER . SHM-TEXTURE) list; PASS is the pass that is
+starting.  Returns (values VICTIMS TOTAL-BYTES-AFTER-EVICTION), where VICTIMS is in
+the order they were chosen -- oldest use first -- and TOTAL-BYTES-AFTER-EVICTION is
+what would be kept if the caller released every one of them.
+
+Pure, so that the policy is a function of numbers rather than of a GL context, and can
+be tested on a machine with no GPU: the arithmetic of which textures may go is where a
+bound goes wrong, and it is the part a golden frame cannot see."
+  (let* ((hot (max 1 hot-passes))
+         (total (reduce (lambda (sum entry)
+                          (+ sum (shm-texture-bytes (cdr entry))))
+                        entries :initial-value 0)))
+    (if (<= total budget)
+        (values nil total)
+        (let ((victims '())
+              (candidates
+                ;; Everything but the pass that is starting and the ones just before
+                ;; it: those are the buffers a frame is likely to draw again.
+                (sort (remove-if (lambda (entry)
+                                   (>= (shm-texture-used (cdr entry))
+                                       (- pass (1- hot))))
+                                 (copy-list entries))
+                      #'< :key (lambda (entry) (shm-texture-used (cdr entry))))))
+          (dolist (entry candidates)
+            (when (> total budget)
+              (push entry victims)
+              (decf total (shm-texture-bytes (cdr entry)))))
+          (values (nreverse victims) total)))))
+
+(defun evict-shm-caches (renderer)
+  "Give back the textures RENDERER does not need, until it is inside its budget.
+
+Returns how many were given back.  RELEASE-BUFFER-TEXTURE takes the entry off both
+lists and frees the texture, which is the same call a destroyed buffer gets (D81), so
+there is one way for a texture to die and not two."
+  (multiple-value-bind (victims total)
+      (shm-cache-victims (renderer-shm-caches renderer)
+                         (gles2-renderer-shm-cache-budget renderer)
+                         (gles2-renderer-shm-cache-pass renderer))
+    (declare (ignore total))
+    (dolist (entry victims)
+      (incf (gles2-renderer-shm-cache-evictions renderer))
+      (release-buffer-texture renderer (car entry)))
+    (length victims)))
+
+(defmethod renderer-begin-pass ((renderer gles2-renderer))
+  "Age every cache by one pass, then give back what the budget no longer allows.
+
+Called by the scene at the start of every pass of drawing, so nothing the pass is
+about to draw can be evicted: it will be marked as used in this pass (D82)."
+  (incf (gles2-renderer-shm-cache-pass renderer))
+  (evict-shm-caches renderer))
+
+(defun gles2-renderer-shm-cache-bytes (renderer)
+  "How many bytes of texture RENDERER is holding for client buffers.
+
+Asked of the list rather than kept in a counter: a total that is only ever updated in
+two places drifts, and the number the budget is checked against is the one thing about
+eviction no frame could show."
+  (reduce (lambda (sum entry) (+ sum (shm-texture-bytes (cdr entry))))
+          (renderer-shm-caches renderer) :initial-value 0))
+
+(defun gles2-renderer-shm-cache-count (renderer)
+  "How many client buffers RENDERER is holding a texture for."
+  (length (renderer-shm-caches renderer)))
+
+(defun allocate-shm-texture (width height &optional (used 0))
+  "An empty BGRA texture of WIDTH x HEIGHT, with no pixels in it yet, used in pass USED."
   (cffi:with-foreign-object (ids :unsigned-int 1)
     (%gl-gen-textures 1 ids)
     (let ((texture (cffi:mem-aref ids :unsigned-int 0)))
@@ -1104,7 +1239,7 @@ now, and a draw uploads only what the client damaged (D81)."
         (error 'gles2-error
                :detail (format nil "allocating a ~Dx~D texture for a client's buffer failed"
                                width height)))
-      (make-shm-texture texture width height 0))))
+      (make-shm-texture texture width height 0 used))))
 
 (defun upload-shm-rows (renderer buffer cache x y width height)
   "Copy one rectangle of BUFFER's pixels into CACHE's texture.
@@ -1153,13 +1288,19 @@ would find nothing to upload and draw the pixels from before (D81)."
 (defun ensure-shm-texture (renderer buffer)
   "RENDERER's texture for BUFFER, brought up to date with what the client damaged."
   (let ((generation (wayland.server:shm-buffer-damage-generation buffer))
+        (pass (gles2-renderer-shm-cache-pass renderer))
         (entry (assoc renderer (wayland.server:shm-buffer-caches buffer))))
+    ;; Whatever happens next, this pass has used the cache: that is what keeps a
+    ;; visible buffer out of the eviction policy's reach (D82).
+    (when entry
+      (setf (shm-texture-used (cdr entry)) pass))
     (cond
       ;; Nothing kept yet: a new texture has no pixels in it, so everything is
       ;; damaged whatever the client said.
       ((null entry)
+       ;; The pass that made it has used it.
        (let ((cache (allocate-shm-texture (buffer-pixel-width buffer)
-                                         (buffer-pixel-height buffer))))
+                                         (buffer-pixel-height buffer) pass)))
          (upload-shm-rows renderer buffer cache 0 0
                           (buffer-pixel-width buffer) (buffer-pixel-height buffer))
          (push (cons renderer cache) (wayland.server:shm-buffer-caches buffer))
@@ -1533,9 +1674,13 @@ mis-drawn (D76)."
         (and (>= (length version) 11)
              (string= "OpenGL ES 3" version :end1 11 :end2 11)))))
 
-(defun make-gles2-renderer (&key (client-version 2))
+(defun make-gles2-renderer (&key (client-version 2) (shm-cache-budget *shm-cache-budget*))
   "Open the GPU, make a GLES2 (or CLIENT-VERSION) context current, and compile the
 two programs a frame draws with.
+
+SHM-CACHE-BUDGET is how many bytes of client textures the context may keep; a gate
+that wants to see the bound enforced sets it small rather than allocating hundreds of
+buffers to reach 64 MiB (D82).
 
 Signals GLES2-ERROR when the machine has no usable EGL, and says which step failed: a
 machine without libEGL is a fact about the machine, not a compositor bug."
@@ -1592,6 +1737,7 @@ machine without libEGL is a fact about the machine, not a compositor bug."
                                   :gl-renderer (gl-string +gl-renderer+)
                                   :bgra-p (gl-bgra-available-p)
                                   :dmabuf-formats (query-dmabuf-formats display)
+                                  :shm-cache-budget shm-cache-budget
                                   :solid-program (make-program *solid-fragment-shader*
                                                                "solid" :textured nil)
                                   :texture-program (make-program *texture-fragment-shader*

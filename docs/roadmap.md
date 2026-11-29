@@ -378,11 +378,14 @@ explicitly authorized step (it maps a window on the user's desktop).
       whole-buffer read is followed by a rectangle-shaped one (13,188 octets for a run that
       changes three rectangles, 23 calls, clause 27's eighth case -- twice, once with the
       client's buffer turned a quarter, which is the surface-to-buffer damage mapping)
-- [ ] eviction for that cache: a texture lives until its buffer dies, so a client that
-      allocates a buffer per frame grows it per frame
+- [x] a bound on that cache (5e, D82): a byte budget per context, least-recently-drawn
+      first with the pass that is starting and the one before it exempt, given back through
+      the same call a destroyed buffer uses -- eight buffers cycled under a three-buffer
+      budget never held more than budget + one buffer (49,152 bytes), and the buffer drawn
+      last was read once and then not at all (clause 27's ninth case)
 - [ ] direct scanout for fullscreen single-surface frames
 - [x] equivalence: the same scene on both renderers, compared exactly -- seven cases plus
-      the upload cache, byte-identical (gate clause 27, D70, D81)
+      the upload cache and its bound, byte-identical (gate clause 27, D70, D81, D82)
 - [x] a buffer's debt is copied from the other scanout buffer, not re-composited, so a
       repair reads no client's live buffer; `cpy=` in the frame log (D74)
 - [x] and only the part of it the frame will not paint, so an animation copies nothing

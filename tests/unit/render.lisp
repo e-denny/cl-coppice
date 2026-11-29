@@ -807,6 +807,53 @@ tests can read."
 ;; the same thing the pixman renderer's octets mean.  Those are pure functions, so
 ;; they are tested here, on a machine with no GPU at all.
 
+(deftest the-cache-gives-back-what-it-has-not-drawn-recently
+  ;; D81's cache lives until its buffer dies unless something bounds it, and what a
+  ;; bound costs is the texture of a buffer that comes back: it is re-read whole.  The
+  ;; arithmetic of *which* textures may go is the part no frame can show, so it is a
+  ;; pure function of (age, size, budget, pass) and is tested here, without a GPU: a
+  ;; cache in the list is a (BUFFER . SHM-TEXTURE) pair, and only the cache's own size
+  ;; and age matter to the policy (D82).
+  (flet ((cache (used)
+           ;; 10x25 pixels is 1000 bytes, so a budget can be stated in whole textures.
+           (cons 'buffer (gles2:make-shm-texture 0 10 25 0 used))))
+    (labels ((victims (entries budget pass)
+               (gles2:shm-cache-victims entries budget pass))
+             (ages (entries)
+               (mapcar (lambda (entry) (gles2:shm-texture-used (cdr entry))) entries)))
+      (multiple-value-bind (chosen total)
+          (victims (list (cache 1) (cache 2) (cache 9) (cache 10)) 4000 10)
+        (ok (null chosen) "a cache inside its budget gives nothing back")
+        (ok (= 4000 total) "and costs what its four textures cost"))
+      ;; 4000 bytes of cache, 2500 allowed: the two oldest go, in that order, and the
+      ;; two used in this pass and the one before it stay.
+      (multiple-value-bind (chosen total)
+          (victims (list (cache 1) (cache 2) (cache 9) (cache 10)) 2500 10)
+        (ok (equal '(1 2) (ages chosen)) "the oldest use goes first")
+        (ok (= 2000 total) "until the cache fits the budget"))
+      ;; The working set is never touched, however small the budget: a bound that
+      ;; re-reads every visible buffer every frame costs more than it saves.
+      (multiple-value-bind (chosen total)
+          (victims (list (cache 10) (cache 10) (cache 10)) 1 10)
+        (ok (null chosen) "a pass's own working set is not evicted, even over budget")
+        (ok (= 3000 total) "so the total can be larger than the budget"))
+      ;; The pass that is starting has used nothing yet, so an entry from two passes
+      ;; back is the newest thing that may go.
+      (multiple-value-bind (chosen total)
+          (victims (list (cache 8) (cache 9) (cache 10)) 0 10)
+        (ok (equal '(8) (ages chosen)) "only what is older than the last pass goes")
+        (ok (= 2000 total) "and the two kept entries are the two recent ones"))
+      ;; Degenerate budgets are answers, not errors: with nothing allowed, everything
+      ;; outside the working set goes -- and the entry from the pass before this one is
+      ;; part of the working set, whatever the budget says.
+      (multiple-value-bind (chosen total)
+          (victims (list (cache 1) (cache 3) (cache 5)) 0 6)
+        (ok (equal '(1 3) (ages chosen)) "a budget of zero keeps only the last pass's use")
+        (ok (= 1000 total) "and reports what the working set still costs"))
+      (multiple-value-bind (chosen total)
+          (victims nil 1024 1)
+        (ok (and (null chosen) (zerop total)) "an empty cache is inside any budget")))))
+
 (deftest a-device-rectangle-becomes-clip-space-corners-with-y-up
   (let ((positions (gles2:quad-positions 10 20 10 10 100 100)))
     (flet ((close-to (expected)   ; single floats, so compare within rounding

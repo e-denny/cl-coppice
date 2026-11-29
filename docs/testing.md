@@ -61,7 +61,7 @@ The scripts go through `wayland.test.runner`, which names the twenty suites inst
 Rove find them from the system. Rove's lookup maps each fasl back to its source, which only
 holds when the fasl is in ASDF's user cache; a build with a different output translation (a
 cold-cache check, a packager) would otherwise run zero suites and report success. The runner
-also fails when a named suite is missing or empty, so "green" always means 531 tests ran.
+also fails when a named suite is missing or empty, so "green" always means 532 tests ran.
 
 `wayland.test.data-device` is the newest suite and the reason it exists is worth a sentence:
 GDK binds `wl_seat` only after it has seen `wl_compositor` **and** `wl_data_device_manager`
@@ -762,17 +762,19 @@ Phase 5's second slice adds the twenty-seventh:
     (D69): a real libwayland client's 64x32 four-quadrant buffer and a scene with an opaque
     stack, a translucent veil and the software cursor are drawn **twice** — once by
     `cf.render.pixman`, once by `cf.render.gles2` — and the frames compared **byte for
-    byte**, with no tolerance.  Six cases, because each is a different way for a GPU
-    renderer to be wrong: the client at 1:1 (texture upload and premultiplied blending,
-    160,000 bytes), the same buffer magnified on a scale-2 output (sampling, 640,000), a
-    buffer-scale-2 client on a scale-2 output (no filter may fire, 640,000), transform 90
-    and transform 180 (the seam's matrix table, 160,000 each), the scene (solid fills,
-    the clip, and the bitmap path — 43,200 bytes), and a buffer repaired by **copying the
-    other one** against the same frame painted whole (D74: two buffers, one copy and a
-    translucent veil over the copied pixels, 43,200 bytes each), and — D81 — a client that
-    changes one small rectangle at a time, drawn by both renderers with the GPU's upload
-    counters checked as well as its pixels — untransformed, and again turned a quarter.
-    **Measured here on 2026-11-29**: 24 checks, 0 failed, every frame identical.  Every client case first
+    byte**, with no tolerance.  Nine cases, because each is a different way for a GPU
+    renderer — or the cache inside it — to be wrong: the client at 1:1 (texture upload and
+    premultiplied blending, 160,000 bytes), the same buffer magnified on a scale-2 output
+    (sampling, 640,000), a buffer-scale-2 client on a scale-2 output (no filter may fire,
+    640,000), transform 90 and transform 180 (the seam's matrix table, 160,000 each), the
+    scene (solid fills, the clip, and the bitmap path — 43,200 bytes), and a buffer repaired
+    by **copying the other one** against the same frame painted whole (D74: two buffers, one
+    copy and a translucent veil over the copied pixels, 43,200 bytes each), and — D81 — a
+    client that changes one small rectangle at a time, drawn by both renderers with the
+    GPU's upload counters checked as well as its pixels — untransformed, and again turned a
+    quarter; and — D82 — a client keeping more buffers alive than the cache is allowed to
+    hold, whose bound, pixels and evictions are all checked.
+    **Measured here on 2026-11-29**: 30 checks, 0 failed, every frame identical.  Every client case first
     checks that **the client's own red and blue are in the frame** (512 px at 1:1, 2048
     magnified): until D76 the client was run to completion and the frame drawn afterwards,
     so all five cases compared a frame with no client in it — 40,000 pixels of black
@@ -783,7 +785,7 @@ Phase 5's second slice adds the twenty-seventh:
     surrounding bytes on both sides, because
     `differs by one LSB on a blended edge` should be argued from evidence rather than
     granted as a tolerance in advance.  A machine with no usable EGL answers **77** and the
-    clause skips, as clause 26 does.  Four unit tests in `wayland.test.render` pin the
+    clause skips, as clause 26 does.  Six unit tests in `wayland.test.render` pin the
     arithmetic a driver cannot answer for us: clip-space corners with y up, texture
     coordinates through the transform table, a clip region into bottom-up scissor
     rectangles, a readback that is reversed and byte-swapped to mean what a pixman target's
@@ -814,6 +816,28 @@ Phase 5's second slice adds the twenty-seventh:
     conversion ignore the transform fails the turned case only, on pixels (567 of 160,000
     bytes differ) and on counters (13,360 octets, 27 calls), which is what "the second run
     exercises the conversion" means as evidence rather than as an intention.
+
+    The ninth case is the bound on that cache (D82).  A texture that lives until its
+    buffer dies is an allocation whose size the client chooses, so the client grew a
+    `--buffers N` option: it keeps N buffers alive in one pool, cycles them, and paints
+    each changed rectangle into the buffer it damages.  The gate runs **eight buffers
+    under a three-buffer budget** on a GPU renderer made with
+    `:shm-cache-budget 36864` and samples the cache after every frame the compositor
+    draws, so the peaks are peaks and not a final reading an eviction sweep has already
+    tidied up.  **Measured**: at most **49,152 bytes held** -- the budget plus the one
+    buffer the pass that had just run allocated -- in at most **4 entries**, against the
+    98,304 bytes the eight buffers cost; **8 evictions**; the forced full repaint read **0
+    calls, 0 octets** and its frame equalled the reference renderer's **byte for byte
+    (160,000 bytes)** with the last changed rectangle in it (yellow 81 px, and 0 magenta
+    and 0 cyan: the last change went into the last buffer attached, which is the buffer
+    the client parks on).  The three claims are checked separately because none implies
+    another, and each was shown to fail on its own: with the sweep removed, the bytes and
+    entries checks and the eviction count fail (98,304 bytes, 8 entries, 0 evictions) while
+    every pixel check still passes; with a fresh texture left un-uploaded -- D81's "no
+    texture means upload whole" broken -- 12 checks fail and the eviction case's frame
+    differs in 9,022 of 160,000 bytes; and with the sweep giving back everything, the
+    "read once and then not at all" check fails on cost (1 call, 12,288 octets) with the
+    pixels still right, which is what the working-set exemption is worth.
 
 Phase 5's third piece adds the twenty-eighth:
 

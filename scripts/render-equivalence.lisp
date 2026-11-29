@@ -17,6 +17,13 @@
 ;;;; scene with an opaque stack, a translucent veil and the software cursor (solid
 ;;;; fills, clipping, and the bitmap path).
 ;;;;
+;;;; Three more, since D81 and D82, which are different ways for the *cache* inside the
+;;;; renderer to be wrong rather than for a frame it draws: a client that damages one
+;;;; small rectangle at a time (the damage-shaped upload, checked on pixels and on
+;;;; upload counters), the same turned a quarter (the surface-to-buffer conversion), and
+;;;; a client keeping more buffers alive than the cache may hold (the bound, the
+;;;; evictions, and what coming back costs).
+;;;;
 ;;;; Every comparison is exact: byte for byte, including the alpha channel.  A GPU
 ;;;; whose blending rounds differently would fail, and that is deliberate -- a
 ;;;; tolerance is a decision for whoever finds the first case that needs one, and
@@ -485,6 +492,158 @@ Returns (values OCTETS TOTAL-CALLS TOTAL-BYTES FINAL-CALLS FINAL-BYTES)."
   (check-damage-sequence "untransformed" 0)
   (check-damage-sequence "turned 90" 1))
 
+;;; ---------------------------------------------------------------------------
+;;; What the cache gives back (D82)
+;;; ---------------------------------------------------------------------------
+;;
+;; D81's cache lives until its buffer dies, and a client that keeps a pool of buffers --
+;; more than double buffering, a pool per resize, a video player rotating a handful of
+;; large buffers -- grows it for as long as it draws.  The bound is a byte budget and
+;; the policy is least-recently-drawn over passes of drawing, with the pass that is
+;; starting and the one before it exempt.  Three claims, and none of them implies the
+;; others:
+;;
+;;   * the pixels: a buffer that was given back and comes back again is re-read whole,
+;;     so its frame is the picture -- compared byte for byte against the reference
+;;     renderer reading the same mappings;
+;;   * the bound: the bytes and entry count the renderer holds, sampled after every
+;;     frame, never exceed the budget plus one buffer -- the buffer the pass that just
+;;     ran allocated, which the next pass's sweep takes away;
+;;   * that the bound was *reached*: evictions happened.  Without this a cache that
+;;     never evicted would pass the first two by not being exercised, which is D76's
+;;     lesson in another costume.
+
+(defparameter *damage-buffer-bytes* (* 64 48 4)
+  "One buffer of the damage client: 64x48 ARGB8888, what a cache entry costs it.")
+
+(defparameter *damage-cycle-buffers* 8
+  "How many buffers the eviction case keeps alive: more than the budget may hold.")
+
+(defparameter *damage-cycle-budget* (* 3 *damage-buffer-bytes*)
+  "The cache budget the eviction case runs with: three of the client's buffers.
+
+Small on purpose.  Reaching the 64 MiB default would take five hundred of these buffers,
+and a gate that allocates five hundred buffers to make a policy run is a gate that takes
+minutes to say what three buffers say exactly.")
+
+(defun cache-statistics (renderer)
+  "Bytes held, entries kept, and textures given back, for a renderer that caches."
+  (if (typep renderer 'cf.render.gles2:gles2-renderer)
+      (values (cf.render.gles2:gles2-renderer-shm-cache-bytes renderer)
+              (cf.render.gles2:gles2-renderer-shm-cache-count renderer)
+              (cf.render.gles2:gles2-renderer-shm-cache-evictions renderer))
+      (values 0 0 0)))
+
+(defun damage-client-cycle-run (renderer width height buffers)
+  "Run the damage client cycling BUFFERS buffers on RENDERER; the frame and the cache.
+
+The client goes through a whole-buffer frame per buffer and then the three changed
+rectangles, each into the buffer it damages, and parks.  After every frame the cache's
+cost is sampled, so the peaks below are peaks and not a final reading that a sweep has
+already tidied up.
+
+Returns (values OCTETS MAX-BYTES MAX-ENTRIES EVICTIONS FINAL-CALLS FINAL-BYTES)."
+  (unless *damage-client*
+    (error "no CL_DAMAGE_CLIENT; the driver script compiles it"))
+  (with-compositor (renderer width height)
+    (setf (cf:compositor-cursor-visible-p *compositor*) nil)
+    (reset-upload-statistics renderer)
+    (let ((process (sb-ext:run-program *damage-client*
+                                       (list "--buffers" (princ-to-string buffers))
+                                       :wait nil :output :stream :error :output))
+          (max-bytes 0)
+          (max-entries 0))
+      (unwind-protect
+           (progn
+             (unless (wait-for-mapped-surface)
+               (error "the damage client never mapped a surface"))
+             (let ((painted 0))
+               (loop
+                 for line = (next-client-line process "the client's next frame")
+                 do (cond
+                      ((null line)
+                       (error "the damage client stopped talking before it parked"))
+                      ((search "parked" line)
+                       (unless (= painted (+ buffers *damage-changes*))
+                         (error "the damage client painted ~D frames, not ~D"
+                                painted (+ buffers *damage-changes*)))
+                       (return t))
+                      ((search "damage-client: frame" line)
+                       (incf painted))
+                      (t
+                       (error "the damage client said ~S instead of painting a frame"
+                              line)))
+                    ;; What the cache cost at the end of the pass that frame was
+                    ;; drawn in: the peak, because the next pass's sweep is what
+                    ;; brings it down again.
+                    (multiple-value-bind (bytes entries) (cache-statistics renderer)
+                      (setf max-bytes (max max-bytes bytes)
+                            max-entries (max max-entries entries)))))
+             ;; The parked commit names no damage, so this is the full repaint the
+             ;; client is waiting for: every pixel of the window out of a texture the
+             ;; cache may have given back and taken again.
+             (reset-upload-statistics renderer)
+             (let ((before (cf:compositor-frame-count *compositor*)))
+               (cf:invalidate-output *compositor*)
+               (pump-until (lambda ()
+                             (> (cf:compositor-frame-count *compositor*) before))
+                           "the forced full repaint"))
+             (multiple-value-bind (final-calls final-bytes) (upload-statistics renderer)
+               (let ((octets (cf:frame-octets *compositor*))
+                     (evictions (nth-value 2 (cache-statistics renderer)))
+                     (status (finish-client process)))
+                 (unless (and status (zerop status))
+                   (error "the damage client did not finish (exit ~A)" status))
+                 (values octets max-bytes max-entries evictions
+                         final-calls final-bytes))))
+        (when (sb-ext:process-alive-p process)
+          (sb-ext:process-kill process 15))))))
+
+(defun check-cache-eviction ()
+  "Eight buffers under a three-buffer budget: the bound, the pixels, and the re-read."
+  (let* ((buffer-bytes *damage-buffer-bytes*)
+         (budget *damage-cycle-budget*)
+         (buffers *damage-cycle-buffers*)
+         (renderer (cf.render.gles2:make-gles2-renderer :shm-cache-budget budget)))
+    (unwind-protect
+         (multiple-value-bind (reference-octets)
+             (damage-client-cycle-run nil 200 200 buffers)
+           (multiple-value-bind (gpu-octets max-bytes max-entries evictions
+                                 final-calls final-bytes)
+               (damage-client-cycle-run renderer 200 200 buffers)
+             (compare-frames "eviction: the final full repaint"
+                             reference-octets gpu-octets)
+             ;; Anti-vacuity, as in the cache case: the frame being compared has to
+             ;; contain the client's pixels.  The last change went into the last buffer
+             ;; the client attached, so the yellow rectangle is the one in the picture.
+             (record-check (= 81 (count-word reference-octets #xFFFFFF00))
+                           "eviction: the last changed rectangle is in the frame"
+                           (format nil "yellow ~D px, magenta ~D, cyan ~D"
+                                   (count-word reference-octets #xFFFFFF00)
+                                   (count-word reference-octets #xFFFF00FF)
+                                   (count-word reference-octets #xFF00FFFF)))
+             (record-check (<= max-bytes (+ budget buffer-bytes))
+                           "eviction: the cache never held more than its budget plus one buffer"
+                           (format nil "~D bytes at most, budget ~D + ~D for the new one; ~D buffers would be ~D"
+                                   max-bytes budget buffer-bytes buffers
+                                   (* buffers buffer-bytes)))
+             (record-check (<= max-entries (1+ (floor budget buffer-bytes)))
+                           "eviction: and never more entries than the budget allows"
+                           (format nil "~D entries at most, ~D buffers cycled"
+                                   max-entries buffers))
+             (record-check (plusp evictions)
+                           "eviction: the budget was reached and textures were given back"
+                           (format nil "~D evictions" evictions))
+             (record-check (and (zerop final-calls) (zerop final-bytes))
+                           "eviction: the buffer drawn last is read once, then not at all"
+                           (format nil "~D call(s), ~D octets for the forced full repaint"
+                                   final-calls final-bytes))))
+      (cf.render.gles2:close-gles2-renderer renderer))))
+
+(defun the-eviction-case ()
+  (format t "~%9. a cache with a bound: what it gives back, and what it re-reads (D82)~%")
+  (check-cache-eviction))
+
 (defun main ()
   ;; The socket goes where the client will look for it: the driver script's
   ;; XDG_RUNTIME_DIR, which it also hands to the child.
@@ -507,7 +666,8 @@ Returns (values OCTETS TOTAL-CALLS TOTAL-BYTES FINAL-CALLS FINAL-BYTES)."
            (progn (the-client-cases)
                   (the-scene-case)
                   (the-copy-case)
-                  (the-cache-case))
+                  (the-cache-case)
+                  (the-eviction-case))
          (error (condition)
            (format t "  FAIL the comparison itself failed: ~A~%" condition)
            (incf *failures*)))

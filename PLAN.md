@@ -668,8 +668,23 @@ rectangles: **13,188 octets** for the run (12,288 whole buffer + 900 for the rec
 **23 calls**, and a forced **full repaint** of the unchanged window reads **0 calls, 0
 octets** while its frame stays byte-identical to the reference renderer's (160,000 bytes);
 the sequence runs again with the client's buffer turned a quarter, which is the
-surface-to-buffer damage conversion end to end — **24 checks**.  What it deliberately does not have yet: eviction (a texture lives until its
-buffer dies), an asynchronous upload, and a padded-stride gate.
+surface-to-buffer damage conversion end to end.
+
+**5e**'s second half, D82, gives that cache a bound: a byte budget per context (64 MiB by
+default), least-recently-drawn entries evicted when a pass of drawing starts over budget,
+and the buffer's texture freed through the same call a destroyed buffer uses, so a buffer
+that comes back is re-read whole — D81's invariant, not a new one.  Age is a pass, and the
+seam says when one starts (`RENDERER-BEGIN-PASS`, called once per `SCENE-RENDER-ITEMS`), so
+the pass that is starting cannot have its own working set taken away; the bound covers what
+is kept for buffers *not* being drawn, and the code and the gate both say so.  Clause 27's
+ninth case runs a client with `--buffers 8` under a three-buffer budget: at most **49,152
+bytes** held (budget + the one buffer the pass had just allocated) in at most **4 entries**
+against the 98,304 the eight buffers cost, **8 evictions**, and the forced full repaint
+reading **0 calls, 0 octets** with its frame byte-identical to the reference renderer's —
+**30 checks**.  What it deliberately does not have yet: a bound on the dma-buf imports (an
+import is a page table over the client's own memory, not a copy of its pixels, so there is
+nothing to give back and the buffer's lifetime is still the bound), eviction on memory
+pressure, an asynchronous upload, and a padded-stride gate.
 
 ### Phase 6 — `cl-coppice` v1: daily driver (12-17 weeks)
 
