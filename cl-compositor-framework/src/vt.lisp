@@ -94,6 +94,13 @@
    ;; (`cursor=frame' in the frame log), and the question a hardware run asks is
    ;; whether that was one transient refusal or every motion (D83).
    (cursor-errors :initform 0 :accessor vt-output-cursor-errors)
+   ;; Frames that were drawn and never reached the screen because the card stopped
+   ;; being ours between the draw and the flip -- a VT switch, in practice, which the
+   ;; kernel does before the seat says so (D84).  A counter rather than a log line for
+   ;; the same reason the two above are: the soak's question is whether a run lost any
+   ;; frames at all, and `sequence - flips' in the statistics line is the same signal a
+   ;; page-flip stall makes.
+   (lost-frames :initform 0 :accessor vt-output-lost-frames)
    ;; The machine's two clocks as they were at the last iteration, so a gap between
    ;; them -- the time the machine was suspended -- can be noticed at all (D63).
    (last-boottime :initform nil :accessor vt-output-last-boottime)
@@ -316,6 +323,24 @@ has painted, which is :FULL and not a stale claim about pixels."
   ;; A flip clock that counted across a VT switch would report the gap since the last
   ;; frame before somebody else had the screen as this frame's period.
   (setf (vt-output-frame-log-last-flip output) nil)
+  (values))
+
+(defun forget-vt-screen-contents (output)
+  "Forget which frame each buffer holds, keeping the frame count: the screen is stale.
+
+A frame that was drawn and never shown -- a flip lost to a card that stopped being
+ours between the draw and the flip (D84) -- leaves the display showing whatever the
+previous flip put there, while the buffer this frame went into holds pixels the
+display never took.  The buffer history no longer describes the screen, so it is
+forgotten: the next frame paints whole and presents, which is the same answer a resume
+gets and for the same reason (D63).
+
+Only the two buffer tables and the two-frame change history go: the frame sequence and
+the current frame are this session's count of what it *prepared*, and a session that
+lost a frame did prepare it."
+  (clrhash (vt-output-buffer-frames output))
+  (clrhash (vt-output-buffer-repaints output))
+  (setf (vt-output-damage-history output) nil)
   (values))
 
 (defun disable-vt-output (output)
@@ -778,11 +803,48 @@ history of MAKE-VT-FRAME-HOOKS uses those hooks and not this."
 
 Waiting is the whole of this call: the next frame is drawn into the other buffer,
 which is why there are two, and a frame drawn into the buffer being scanned out
-would tear."
+would tear.
+
+This is the call for a caller that holds the screen; a frame that may be drawn while
+somebody else takes it wants VT-OUTPUT-PRESENT, which answers a lost frame instead of
+signalling one (D84)."
   (let ((scanout (vt-output-scanout output)))
     (unless scanout
       (error "this output is disabled: there is nothing to present on"))
     (drm:drm-scanout-present-next scanout :timeout-ms timeout-ms)))
+
+(defun vt-output-present (output &key (timeout-ms 1000))
+  "Present the frame drawn into OUTPUT's next buffer: its event, or :LOST.
+
+A frame is *lost*, and not an error, when the card stopped being ours between
+drawing it and showing it.  A VT switch takes DRM master in the kernel before the
+seat's disable callback arrives, so in that window a flip's commit answers EACCES,
+and a flip that was already queued never has its completion delivered.  Either way
+the frame will not be shown, neither is a fault in this compositor, and a session that
+died on one would be a session a person could not switch away from -- which is exactly
+what happened the first time a 60 fps client was soaked on a VT (D84).
+
+Losing a frame is *visible*, and that is what keeps this from hiding a stall: the
+output counts it (`lost=' in the statistics line), the frame log says `flip=lost',
+and `sequence - flips' grows for a lost frame exactly as it does for a flip the
+display never retired.  A run that loses frames is a run with something to explain.
+
+What the pixels are worth afterwards is its own answer: the display is showing the
+frame before this one, so the buffer this frame went into holds pixels nobody saw and
+the history becomes a guess -- forgotten, and the next frame paints whole and is
+presented (FORGET-VT-SCREEN-CONTENTS).  Anything else the kernel refuses is still
+signalled: a commit refused for a reason that is not `not master' is a bug somebody
+has to see."
+  (handler-case (present-vt-output output :timeout-ms timeout-ms)
+    (drm:drm-error (condition)
+      (if (or (drm:drm-error-not-master-p condition)
+              ;; The commit was accepted and its completion never came: the card was
+              ;; taken away between the two, and nothing will ever retire that flip.
+              (eq :await-flip (drm:drm-error-operation condition)))
+          (progn (incf (vt-output-lost-frames output))
+                 (forget-vt-screen-contents output)
+                 :lost)
+          (error condition)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; The pointer on the cursor plane (D83)
@@ -971,7 +1033,13 @@ that as PX would make a repair look like the flash it was meant to prevent.
 CURSOR is :PLANE when the pointer was left to the cursor plane rather than painted
 into this frame (D83): a screen whose pointer is composited and a screen whose pointer
 is not are two different sets of pixel costs, and a run of `cursor=plane' frames with
-`px=empty' is what a working hardware pointer looks like in a log."
+`px=empty' is what a working hardware pointer looks like in a log.
+
+FLIP is :LOST for a frame that was drawn and never reached the screen because the card
+stopped being ours between the two -- a VT switch, in practice (D84).  It is not false:
+a frame with nothing to show is not presented, and a frame that was presented and then
+taken away was presented.  The distinction is the whole of what a lost frame costs,
+and `flip=lost' is what a screen that vanished mid-frame looks like in a log."
   (concatenate
    'string
    (format nil "vt-frame f=~D seq=~D buf=~D front=~D->~D dmg=~A chg=~A cli=~A req=~A"
@@ -996,12 +1064,14 @@ is not are two different sets of pixel costs, and a run of `cursor=plane' frames
     (if copy
         (format nil " cpy=~D/~D" (or copy-area 0) (or copy-rectangles 0))
         " cpy=empty"))
-   (if (null flip)
-       " flip=none"
-       (format nil " flip=ud=~@[~D~]/~@[~D~] kseq=~@[~D~] draw=~,1Fms wait=~,1Fms ~
+   (if (eq flip :lost)
+       " flip=lost"
+       (if (null flip)
+           " flip=none"
+           (format nil " flip=ud=~@[~D~]/~@[~D~] kseq=~@[~D~] draw=~,1Fms wait=~,1Fms ~
 gap=~,1Fms"
-               user-data expected-user-data kernel-sequence
-               (or draw-ms 0.0) (or wait-ms 0.0) (or gap-ms -1.0)))
+                   user-data expected-user-data kernel-sequence
+                   (or draw-ms 0.0) (or wait-ms 0.0) (or gap-ms -1.0))))
    (if (eq cursor :plane)
        " cursor=plane"
        " cursor=frame")))
@@ -1096,7 +1166,7 @@ the answer is NIL and the debt is painted, which is slower and always correct."
                       ;; the memory before the flip (D71).  A no-op for pixman.
                       (render:flush-target target)
                       (let ((started (ffi:monotonic-seconds)))
-                        (setf event (present-vt-output output)
+                        (setf event (vt-output-present output)
                               wait-ms (* 1000 (- (ffi:monotonic-seconds) started)))
                         ;; The gap is measured from the previous flip's *queue*, so
                         ;; it is the frame period and not the period plus a wait
@@ -1147,12 +1217,13 @@ the answer is NIL and the debt is painted, which is slower and always correct."
                         :cursor (headless:compositor-cursor-plane-p compositor)
                         :draw-ms (headless:compositor-draw-ms compositor)
                         :required (vt-output-current-required output)
-                        :flip present-p
-                        :kernel-sequence (and event (getf event :sequence))
-                        :user-data (and event (getf event :user-data))
+                        :flip (if (eq event :lost) :lost present-p)
+                        :kernel-sequence (and (consp event) (getf event :sequence))
+                        :user-data (and (consp event) (getf event :user-data))
                         :expected-user-data
-                        (and event (drm:drm-device-flips
-                                    (drm:drm-scanout-device scanout)))
+                        (and (consp event)
+                             (drm:drm-device-flips
+                              (drm:drm-scanout-device scanout)))
                         :wait-ms wait-ms
                         :gap-ms gap-ms))))))))))))
           ;; The third hook: what of the debt this frame is not going to paint is copied

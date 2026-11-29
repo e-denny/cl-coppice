@@ -101,6 +101,11 @@ name one of them: an id that is not there is memory a dead process freed (D83)."
    (master-error :initarg :master-error :initform nil :accessor recording-master-error)
    (events :initarg :events :initform '() :accessor recording-events)
    (flip-error :initarg :flip-error :initform nil :accessor recording-flip-error)
+   ;; The errno a refused flip carries.  EINVAL is a request the kernel could not
+   ;; parse and EACCES is this descriptor not being the master -- two different
+   ;; answers, and the difference is what D84 is about.
+   (flip-error-errno :initarg :flip-error-errno :initform 22
+                     :accessor recording-flip-error-errno)
    (fail-add-on :initarg :fail-add-on :initform nil :accessor recording-fail-add-on)
    (program-error :initarg :program-error :initform nil :accessor recording-program-error)
    (add-count :initform 0 :accessor recording-add-count)
@@ -163,7 +168,8 @@ the recorded ones."
   (push (list :flip crtc-id framebuffer-id user-data) (recording-calls device))
   (when (recording-flip-error device)
     (error 'drm:drm-error :operation :queue-page-flip
-                          :errno 22 :path (drm:drm-device-path device)))
+                          :errno (recording-flip-error-errno device)
+                          :path (drm:drm-device-path device)))
   (values))
 
 (defmethod drm:drm-read-events ((device recording-screen-device) &key timeout-ms)
@@ -1970,3 +1976,121 @@ check that a frame drawn into one buffer was not flipped over another."
         (declare (ignore presented))
         (ok (= #xFFFF00FF pixel)
             (format nil "the hole shows the background, not the window (~8,'0X)" pixel))))))
+
+;;; ---------------------------------------------------------------------------
+;;; The card can be taken away between the draw and the flip (D84)
+;;; ---------------------------------------------------------------------------
+;;
+;; A VT switch drops DRM master *in the kernel*, and logind's pause reaches this
+;; process afterwards -- so there is a window, milliseconds wide, in which the screen
+;; is somebody else's and the compositor has not been told.  The first soak that ran
+;; with a 60 fps client on a VT died there, four seconds in: a flip answered EACCES,
+;; the error reached main, and the process exited 2 without giving the screen back
+;; (measured 2026-11-29, card1 at 3840x2160, and the desktop's own log shows it taking
+;; the card again in the same second).  These tests pin both ends of that window.
+
+(deftest permission-denied-on-a-commit-means-the-card-is-not-ours
+  (let ((refused (make-condition 'drm:drm-error :operation :mode-atomic-commit
+                                 :errno ffi:+eacces+))
+        (malformed (make-condition 'drm:drm-error :operation :mode-atomic-commit
+                                   :errno 22)))
+    (ok (drm:drm-error-not-master-p refused)
+        "EACCES on a commit is this descriptor not being DRM master")
+    (ok (not (drm:drm-error-not-master-p malformed))
+        "EINVAL is a request the kernel could not parse, which is a different answer")
+    (ok (not (drm:drm-error-not-master-p (make-condition 'simple-error)))
+        "and a condition that is not a DRM-ERROR is not this answer at all")))
+
+(deftest a-flip-the-card-was-taken-away-from-is-a-lost-frame
+  (with-vt-frames (output compositor :width 200 :height 150)
+    (let* ((device (vt:vt-output-device output))
+           (scanout (vt:vt-output-scanout output))
+           (log (make-string-output-stream)))
+      (vt:install-vt-frame-hooks compositor output :frame-log log)
+      (setf (recording-flip-error device) t
+            (recording-flip-error-errno device) ffi:+eacces+)
+      (cf:render-frame compositor)
+      (ok (= 1 (vt:vt-output-lost-frames output))
+          "the frame was drawn, could not be shown, and the session is alive")
+      (ok (zerop (drm:drm-scanout-frames scanout))
+          "the scanout does not claim a flip the display never got")
+      (ok (search "flip=lost" (get-output-stream-string log))
+          "and the frame log says so, rather than saying nothing happened")
+      (setf (recording-flip-error device) nil)
+      (cf:render-frame compositor)
+      (ok (= 1 (drm:drm-scanout-frames scanout))
+          "the next frame flips, because the screen is ours again")
+      (ok (= 1 (vt:vt-output-lost-frames output))
+          "and one lost frame stays one lost frame"))))
+
+(deftest a-flip-the-display-never-retired-is-lost-not-fatal
+  ;; The other half of the same window: the commit was accepted and the card was taken
+  ;; before the completion arrived, so nothing will ever retire that flip.  A wait that
+  ;; times out is not a card refusing the request, and `sequence - flips' is what a
+  ;; reader of the statistics line still sees it as.
+  (let* ((session (make-seat))
+         (output (vt:open-vt-output session :path "/dev/dri/card0")))
+    (unwind-protect
+         (progn
+           (setf (recording-events (vt:vt-output-device output)) '())
+           (ok (eq :lost (vt:vt-output-present output :timeout-ms 0))
+               "a flip whose completion never comes is a lost frame")
+           (ok (= 1 (vt:vt-output-lost-frames output))
+               "counted once, and not signalled"))
+      (vt:close-vt-output output))))
+
+(deftest a-flip-refused-for-another-reason-is-still-signalled
+  (let* ((session (make-seat))
+         (output (vt:open-vt-output session :path "/dev/dri/card0"))
+         (device (vt:vt-output-device output)))
+    (unwind-protect
+         (progn
+           (setf (recording-flip-error device) t
+                 (recording-flip-error-errno device) 22)
+           (ok (signals (vt:vt-output-present output) 'drm:drm-error)
+               "a commit the kernel could not parse is a bug somebody has to see")
+           (ok (zerop (vt:vt-output-lost-frames output))
+               "and it is not counted as a card that was taken away"))
+      (vt:close-vt-output output))))
+
+(deftest a-scanout-the-vt-took-away-closes-without-signalling
+  ;; The disable callback arrives after the kernel has already dropped master, so the
+  ;; restore it asks for answers EACCES.  A teardown that died there would be a screen
+  ;; given back by nobody -- which is the second half of the same crash.
+  (let* ((device (new-screen-device))
+         (scanout (drm:drm-open-scanout device)))
+    (ok (drm:drm-scanout-master-p scanout) "the scanout took the card")
+    (setf (recording-program-error device) t)     ; the VT switch, as the card tells it
+    (drm:drm-close-scanout scanout)               ; must not signal
+    (ok (not (drm:drm-scanout-open-p scanout)) "the scanout is closed")
+    (ok (= 2 (length (find-calls device :set-crtc)))
+        "the restore was attempted, and refused, rather than skipped")
+    (ok (typep (drm:drm-scanout-master-loss scanout) 'drm:drm-error)
+        "and what took the card is recorded on the scanout, as evidence")
+    (ok (not (drm:drm-device-master-p device)) "master is still given up")))
+
+(deftest a-restore-refused-on-a-card-this-session-never-held-is-still-reported
+  ;; D55's rule stands: master is best effort (wlroots carries on), so a restore
+  ;; refused on a card that never granted it is a real failure -- nothing here
+  ;; explains it.  D84 explains refusals on a screen this session *had*.
+  (let* ((device (new-screen-device :master-error t))
+         (scanout (drm:drm-open-scanout device)))
+    (ok (not (drm:drm-scanout-master-p scanout))
+        "the card refused master, and the CRTC was programmed anyway")
+    (setf (recording-program-error device) t)
+    (ok (signals (drm:drm-close-scanout scanout) 'drm:drm-error)
+        "a refusal nothing explains is still a failure")
+    (ok (null (drm:drm-scanout-master-loss scanout))
+        "and the scanout does not claim the card was taken")))
+
+(deftest a-frame-line-says-when-the-frame-was-lost
+  (let ((line (vt:format-vt-frame-line
+               :frame 9 :sequence 9 :buffer 1 :front-before 0 :front-after 0
+               :damage :full :change :full :client :full :required :full
+               :flip :lost :elapsed 4.0)))
+    (ok (search " flip=lost" line)
+        (format nil "a frame the card was taken between: ~A" line))
+    (ok (not (search "flip=none" line))
+        "a lost frame was presented, not skipped")
+    (ok (not (search "flip=ud=" line))
+        "and there is no completion for it to name")))

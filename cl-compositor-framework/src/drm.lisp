@@ -340,6 +340,23 @@ not set.  It is how a plane's `type' is read and also why it must never be writt
                           (ffi:strerror (drm-error-errno condition)))
                      (drm-error-errno condition)))))
 
+(defun drm-error-not-master-p (condition)
+  "Does CONDITION say this descriptor is not the card's DRM master?
+
+A commit, a restore or a drop answers EACCES when the kernel does not consider this
+descriptor the master, and at runtime there is one thing that takes master away from a
+running session: a VT switch.  The kernel does it *before* the seat tells userspace --
+logind's pause arrives after the switch has already happened -- so there is a window in
+which the screen is somebody else's and this process has not been told (D84).  An
+EACCES in that window is not a fault in the request; it is the state of the card.
+
+The predicate is asked of the *condition* rather than of the errno a caller reads for
+itself so that `the card left us' is one definition.  What is deliberately not
+included: EINVAL, which a drop-master answers when nobody holds the master either, and
+which a caller may only explain with other evidence (DRM-CLOSE-SCANOUT does, D84)."
+  (and (typep condition 'drm-error)
+       (eql (drm-error-errno condition) ffi:+eacces+)))
+
 (defun drm-failed (operation &key (errno nil errno-supplied-p) path)
   "Signal a DRM-ERROR.  ERRNO defaults to the current errno, read at the call.
 
@@ -2066,6 +2083,14 @@ assignment (the rest of the masks, and what happens when nothing is idle) is pha
    ;; that asked afterwards would be asking about the console's frame, not this
    ;; scanout's restore (D83).
    (restored-state :initform nil :accessor drm-scanout-restored-state)
+   ;; The condition that said the card had been taken away from under this scanout --
+   ;; a VT switch drops DRM master in the kernel first (D84).  NIL is the ordinary
+   ;; case, and a slot rather than a log line for the same reason the counters above
+   ;; are: what a teardown did about a screen it no longer owned is evidence.
+   (master-loss :initform nil :accessor drm-scanout-master-loss)
+   ;; Refusals collected while closing a scanout whose card was gone: everything the
+   ;; teardown could not do, kept rather than signalled (D84).
+   (release-refusals :initform nil :accessor drm-scanout-release-refusals)
    (last-event :initform nil :accessor drm-scanout-last-event)
    (open-p :initform t :accessor drm-scanout-open-p))
   (:documentation
@@ -2458,6 +2483,14 @@ even if an earlier one failed, and the first failure is signalled afterwards: a
 restore that fails must not also leak the buffers, and a buffer that will not go
 away must not leave the card taken.
 
+The one exception is a card that was taken away while this scanout held it -- a VT
+switch, which the kernel does *before* the seat's disable callback arrives (D84).
+Then the restore and the drop answer `not master', and there is nothing here to put
+back: the screen is already somebody else's and the kernel frees what the descriptor
+held.  Those refusals are recorded on the scanout (DRM-SCANOUT-MASTER-LOSS and
+DRM-SCANOUT-RELEASE-REFUSALS) rather than signalled, because a teardown that died on
+the switch would be a session a person could not switch away from.
+
 Idempotent: a second call does nothing."
   (when (drm-scanout-open-p scanout)
     (setf (drm-scanout-open-p scanout) nil)
@@ -2465,7 +2498,18 @@ Idempotent: a second call does nothing."
           (failures '()))
       (flet ((attempt (thunk)
                (handler-case (funcall thunk)
-                 (error (condition) (push condition failures)))))
+                 (error (condition)
+                   ;; A refusal that means "this descriptor is not the master any more'
+                   ;; is a VT switch having taken the card back, and there is nothing
+                   ;; this teardown could put back: the screen is already somebody
+                   ;; else's, and the console programs it for itself.  Recorded, not
+                   ;; signalled -- and recorded rather than skipped, because a restore
+                   ;; that did not happen is a fact about the screen (D84).
+                   (if (and (drm-scanout-master-p scanout)
+                            (null (drm-scanout-master-loss scanout))
+                            (drm-error-not-master-p condition))
+                       (setf (drm-scanout-master-loss scanout) condition)
+                       (push condition failures))))))
         ;; Attempted even when the scanout is not master: if the CRTC was
         ;; programmed, the state has to go back, and a refusal is reported rather
         ;; than skipped.  Master itself is dropped only when it was taken.
@@ -2487,10 +2531,24 @@ Idempotent: a second call does nothing."
         (loop for buffer across (drm-scanout-buffers scanout)
               do (attempt (lambda () (drm-destroy-dumb device buffer))))
         (when (drm-scanout-master-p scanout)
-          (attempt (lambda () (drm-drop-master device)))
+          (attempt (lambda ()
+                     (handler-case (drm-drop-master device)
+                       (drm-error (condition)
+                         ;; Dropping a master nobody holds answers EINVAL, and after
+                         ;; the restore above has said the card is gone that is the
+                         ;; same fact rather than a second failure (D84).
+                         (unless (drm-scanout-master-loss scanout)
+                           (error condition))))))
           (setf (drm-scanout-master-p scanout) nil)))
+      ;; Once the kernel has taken master away there is nothing left in this teardown
+      ;; that is ours to insist on: the CRTC and the framebuffers belong to whoever
+      ;; has the screen now, and the kernel frees what the descriptor holds.  The
+      ;; refusals are kept on the scanout so the teardown of a screen somebody else
+      ;; took is still evidence, and are not signalled (D84).
       (when failures
-        (error (first (last failures))))))
+        (if (drm-scanout-master-loss scanout)
+            (setf (drm-scanout-release-refusals scanout) (nreverse failures))
+            (error (first (last failures)))))))
   (values))
 
 ;;; ---------------------------------------------------------------------------

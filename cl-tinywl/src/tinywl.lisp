@@ -856,16 +856,22 @@ not a leak -- but only allocation and collection time can say so (D63's item 4).
   #-sbcl nil)
 
 (defun format-stats (&key uptime rss fds frames partial flips sequence hotplugs resumes
-                           consed gc)
+                           switches lost consed gc)
   "One line of numbers; the VT-only fields are omitted when the session has no output.
 
 Pure, so its shape is a test: a soak's log is read by eye and by grep, and a field that
-silently disappears is a measurement that looks like a regression."
+silently disappears is a measurement that looks like a regression.
+
+SWITCHES is how many times the seat took the screen away, and LOST is how many frames
+were drawn and never shown because the card was not ours any more (D84) -- so a soak's
+log says whether its own run was uninterrupted instead of leaving that to be inferred
+from a frame rate, and a screen that vanished mid-frame is a number and not a guess."
   (concatenate 'string
                (format nil "tinywl: stats uptime=~Ds rss=~DkB fds=~D frames=~D partial=~D"
                        uptime rss fds frames partial)
                (if flips (format nil " flips=~D sequence=~D" flips sequence) "")
                (if hotplugs (format nil " cables=~D resumes=~D" hotplugs resumes) "")
+               (if switches (format nil " switches=~D lost=~D" switches lost) "")
                (if consed (format nil " consed=~DMB gctime=~,1Fs" consed gc) "")))
 
 (defun stats-line (session)
@@ -883,6 +889,8 @@ silently disappears is a measurement that looks like a regression."
      :sequence (and output (vt:vt-output-frame-sequence output))
      :hotplugs (and output (vt:vt-output-hotplug-count output))
      :resumes (and output (vt:vt-output-resume-count output))
+     :switches (and output (vt:vt-output-disable-count output))
+     :lost (and output (vt:vt-output-lost-frames output))
      :consed (self-consed-mb)
      :gc (self-gc-seconds))))
 

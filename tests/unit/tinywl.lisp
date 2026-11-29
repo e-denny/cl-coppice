@@ -508,16 +508,21 @@ connection would make this a gate rather than a test."
 (deftest a-stats-line-is-one-line-of-numbers
   (let ((line (tinywl::format-stats :uptime 60 :rss 12345 :fds 40 :frames 700
                                     :partial 690 :flips 700 :sequence 700
-                                    :hotplugs 1 :resumes 2 :consed 4096 :gc 3.25)))
+                                    :hotplugs 1 :resumes 2 :switches 0 :lost 0
+                                    :consed 4096 :gc 3.25)))
     (ok (search "uptime=60s" line) "uptime in seconds")
     (ok (search "rss=12345kB" line) "RSS in kilobytes")
     (ok (search "fds=40" line) "the descriptor count")
     (ok (search "frames=700 partial=690" line) "frames, and how many were partial")
     (ok (search "flips=700" line) "flips, when there is a VT output")
     (ok (search "cables=1 resumes=2" line) "and the two counters a soak watches")
+    (ok (search "switches=0 lost=0" line)
+        "a run that neither lost the screen nor any frames says so in numbers (D84)")
     (ok (and (search "consed=4096MB" line) (search "gctime=" line))
         "allocation and collector time, so RSS can be told apart from a leak"))
-  (let ((line (tinywl::format-stats :uptime 5 :rss 1 :fds 2 :frames 3 :partial 0)))
+  (let ((line (tinywl::format-stats :uptime 5 :rss 1 :fds 2 :frames 3 :partial 0
+                                    :switches 2 :lost 5)))
+    (ok (search "switches=2 lost=5" line) "a run the seat interrupted says so too")
     (ok (not (search "flips" line))
         "no VT output means no flip count, rather than a zero that reads like a stop")))
 

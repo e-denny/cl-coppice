@@ -528,6 +528,14 @@ item is a measurement, and a measurement needs the numbers in the log rather tha
 impression. A 38-minute partial run on 2026-11-27 (136,830 frames, constant descriptor count,
 136,826 partial frames, no stalls) is the first half of that evidence; the eight hours are
 still owed.
+The soak's own first attempt (2026-11-29) then found a defect before the hours were spent: four
+seconds in, the VT was switched away and `cl-tinywl` died with exit 2, because a VT switch drops
+DRM master in the kernel before logind's pause reaches the process and every frame issued in
+between was refused EACCES straight out of `main`. **D84** made a frame the card is taken away
+from a *lost* frame -- counted, visible as `lost=`, and the next frame painted whole -- and made
+the teardown of a screen somebody else took record its refusals rather than signal them. That
+is exit-gate item 2 made true for a compositor that is actually drawing, which is the only kind
+a soak can measure.
 
 ### Phase 5 — GPU acceleration, only where it earns its place (5-8 weeks)
 

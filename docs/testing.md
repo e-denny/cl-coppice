@@ -1234,7 +1234,14 @@ Preconditions the automated clauses cannot arrange for themselves:
       down the middle and is the design). The animated demo is **not** this test:
       its band sweeps once a second with a sawtooth, so a full-height bar at the left edge once
       a second is the animation and not a fault
-- [ ] VT switch away and back ×20
+- [ ] VT switch away and back ×20. **The switch *away* is not the same test as the pair:** the
+      first soak attempt (2026-11-29) died four seconds in because a frame was in flight when
+      the VT was switched away -- the kernel drops DRM master before logind's pause arrives, so
+      the flip answered EACCES and the process exited 2 without giving the screen back. That is
+      D84, fixed in `vt-output-present` (a lost frame is a lost frame, counted as `lost=`) and in
+      `drm-close-scanout` (a teardown of a screen somebody already took records its refusals). A
+      walk here should switch away **while a client animates** and read `switches=`/`lost=` back
+      out of the statistics line, not just switch back and look at the screen
 - [x] unplug/replug output, with windows on it (D62). **Walked 2026-11-27**: the cable was
       pulled and replaced several times during one `cl-tinywl --drm` session and the desktop came
       back up each time, windows intact. The screen is given back when the cable goes (the CRTC's
