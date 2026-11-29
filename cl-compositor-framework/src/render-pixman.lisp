@@ -262,16 +262,25 @@ A second call is a no-op."
   nil)
 
 (defmethod target-octets-copy ((target pixman-target))
-  "The target's pixels as a Lisp octet vector, copied out of the mapping.
+  "The target's pixels as a Lisp octet vector, row by row and *packed*.
 
 For screenshots and tests.  The render path never calls this: it draws through
-pixman straight into the memory POINTER names."
-  (let* ((length (* (target-stride target) (target-height target)))
-         (octets (make-array length :element-type '(unsigned-byte 8)))
+pixman straight into the memory POINTER names.
+
+The rows are copied one at a time through the target's stride, because a scanout
+buffer's pitch is the driver's (D58) and a caller that writes WIDTH x HEIGHT out of a
+stride x HEIGHT copy gets a picture sheared by the padding -- four pixels a row for the
+sixteen bytes a padded pitch adds here.  The length is WIDTH * 4 * HEIGHT either way,
+which is what a PNG encoder and a pixel comparison both expect."
+  (let* ((row-bytes (* (target-width target) 4))
+         (stride (target-stride target))
+         (height (target-height target))
+         (octets (make-array (* row-bytes height) :element-type '(unsigned-byte 8)))
          (pointer (target-pointer target)))
-    (dotimes (index length octets)
-      (setf (aref octets index)
-            (cffi:mem-aref pointer :unsigned-char index)))))
+    (dotimes (row height octets)
+      (dotimes (index row-bytes)
+        (setf (aref octets (+ (* row row-bytes) index))
+              (cffi:mem-aref pointer :unsigned-char (+ (* row stride) index)))))))
 
 (cffi:defcfun ("pixman_image_set_clip_region32" %set-clip-region) :int
   (image :pointer) (region :pointer))

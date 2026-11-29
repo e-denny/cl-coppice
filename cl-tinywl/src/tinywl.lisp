@@ -522,6 +522,13 @@ make the parity script meaningless."
    ;; The stream a VT session writes one line per frame to, or NIL (TINYWL_FRAME_LOG).
    ;; It belongs to the session so that stopping closes it.
    (frame-log :initarg :frame-log :initform nil :reader session-frame-log)
+   ;; A frame, written as a PNG once (TINYWL_SCREENSHOT): the only way to see what a
+   ;; run on a VT actually put on the glass, because a bench with no X and no other
+   ;; compositor has nothing to take a screenshot with.
+   (screenshot :initarg :screenshot :initform nil :reader session-screenshot)
+   (screenshot-frame :initarg :screenshot-frame :initform 60
+                     :reader session-screenshot-frame)
+   (screenshot-taken-p :initform nil :accessor session-screenshot-taken-p)
    (started-at :initarg :started-at :initform 0 :reader session-started-at))
   (:documentation
    "A running tinywl: its compositor, and the backend behind it -- nested, or a VT."))
@@ -573,6 +580,8 @@ layout size it asked for (D49)."
        (when launch (launch tinywl :command launch))
        (make-instance 'session :mode :headless :compositor tinywl
                                :stats-interval stats-interval
+                               :screenshot (screenshot-path-from-environment)
+                               :screenshot-frame (screenshot-frame-from-environment)
                                :started-at (get-internal-real-time))))
     (:nested
      (let* ((parent (parent-socket-path (or parent-path (uiop:getenv "WAYLAND_DISPLAY"))))
@@ -703,6 +712,8 @@ needs a seat that is usable now, which is what dispatch inside OPEN-SESSION is f
                                   :vt-output output :seat seat :input input
                                   :frame-log frame-log
                                   :stats-interval stats-interval
+                                  :screenshot (screenshot-path-from-environment)
+                                  :screenshot-frame (screenshot-frame-from-environment)
                                   :started-at (get-internal-real-time)))
       (error (condition)
         ;; A half-started VT session holds the screen: give it back before the error
@@ -820,6 +831,38 @@ process's error stream, which is where a redirected run's log already goes."
                        :if-does-not-exist :create)
            (error (condition)
              (error "TINYWL_FRAME_LOG=~A cannot be written (~A)" named condition)))))))
+
+(defun screenshot-path-from-environment ()
+  "The path TINYWL_SCREENSHOT names, or NIL (the default: no photograph)."
+  (let ((named (uiop:getenv "TINYWL_SCREENSHOT")))
+    (and named (plusp (length named)) named)))
+
+(defun screenshot-frame-from-environment ()
+  "Which frame TINYWL_SCREENSHOT_FRAME asks for; 60 unless it says otherwise.
+
+Sixty is a second at 60 Hz: late enough that the first full repaint and the client's
+first commit are in it, early enough that a run does not have to live long to have a
+picture."
+  (or (ignore-errors (parse-integer (uiop:getenv "TINYWL_SCREENSHOT_FRAME")))
+      60))
+
+(defun take-screenshot (session)
+  "Write the session's frame as a PNG when its frame has come; does nothing otherwise."
+  (let ((path (session-screenshot session)))
+    (when (and path
+               (not (session-screenshot-taken-p session))
+               (>= (cf:compositor-frame-count (session-compositor session))
+                   (session-screenshot-frame session)))
+      (setf (session-screenshot-taken-p session) t)
+      (handler-case
+          (progn
+            (cf:write-frame-png (session-compositor session) path)
+            (srv:log-message :info "tinywl: wrote ~A (frame ~D)"
+                             path (cf:compositor-frame-count
+                                   (session-compositor session))))
+        (error (condition)
+          (srv:log-message :warn "tinywl: TINYWL_SCREENSHOT=~A failed: ~A"
+                           path condition))))))
 
 (defun close-frame-log (session)
   "Close the frame log if this session opened one; returns nothing."
@@ -992,6 +1035,7 @@ own loop; `run' is the loop for a session on its own."
        (srv:run-once (cf:compositor-display (session-compositor session))
                      :timeout timeout))))
   (pump-stats session)
+  (take-screenshot session)
   session)
 
 (defun run (session &key (timeout 0.05))

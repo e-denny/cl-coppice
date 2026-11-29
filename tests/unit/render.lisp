@@ -1005,3 +1005,44 @@ tests can read."
                  :colour #xFF0000FF :opaque '((0 0 20 40)))))
     (ok (equal '((20 10 10 20)) (damage-of (list lower upper) (list lower upper)))
         "the visible half is the change: x 20..30 of the 10..30 animation")))
+
+;;; ---------------------------------------------------------------------------
+;;; A screenshot of a padded target is a picture, not a shear (D87)
+;;; ---------------------------------------------------------------------------
+;;
+;; A scanout buffer's pitch is the driver's (D58), and TARGET-OCTETS-COPY used to
+;; return stride x height bytes, which the PNG writer then read as packed rows -- a
+;; picture sheared by the padding, four pixels a row for the sixteen bytes the fake
+;; card pads with.  Nothing on this machine's card pads at 3840x2160, which is exactly
+;; why a diagnostic that only works on packed memory is worth a test.
+
+(deftest a-padded-targets-octets-are-packed-rows
+  (let* ((width 4)
+         (height 3)
+         (stride (+ (* width 4) 16))          ; the fake card's padding, in bytes
+         (size (* stride height))
+         (memory (cffi:foreign-alloc :unsigned-char :count size)))
+    (unwind-protect
+         (let ((target (render:make-target-over-pointer memory width height :stride stride)))
+           (unwind-protect
+                (progn
+                  ;; One recognisable value per pixel: (row * 10 + column).
+                  (dotimes (row height)
+                    (dotimes (column width)
+                      (setf (render:target-pixel target column row)
+                            (+ (* row 10) column))))
+                  (let ((octets (render:target-octets-copy target)))
+                    (ok (= (* width 4 height) (length octets))
+                        "width * 4 * height bytes: the padding is not part of the picture")
+                    (flet ((pixel (column row)
+                             (let ((at (* 4 (+ (* row width) column))))
+                               (logior (aref octets at) (ash (aref octets (+ at 1)) 8)
+                                       (ash (aref octets (+ at 2)) 16)
+                                       (ash (aref octets (+ at 3)) 24)))))
+                      (ok (loop for row below height
+                                always (loop for column below width
+                                             always (= (+ (* row 10) column)
+                                                       (pixel column row))))
+                          "and every pixel is where it was drawn, not shifted by the pitch"))))
+             (render:destroy-target target)))
+      (cffi:foreign-free memory))))

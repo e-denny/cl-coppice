@@ -663,3 +663,49 @@ connection would make this a gate rather than a test."
                         (format nil "and our own runtime directory (~S)" seen))))
              (tinywl:stop session)))
       (ignore-errors (uiop:delete-directory-tree (pathname directory) :validate t)))))
+
+;;; ---------------------------------------------------------------------------
+;;; A hardware run can photograph itself (D87)
+;;; ---------------------------------------------------------------------------
+;;
+;; A VT has no X and no other compositor, so "what is actually on the glass" could
+;; only be described until now.  TINYWL_SCREENSHOT names a path and the session writes
+;; one PNG once its frame count passes TINYWL_SCREENSHOT_FRAME.
+
+(defmacro with-screenshot-variable ((value) &body body)
+  `(let ((old (uiop:getenv "TINYWL_SCREENSHOT")))
+     (setf (uiop:getenv "TINYWL_SCREENSHOT") (or ,value ""))
+     (unwind-protect (locally ,@body)
+       (setf (uiop:getenv "TINYWL_SCREENSHOT") (or old "")))))
+
+(deftest no-screenshot-variable-means-no-photograph
+  (with-screenshot-variable (nil)
+    (ok (null (tinywl::screenshot-path-from-environment)))
+    (ok (= 60 (tinywl::screenshot-frame-from-environment))
+        "and the frame to take is a second in at 60 Hz")))
+
+(deftest a-screenshot-variable-names-a-file-and-a-frame
+  (with-screenshot-variable ("/tmp/tinywl-shot.png")
+    (ok (string= "/tmp/tinywl-shot.png" (tinywl::screenshot-path-from-environment)))))
+
+(deftest a-headless-session-photographs-itself-once
+  (with-tinywl (tinywl)
+    (let* ((path (format nil "/tmp/cl-wayland-shot-test-~D.png" (get-universal-time)))
+           (session (make-instance 'tinywl::session
+                                   :mode :headless :compositor tinywl
+                                   :screenshot path :screenshot-frame 1
+                                   :started-at (get-internal-real-time))))
+      (unwind-protect
+           (progn
+             (cf:render-frame tinywl)
+             (tinywl::take-screenshot session)
+             (ok (probe-file path) "the frame is on disk")
+             (ok (plusp (with-open-file (stream path :element-type '(unsigned-byte 8))
+                          (file-length stream)))
+                 "and it is not empty")
+             (let ((written (file-write-date path)))
+               (cf:render-frame tinywl)
+               (tinywl::take-screenshot session)
+               (ok (= written (file-write-date path))
+                   "a second cycle does not write a second photograph")))
+        (ignore-errors (delete-file path))))))
