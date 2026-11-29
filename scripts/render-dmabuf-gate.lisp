@@ -270,6 +270,17 @@ the first time it is seen."
                   name
                   (format nil "error code ~A (expected ~D)" seen code))))
 
+(defun frame-nonblack (frame)
+  "How many pixels of FRAME are not (nearly) black: is the client drawn at all?"
+  (loop for index below (length frame) by 4
+        for word = (logior (aref frame index)
+                           (ash (aref frame (1+ index)) 8)
+                           (ash (aref frame (+ index 2)) 16)
+                           (ash (aref frame (+ index 3)) 24))
+        count (or (> (ldb (byte 8 16) word) 40)
+                  (> (ldb (byte 8 8) word) 40)
+                  (> (ldb (byte 8 0) word) 40))))
+
 (defun find-executable (name)
   "NAME on PATH, as a namestring, or NIL.  The gate may not run it."
   (let ((path (uiop:getenv "PATH")))
@@ -311,22 +322,24 @@ installed: it is weston's, not ours."
                  (record-check (typep buffer 'cf.render:dmabuf-buffer)
                                "weston-simple-dmabuf-egl's buffer is a dma-buf, not shm"
                                (format nil "~A" (and buffer (type-of buffer))))
-                 (let ((red 0) (blue 0) (nonblack 0))
-                   (loop for index below (length *frame*) by 4
-                         for word = (logior (aref *frame* index)
-                                            (ash (aref *frame* (1+ index)) 8)
-                                            (ash (aref *frame* (+ index 2)) 16)
-                                            (ash (aref *frame* (+ index 3)) 24))
-                         for r = (ldb (byte 8 16) word)
-                         for g = (ldb (byte 8 8) word)
-                         for b = (ldb (byte 8 0) word)
-                         do (when (and (> r 150) (< g 80) (< b 80)) (incf red))
-                            (when (and (> b 150) (< r 80) (< g 80)) (incf blue))
-                            (when (or (> r 40) (> g 40) (> b 40)) (incf nonblack)))
-                   (record-check (and (plusp red) (plusp blue))
-                                 "and its own colours are on screen (red and blue)"
-                                 (format nil "red ~D, blue ~D, non-black ~D"
-                                         red blue nonblack)))))
+                 (record-check (plusp (frame-nonblack *frame*))
+                               "and its window is on screen"
+                               (format nil "~D non-black pixels" (frame-nonblack *frame*)))
+                 ;; Its own content is a square that moves across the window, so the
+                 ;; *second* frame is the honest test that what is on screen is the
+                 ;; client's live pixels rather than a stale copy -- and unlike a count
+                 ;; of saturated colours it does not depend on where the square happened
+                 ;; to be (a colour count of the gradient at one instant was 0 red on a
+                 ;; run that was otherwise fine).
+                 (let ((first *frame*))
+                   (setf *captured* nil
+                         *frame* nil)
+                   (unless (pump (lambda () *captured*) :seconds 10)
+                     (error "weston-simple-dmabuf-egl stopped presenting"))
+                   (record-check (not (equalp first *frame*))
+                                 "and the next frame differs: its animation is live"
+                                 (format nil "~D non-black pixels again"
+                                         (frame-nonblack *frame*))))))
           (when (sb-ext:process-alive-p process)
             (sb-ext:process-kill process 15)))))))
 

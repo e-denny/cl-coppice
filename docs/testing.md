@@ -61,7 +61,7 @@ The scripts go through `wayland.test.runner`, which names the twenty suites inst
 Rove find them from the system. Rove's lookup maps each fasl back to its source, which only
 holds when the fasl is in ASDF's user cache; a build with a different output translation (a
 cold-cache check, a packager) would otherwise run zero suites and report success. The runner
-also fails when a named suite is missing or empty, so "green" always means 528 tests ran.
+also fails when a named suite is missing or empty, so "green" always means 530 tests ran.
 
 `wayland.test.data-device` is the newest suite and the reason it exists is worth a sentence:
 GDK binds `wl_seat` only after it has seen `wl_compositor` **and** `wl_data_device_manager`
@@ -820,7 +820,7 @@ Phase 5's fourth piece adds the twenty-ninth:
     (pitch 256), writes four quadrants into it — red top-left, blue top-right, white
     bottom-left, green bottom-right — exports it with `drmPrimeHandleToFD`, and describes
     plane 0 through `zwp_linux_dmabuf_v1`: `create_params`, `add` (the descriptor goes as
-    `SCM_RIGHTS`), then `create_immed` or `create`.  **Twenty-nine checks**: a pixman
+    `SCM_RIGHTS`), then `create_immed` or `create`.  **Thirty checks**: a pixman
     compositor offers no such global (and still offers `wl_shm`); a GPU one offers it at
     **version 3** with seven filtered formats and `XR24` + `LINEAR` among them; the
     `create_immed` frame is **identical to the reference renderer's frame, 120,000 bytes
@@ -838,13 +838,16 @@ Phase 5's fourth piece adds the twenty-ninth:
     answers a refused import with a failed `wl_buffer` plus a `failed` event.  The fifth
     case is a **real third-party client**: `weston-simple-dmabuf-egl` is started as a child
     against the same compositor, and the gate insists that the surface's current buffer is
-    a `DMABUF-BUFFER` and that the client's own red and blue are in the captured frame.  It
+    a `DMABUF-BUFFER`, that its window is on screen, and that the next frame differs (it
+    animates a square).  It
     is skipped, not failed, when the binary is not installed — it is weston's, not ours —
     and it is the case that found D78: weston adds one plane per plane GBM reports, and an
     AMD tiled XRGB8888 buffer has two (colour and compression metadata).  Requiring the
     fourcc's component count disconnected it; accepting the allocator's planes, and
-    importing every one of them, draws it (measured: red 874 px, blue 854 px, 12,240
-    non-black pixels).  A machine with no card or no usable EGL answers **77** and the
+    importing every one of them, draws it (the run that found D78 measured red 874 px, blue
+    854 px, 12,240 non-black pixels).  The animation check replaced a count of saturated
+    colours, which was 0 on one run only because the gradient square sat where the visible
+    200x150 corner did not include it.  A machine with no card or no usable EGL answers **77** and the
     clause skips.
     The client and the compositor share one image but not one reactor: the gate pumps both
     sockets each turn and photographs the frame the first time the client's surface is

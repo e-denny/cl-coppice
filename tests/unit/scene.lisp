@@ -1058,6 +1058,39 @@ which is a question about nodes and the numbers the configure left behind.  Retu
   (some (lambda (rect) (rect-covers-p rect x y))
         (render:region-rectangles region)))
 
+(defun surface-with-buffer (&key (width 100) (height 50))
+  "A cf-surface with a buffer of a known size, and nothing else."
+  (let ((surface (make-instance 'cf.backend.headless:cf-surface
+                                :client nil :id 11 :interface nil :version 1))
+        (buffer (make-instance 'srv:shm-buffer
+                               :pool nil :offset 0
+                               :width width :height height
+                               :stride (* 4 width) :format 0)))
+    (setf (srv:surface-current-buffer surface) buffer
+          (srv:surface-mapped-p surface) t)
+    surface))
+
+(deftest client-damage-is-clipped-to-the-surface-before-it-is-scaled
+  ;; GTK asks for a whole-surface repaint with (0, 0, INT_MAX, INT_MAX).  Scaling that
+  ;; by 2 gives 4294967294, which pixman cannot hold: it logged "Invalid rectangle
+  ;; passed" on every frame of a nautilus session until the damage was clipped to the
+  ;; surface it belongs to (D79).
+  (let* ((scene (scene:make-scene 400 400 :scale 2))
+         (surface (surface-with-buffer :width 100 :height 50))
+         (node (scene:scene-add-node scene (scene:make-buffer-node surface))))
+    (setf (srv:surface-damage-since-frame surface)
+          (list (list 0 0 #x7FFFFFFF #x7FFFFFFF)))
+    (let* ((items (scene:scene-draw-list scene))
+           (item (find node items :key #'scene:draw-item-node)))
+      (ok (equal (list (list 0 0 200 100)) (scene:draw-item-damage item))
+          "INT_MAX damage becomes the surface's own rectangle, at the output's scale"))
+    (setf (srv:surface-damage-since-frame surface)
+          (list (list -10 -10 20 20)))
+    (let* ((items (scene:scene-draw-list scene))
+           (item (find node items :key #'scene:draw-item-node)))
+      (ok (equal (list (list 0 0 20 20)) (scene:draw-item-damage item))
+          "damage that starts outside the surface keeps only the part inside it"))))
+
 (deftest the-background-region-leaves-out-what-an-opaque-item-covers
   (let* ((scene (scene:make-scene 100 100))
          (opaque (scene:scene-add-node scene (scene:make-rect-node 40 30 #xFF102030)

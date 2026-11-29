@@ -567,17 +567,32 @@ as the new one); this is the *content*: which buffer, which bitmap, which colour
   "VALUE as a device length, at least one pixel: a visible thing is never zero wide."
   (max 1 (round (* value scale))))
 
-(defun surface-local-rect-to-device (rect surface-x surface-y scale)
+(defun surface-local-rect-to-device (rect surface-x surface-y scale
+                                     &optional surface-width surface-height)
   "RECT (X Y WIDTH HEIGHT), surface-local, as a device rectangle.
 
 SURFACE-X/Y are where the surface's own origin is in device pixels, so this needs
 no origin for the node: a damage rectangle or an opaque region is relative to the
-surface, which is relative to nothing else."
+surface, which is relative to nothing else.
+
+SURFACE-WIDTH/HEIGHT, when given, clip the rectangle to the surface first, and every
+caller that has them passes them.  A client is allowed to name more pixels than it
+has -- GTK damages (0, 0, INT_MAX, INT_MAX) for a whole-surface repaint -- and scaling
+that by 2 gives 4294967294, which is not a rectangle pixman can hold: it logged
+`Invalid rectangle passed` on every frame of a nautilus session (measured, D79).
+Damage outside the surface cannot mean anything, so it is clipped here, in surface
+coordinates, before the scale can overflow."
   (destructuring-bind (x y width height) rect
-    (list (+ surface-x (scale-coordinate x scale))
-          (+ surface-y (scale-coordinate y scale))
-          (scale-length width scale)
-          (scale-length height scale))))
+    (let* ((x1 (max 0 x))
+           (y1 (max 0 y))
+           (x2 (min (+ x width) (or surface-width (+ x width))))
+           (y2 (min (+ y height) (or surface-height (+ y height))))
+           (clipped-width (max 0 (- x2 x1)))
+           (clipped-height (max 0 (- y2 y1))))
+      (list (+ surface-x (scale-coordinate x1 scale))
+            (+ surface-y (scale-coordinate y1 scale))
+            (if (plusp clipped-width) (scale-length clipped-width scale) 0)
+            (if (plusp clipped-height) (scale-length clipped-height scale) 0)))))
 
 (defun opaque-rects-from-surface (surface surface-x surface-y scale)
   "SURFACE's committed opaque region as device rectangles; NIL when it hides nothing.
@@ -592,10 +607,13 @@ benefit.  An ARGB buffer hides only what the client says it does (D48)."
             (list (list surface-x surface-y
                         (scale-length layout-width scale)
                         (scale-length layout-height scale))))
-          (let ((region (surface-opaque-region surface)))
-            (when region
-              (loop for rect in region
-                    collect (surface-local-rect-to-device rect surface-x surface-y scale))))))))
+          (multiple-value-bind (layout-width layout-height) (surface-layout-size surface)
+            (let ((region (surface-opaque-region surface)))
+              (when region
+                (loop for rect in region
+                      collect (surface-local-rect-to-device
+                               rect surface-x surface-y scale
+                               layout-width layout-height)))))))))
 
 (defun make-buffer-item (node surface scale)
   "A draw item for SURFACE drawn at NODE's position, in device pixels."
@@ -626,8 +644,12 @@ benefit.  An ARGB buffer hides only what the client says it does (D48)."
        :surface-x node-x
        :surface-y node-y
        :opaque (opaque-rects-from-surface surface node-x node-y scale)
-       :damage (loop for rect in (surface-damage-since-frame surface)
-                     collect (surface-local-rect-to-device rect node-x node-y scale))
+       :damage (multiple-value-bind (layout-width layout-height)
+                   (surface-layout-size surface)
+                 (loop for rect in (surface-damage-since-frame surface)
+                       collect (surface-local-rect-to-device
+                                rect node-x node-y scale
+                                layout-width layout-height)))
        :cursor-p nil))))
 
 (defun client-cursor-usable-p (surface)
@@ -674,8 +696,11 @@ some other size (nearest-neighbour, so it stays an arrow)."
             :height (max 1 (round (/ (* display-height scale) buffer-scale)))
             :surface-x x
             :surface-y y
-            :damage (loop for rect in (surface-damage-since-frame surface)
-                          collect (surface-local-rect-to-device rect x y scale))
+            :damage (multiple-value-bind (layout-width layout-height)
+                        (surface-layout-size surface)
+                      (loop for rect in (surface-damage-since-frame surface)
+                            collect (surface-local-rect-to-device
+                                     rect x y scale layout-width layout-height)))
             :cursor-p t))))
       ((and (scene-cursor-visible-p scene) (node-visible-p cursor))
        (%make-draw-item

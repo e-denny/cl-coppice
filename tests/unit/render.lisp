@@ -654,6 +654,24 @@ tests can read."
         (recording-target-calls target))
   t)
 
+(deftest a-rectangle-pixman-cannot-hold-is-dropped
+  ;; pixman's boxes are 32-bit signed, and `x1 > x2' is what it logs as "Invalid
+  ;; rectangle passed".  A rectangle whose far edge overflows that is not added, so
+  ;; no caller can put the library into the state nautilus's INT_MAX damage did (D79).
+  (let ((region (render:make-region)))
+    (unwind-protect
+         (progn
+           (render:region-add region 0 0 (1- (expt 2 32)) (1- (expt 2 32)))
+           (ok (render:region-empty-p region))
+           (render:region-add region 0 0 (1- (expt 2 31)) 10)
+           (ok (not (render:region-empty-p region))
+               "a rectangle that just fits is still added")
+           (render:region-clear region)
+           (render:region-intersect-rect region region 0 0 (1- (expt 2 32)) 10)
+           (ok (render:region-empty-p region)
+               "and intersecting with one that does not fit clears the result"))
+      (render:destroy-region region))))
+
 (deftest the-reference-renderer-is-what-an-unnamed-target-is-made-from
   (let ((target (render:make-target 8 4)))
     (unwind-protect

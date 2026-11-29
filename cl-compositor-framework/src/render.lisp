@@ -147,12 +147,24 @@ rectangle block that is then leaked."
   (or (null region)
       (zerop (%region-not-empty (region-pointer region)))))
 
+(defconstant +region-int-max+ (1- (expt 2 31))
+  "The largest coordinate a pixman box can hold: 32-bit signed.")
+
+(defconstant +region-int-min+ (- (expt 2 31)))
+
 (defun region-add (region x y width height)
   "Add a WIDTH x HEIGHT rectangle at X, Y to REGION; returns REGION.
 
-A degenerate rectangle adds nothing -- a client is allowed to damage zero pixels,
-and pixman would rather not be asked."
-  (when (and (plusp width) (plusp height))
+A degenerate rectangle adds nothing -- a client is allowed to damage zero pixels, and
+pixman would rather not be asked.  A rectangle pixman cannot *represent* adds nothing
+either: its boxes are 32-bit signed, and `x1 > x2' is what it logs as `Invalid
+rectangle passed'.  Callers clip to their surface or target first (D79); this is the
+one place that guarantees a bad rectangle never reaches pixman, whatever the caller."
+  (when (and (plusp width) (plusp height)
+             (<= +region-int-min+ x +region-int-max+)
+             (<= +region-int-min+ y +region-int-max+)
+             (<= (+ x width) +region-int-max+)
+             (<= (+ y height) +region-int-max+))
     (%region-union-rect-foreign (region-pointer region) (region-pointer region)
                                 x y width height))
   region)
@@ -182,8 +194,15 @@ and pixman would rather not be asked."
   into)
 
 (defun region-intersect-rect (into from x y width height)
-  "INTO := FROM intersected with a WIDTH x HEIGHT rectangle at X, Y."
-  (if (and (plusp width) (plusp height))
+  "INTO := FROM intersected with a WIDTH x HEIGHT rectangle at X, Y.
+
+The same representability rule as REGION-ADD: a rectangle pixman cannot hold clears
+the result rather than reaching it (D79)."
+  (if (and (plusp width) (plusp height)
+           (<= +region-int-min+ x +region-int-max+)
+           (<= +region-int-min+ y +region-int-max+)
+           (<= (+ x width) +region-int-max+)
+           (<= (+ y height) +region-int-max+))
       (%region-intersect-rect-foreign (region-pointer into) (region-pointer from)
                                       x y width height)
       (region-clear into))

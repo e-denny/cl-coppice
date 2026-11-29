@@ -362,7 +362,11 @@ explicitly authorized step (it maps a window on the user's desktop).
       state machine answers the XML's eight error codes, and the import is made once per
       buffer per renderer; `create` and `create_immed` both draw the client's pixels
       exactly where the reference renderer would, and `weston-simple-dmabuf-egl`'s own GBM
-      buffers are drawn too (gate clause 29, 29 checks, D78)
+      buffers are drawn too (gate clause 29, 30 checks, D78)
+- [x] a toolkit's preferred path at version 3: nautilus (GTK 4, Mesa EGL, its own GBM
+      allocation) draws through a `DMABUF-BUFFER` at buffer scale 2, confirmed on VT 2 and
+      reproduced headless (598,010 non-black pixels); its INT_MAX damage is clipped to the
+      surface before scaling (D79)
 - [ ] `linux-dmabuf` feedback objects (v4+): `main_device`, tranches and the fd-bearing
       `format_table`, plus the v6 sampling-device request — a slice of its own, because
       raising the advertised version deprecates the two events that carry the list today
