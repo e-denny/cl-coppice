@@ -1,0 +1,128 @@
+;;;; SPDX-FileCopyrightText: 2026 Edgar Denny
+;;;; SPDX-License-Identifier: GPL-3.0-or-later
+;;;;
+;;;; linux-dmabuf tests: the parts that need no GPU and no socket.
+;;;;
+;;;; The whole path -- a real dma-buf from a real card, imported and drawn -- is
+;;;; clause 29 (scripts/render-dmabuf-gate.lisp), because it needs a driver.  What is
+;;;; testable anywhere is the decision making: which formats a renderer's answer
+;;;; becomes once it is filtered to what this stack can draw, and whether a buffer is
+;;;; drawable.  Those are the two places D72 says cannot be allowed to drift, and a
+;;;; fake renderer is enough to pin them.
+
+(in-package #:cl-user)
+
+(defpackage #:wayland.test.dmabuf
+  (:use #:cl #:rove)
+  (:local-nicknames (#:render #:cf.render)
+                    (#:dmabuf #:cf.dmabuf)
+                    (#:wp #:wayland.protocol))
+  (:documentation "Tests for linux-dmabuf's format filtering and buffer drawability."))
+
+(in-package #:wayland.test.dmabuf)
+
+;;; ---------------------------------------------------------------------------
+;;; Renderers with answers we choose
+;;; ---------------------------------------------------------------------------
+
+(defparameter *driver-formats* nil
+  "What the fake renderer says the driver can import: (FOURCC MODIFIER ...).")
+
+(defclass test-renderer (render:renderer)
+  ()
+  (:documentation "A renderer whose capability answers are this file's."))
+
+(defmethod render:renderer-dmabuf-formats ((renderer test-renderer))
+  (declare (ignore renderer))
+  *driver-formats*)
+
+(defclass lame-renderer (render:renderer)
+  ()
+  (:documentation "A renderer with no import path at all -- the pixman situation."))
+
+(defun make-buffer (&key (width 64) (height 48) (fourcc #x34325258)
+                         (planes '((0 . nil))) (opaque-p t))
+  "A dmabuf-buffer resource that was never imported."
+  (make-instance 'render:dmabuf-buffer
+                 :client nil
+                 :id 5
+                 :interface (wp:resolve-interface "wl_buffer")
+                 :width width
+                 :height height
+                 :fourcc fourcc
+                 :planes (mapcar (lambda (entry)
+                                   (declare (ignore entry))
+                                   (render:make-dmabuf-plane 3 0 256 0))
+                                 planes)
+                 :opaque-p opaque-p))
+
+;;; ---------------------------------------------------------------------------
+;;; What gets advertised
+;;; ---------------------------------------------------------------------------
+
+(deftest supported-formats-are-the-intersection-with-what-we-draw
+  (let ((*driver-formats* (list (list #x34325258 0 #x20000044051BA01) ; XR24, linear+tiled
+                                (list #x3231564E 0)                  ; NV12: a texture program cannot
+                                (list #x34324152))))                 ; RA24, no modifier list
+    (let ((formats (dmabuf:supported-formats (make-instance 'test-renderer))))
+      (ok (= 2 (length formats))
+          "the driver's list minus the formats this renderer cannot draw")
+      (ok (equal (list #x34325258 #x34324152) (mapcar #'car formats))
+          "in the driver's order")
+      (ok (equal (list 0 #x20000044051BA01) (cdr (first formats)))
+          "every modifier the driver offered, untouched")
+      (ok (equal (list dmabuf:+drm-format-mod-invalid+) (cdr (second formats)))
+          "a format with no modifier is offered with MOD_INVALID, not dropped"))))
+
+(deftest a-format-with-no-importable-modifier-is-not-the-same-as-absent
+  (let ((*driver-formats* (list (list #x34325258))))
+    (let ((formats (dmabuf:supported-formats (make-instance 'test-renderer))))
+      (ok (= 1 (length formats)))
+      (ok (equal (list dmabuf:+drm-format-mod-invalid+) (cdr (first formats)))))))
+
+(deftest the-format-names-and-alpha-rule
+  (ok (equal "XR24" (dmabuf:format-name #x34325258)))
+  (ok (equal "AR24" (dmabuf:format-name #x34325241)))
+  (ok (dmabuf:format-opaque-p #x34325258) "XRGB has no usable alpha")
+  (ok (not (dmabuf:format-opaque-p #x34325241)) "ARGB is premultiplied, not opaque")
+  (ok (equal "#x3231564E" (dmabuf:format-name #x3231564E))
+      "an unknown format prints as its code, not as a crash"))
+
+(deftest a-renderer-with-no-import-path-offers-no-global
+  (let ((*driver-formats* (list (list #x34325258 0))))
+    (ok (not (null (render:renderer-dmabuf-formats (make-instance 'test-renderer))))
+        "sanity: the test renderer answers what the driver said"))
+  (ok (null (render:renderer-dmabuf-p (make-instance 'lame-renderer)))
+      "the default answer is no")
+  (ok (null (dmabuf:add-dmabuf-global nil (make-instance 'lame-renderer)))
+      "so there is no global to register (D72's first rule)"))
+
+;;; ---------------------------------------------------------------------------
+;;; Drawability
+;;; ---------------------------------------------------------------------------
+
+(deftest a-dmabuf-buffer-is-drawable-only-when-imported
+  (let ((buffer (make-buffer)))
+    (ok (= 64 (render:buffer-pixel-width buffer)))
+    (ok (= 48 (render:buffer-pixel-height buffer)))
+    (ok (render:buffer-opaque-p buffer))
+    (ok (not (render:buffer-drawable-p buffer))
+        "no import yet: there are no pixels to sample")
+    (push (cons (make-instance 'test-renderer) :an-import)
+          (render:dmabuf-buffer-imports buffer))
+    (ok (render:buffer-drawable-p buffer))
+    (setf (render:dmabuf-buffer-failed-p buffer) t)
+    (ok (not (render:buffer-drawable-p buffer))
+        "a buffer whose import was refused is not drawable, even with an entry")))
+
+(deftest a-dmabuf-buffer-answers-the-buffer-generics
+  (let ((buffer (make-buffer :fourcc #x34324152 :opaque-p nil)))
+    (ok (not (render:buffer-opaque-p buffer))
+        "ARGB: the client's alpha is what gets blended")))
+
+(deftest the-reference-renderer-refuses-a-dmabuf
+  (let ((target (render:make-target 8 8))
+        (buffer (make-buffer :width 8 :height 8)))
+    (unwind-protect
+         (ok (signals (render:composite-buffer target buffer) 'error))
+      (render:destroy-target target))))

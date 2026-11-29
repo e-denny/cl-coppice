@@ -438,6 +438,24 @@ clip region), so a window hanging off the edge loses the outside part."
       (%image-unref image))))
 
 ;;; ---------------------------------------------------------------------------
+;;; A dma-buf, which this renderer cannot draw
+;;; ---------------------------------------------------------------------------
+
+(defmethod composite-buffer ((target pixman-target) (buffer dmabuf-buffer)
+                           &key (x 0) (y 0) width height (transform 0) (filter :nearest))
+  "A client dma-buf never reaches the reference renderer, and this says so.
+
+The protocol half advertises zwp_linux_dmabuf_v1 only when the renderer can import
+(D72), so a pixman session offers no dmabuf global and no client can make such a
+buffer.  This method exists so that the impossible case names itself instead of
+failing inside a pixman call that was written for shared memory."
+  (declare (ignore x y width height transform filter))
+  (error "cf.render.pixman cannot draw a client dma-buf (~Dx~D, fourcc #x~8,'0X); ~
+this session must not advertise zwp_linux_dmabuf_v1"
+         (buffer-pixel-width buffer) (buffer-pixel-height buffer)
+         (dmabuf-buffer-fourcc buffer)))
+
+;;; ---------------------------------------------------------------------------
 ;;; Solid rectangles and images we own
 ;;; ---------------------------------------------------------------------------
 ;;

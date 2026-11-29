@@ -184,6 +184,16 @@ rather than a frame, so that is what landed:
 ;; geometry both renderers must agree about
 (defun buffer-display-size (buffer-width buffer-height transform))
 (defun transform-matrix (buffer-width buffer-height display-width display-height transform))
+
+;; what a client buffer is, whoever allocated it (D77)
+(defgeneric buffer-pixel-width (buffer))
+(defgeneric buffer-pixel-height (buffer))
+(defgeneric buffer-opaque-p (buffer))
+(defgeneric buffer-drawable-p (buffer))
+(defgeneric dmabuf-buffer-import (renderer buffer))         ; once per renderer
+(defgeneric release-dmabuf-buffer-import (renderer buffer))
+(defgeneric renderer-dmabuf-p (renderer))                   ; may this session advertise it?
+(defgeneric renderer-dmabuf-formats (renderer))             ; the driver's own answer
 ```
 
 Semantics:
@@ -224,7 +234,13 @@ Semantics:
   "the frame is in memory" true before the flip, and `target-flip-y` records whether clip
   +1 is the frame's top (a target the renderer reads back) or its bottom (a target the
   display reads).  Client `linux-dmabuf` buffers are the same import with the client's own
-  format and modifier.
+  format and modifier (D77): `cf.dmabuf` validates the params object against the XML's
+  error codes and the renderer's import is made **once**, at the request that creates the
+  buffer — an `EGLImage` plus a texture cached on the `dmabuf-buffer`, freed when the
+  buffer or the context dies.  Sampling order is the import's job rather than ours:
+  `EGL_EXT_image_dma_buf_import` defines the texture's RGBA components from the DRM
+  fourcc, so a BGR-ordered buffer and an RGB-ordered one sample as the same colour, which
+  is the one place this path cannot repeat D76's mistake.
 - **A target may be copied into another one** (D74).  `copy-target-region` takes a region
   of one target to the same place in another, as a copy rather than a composite: pixman
   composites with `SRC`, GL draws the source's texture with the clip set to the region and

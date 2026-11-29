@@ -248,6 +248,10 @@ the framework without a hook table (D7: classes, not vtables)."
                                :version 1
                                :resource-class 'srv:shm
                                :bind #'srv:send-shm-formats)
+    ;; The dma-buf path (phase 5d, D72).  A global is a promise: a pixman session
+    ;; cannot import a dma-buf, so it must not offer the interface at all, and
+    ;; ADD-DMABUF-GLOBAL answers NIL rather than registering one.
+    (dmabuf:add-dmabuf-global display renderer)
     (srv:add-global display
                                :interface "wl_output"
                                :version 4

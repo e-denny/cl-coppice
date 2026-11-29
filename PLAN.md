@@ -622,6 +622,27 @@ visible change is still re-sampled (the general answer is the per-buffer texture
 which snapshots a buffer at commit); the copy is one draw per rectangle, not a scissored
 blit; and it is still outside `draw=`.
 
+**5d** landed as D77: `zwp_linux_dmabuf_v1`'s server half.  `cf.dmabuf` advertises the
+global only when the renderer can import (a pixman session offers nothing), at **version
+3** -- format and modifier events, which is the last version before feedback objects --
+with the eight single-plane 32-bit formats this shader can sample intersected with the
+driver's own `eglQueryDmaBuf*` answer.  Its params state machine is the XML's error
+checklist: `already_used`, `plane_idx`, `plane_set`, `incomplete`, `invalid_format`,
+`invalid_dimensions` and `out_of_bounds` are each a check, an import the driver refuses is
+`failed` (or, for `create_immed`, a `wl_buffer` that cannot be drawn plus `failed`), and
+`create`'s buffer id comes from the server's range and is recycled when it dies -- which
+`destroy-resource` did not do for server ids, and a client at 60 frames a second would have
+exhausted in about 77 hours.  The import is an EGLImage plus a texture made **once** per
+buffer per renderer and cached on the buffer; the scene no longer names `wl_shm` anywhere,
+asking `buffer-pixel-width`, `buffer-opaque-p` and `buffer-drawable-p` instead.  Clause 29
+draws a real dumb buffer's dma-buf through both creation paths and finds the frame identical
+to the reference renderer's (120,000 bytes), with every quadrant's colour counted and read
+where the client put it; `NV12` and a two-plane params object are the two error cases, both
+answered without a crash.  What it deliberately does not have yet: feedback objects (v4+),
+the sampling-device request (v6), multi-plane/YUV import, y-invert and interlaced flags, and
+a third-party client in front of it -- `vkcube` or a GTK 4 app is the next thing that would
+tell us whether version 3 is enough for the toolkits' preferred path.
+
 ### Phase 6 — `cl-coppice` v1: daily driver (12-17 weeks)
 
 Reduced from 14-20 by D14: the IPC message layer, its schemas and its conformance tests are

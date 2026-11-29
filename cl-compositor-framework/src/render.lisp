@@ -292,6 +292,122 @@ separately rather than derived here."
       (list a b tx c d ty 0 0 1))))
 
 ;;; ---------------------------------------------------------------------------
+;;; Client buffers: the facts both renderers must agree about
+;;; ---------------------------------------------------------------------------
+;;
+;; A client can hand us its pixels two ways: as bytes in a wl_shm pool, which the
+;; renderer reads in place or uploads, or as a dma-buf, which the GPU imports as an
+;; EGLImage (D72).  Everything above the renderer -- the scene's placement, the
+;; opaque optimisation, the damage arithmetic -- needs the same three facts from
+;; either: how big it is, whether it has alpha, and whether it can be drawn right
+;; now.  They are generics because the answer is a property of the buffer's kind,
+;; and the alternative is a `typecase' in the scene that would have to learn about
+;; every future one.
+
+(defgeneric buffer-pixel-width (buffer)
+  (:documentation "BUFFER's width in its own pixels, not in layout coordinates."))
+
+(defgeneric buffer-pixel-height (buffer)
+  (:documentation "BUFFER's height in its own pixels."))
+
+(defgeneric buffer-opaque-p (buffer)
+  (:documentation
+   "True when BUFFER has no alpha channel whose values mean anything.
+
+An XRGB buffer's fourth byte is undefined, so it must be drawn with blending off --
+both because its pixels hide whatever is beneath them and because blending an
+alpha the client never wrote is a colour nobody asked for (D48)."))
+
+(defgeneric buffer-drawable-p (buffer)
+  (:documentation
+   "Can BUFFER be read as pixels right now?
+
+A buffer is drawable when it has not been destroyed, has a positive size, and its
+pixels are still addressable -- a pool still mapped for wl_shm, a successful import
+for a dma-buf.  The protocol's state machine refuses everything else, but a buffer
+can outlive the mapping that gave it a pointer for a moment, and a snapshot must not
+be the thing that follows it there."))
+
+(defmethod buffer-pixel-width ((buffer wayland.server:shm-buffer))
+  (wayland.server:shm-buffer-width buffer))
+
+(defmethod buffer-pixel-height ((buffer wayland.server:shm-buffer))
+  (wayland.server:shm-buffer-height buffer))
+
+(defmethod buffer-opaque-p ((buffer wayland.server:shm-buffer))
+  "XRGB8888 has an undefined fourth byte; ARGB8888 is premultiplied and not opaque."
+  (= (wayland.server:shm-buffer-format buffer) 1))
+
+(defmethod buffer-drawable-p ((buffer wayland.server:shm-buffer))
+  (and buffer
+       (not (wayland.server:resource-destroyed-p buffer))
+       (plusp (buffer-pixel-width buffer))
+       (plusp (buffer-pixel-height buffer))
+       (let ((pool (wayland.server:shm-buffer-pool buffer)))
+         (and pool (wayland.server:shm-pool-mapping pool) t))))
+
+;;; ---------------------------------------------------------------------------
+;;; A client's dma-buf
+;;; ---------------------------------------------------------------------------
+;;
+;; The buffer type linux-dmabuf creates (D72).  It is a wl_buffer like a shm buffer --
+;; the same release, the same lifetime rules -- and what is new is that its pixels
+;; live in somebody else's GPU memory and have to be imported *once* per renderer.
+;; The import is the renderer's business (only a GPU can make one), so it is stored
+;; here as an opaque object and created through a generic the renderer implements.
+
+(defstruct (dmabuf-plane (:constructor make-dmabuf-plane (fd offset stride modifier)))
+  (fd -1 :type fixnum)
+  (offset 0 :type integer)
+  (stride 0 :type integer)
+  (modifier 0 :type integer))
+
+(defclass dmabuf-buffer (wayland.server:resource)
+  ((width :initarg :width :initform 0 :accessor dmabuf-buffer-width)
+   (height :initarg :height :initform 0 :accessor dmabuf-buffer-height)
+   (fourcc :initarg :fourcc :initform 0 :accessor dmabuf-buffer-fourcc)
+   (modifier :initarg :modifier :initform 0 :accessor dmabuf-buffer-modifier)
+   (flags :initarg :flags :initform 0 :accessor dmabuf-buffer-flags)
+   ;; One per plane, in plane order.  This stack supports the single-plane 32-bit
+   ;; formats only (D72), so the list has one entry; the protocol's multi-plane and
+   ;; YUV formats wait for a conversion shader and are not advertised.
+   (planes :initarg :planes :initform nil :accessor dmabuf-buffer-planes)
+   (opaque-p :initarg :opaque-p :initform nil :accessor dmabuf-buffer-opaque-p)
+   ;; (RENDERER . IMPORT), one entry per renderer that has imported the buffer.  A
+   ;; buffer is imported once and drawn many times, and a compositor that swapped
+   ;; renderers would need one per renderer; the alist is the general shape.
+   (imports :initform nil :accessor dmabuf-buffer-imports)
+   ;; Set by a create_immed whose import failed: the client has a wl_buffer that
+   ;; cannot be drawn, which the protocol allows the server to hand back with a
+   ;; `failed' event rather than disconnecting a client that merely guessed wrong.
+   (failed-p :initform nil :accessor dmabuf-buffer-failed-p)
+   (in-use-p :initform nil :accessor dmabuf-buffer-in-use-p)
+   (released-p :initform t :accessor dmabuf-buffer-released-p))
+  (:documentation
+   "A wl_buffer whose pixels are dma-buf planes rather than shared memory.
+
+WIDTH, HEIGHT, FOURCC and MODIFIER describe the pixels; PLANES is where they are.
+OPAQUE-P is the format's answer (an XRGB-style format has no usable alpha), and
+IMPORTS is the renderer's opaque import object, made once and reused."))
+
+(defmethod buffer-pixel-width ((buffer dmabuf-buffer))
+  (dmabuf-buffer-width buffer))
+
+(defmethod buffer-pixel-height ((buffer dmabuf-buffer))
+  (dmabuf-buffer-height buffer))
+
+(defmethod buffer-opaque-p ((buffer dmabuf-buffer))
+  (dmabuf-buffer-opaque-p buffer))
+
+(defmethod buffer-drawable-p ((buffer dmabuf-buffer))
+  (and buffer
+       (not (wayland.server:resource-destroyed-p buffer))
+       (not (dmabuf-buffer-failed-p buffer))
+       (plusp (dmabuf-buffer-width buffer))
+       (plusp (dmabuf-buffer-height buffer))
+       (plusp (length (dmabuf-buffer-imports buffer)))))
+
+;;; ---------------------------------------------------------------------------
 ;;; Renderers
 ;;; ---------------------------------------------------------------------------
 ;;
@@ -321,6 +437,59 @@ draws through it; a session with a GPU renderer passes that renderer explicitly.
   "The reference renderer, or an error explaining that it is not loaded."
   (or *reference-renderer*
       (error "no reference renderer is loaded (load cf.render.pixman)")))
+
+(defgeneric dmabuf-buffer-import (renderer buffer)
+  (:documentation
+   "RENDERER's import of BUFFER, created on first use, or NIL when it cannot.
+
+An import is the renderer's own object: an EGLImage and a texture for the GPU
+renderer, nothing for a renderer that cannot sample a dma-buf.  The default answer
+is NIL, which is exactly the truth -- a renderer with no import path cannot draw a
+dma-buf -- and it is why ADVERTISE-DMABUF-P has to ask the renderer rather than the
+protocol.")
+  (:method ((renderer renderer) (buffer dmabuf-buffer))
+    (declare (ignore renderer buffer))
+    nil))
+
+(defgeneric release-dmabuf-buffer-import (renderer buffer)
+  (:documentation
+   "Free RENDERER's import of BUFFER.  A second call, or a renderer that never
+imported it, is a no-op.")
+  (:method ((renderer renderer) (buffer dmabuf-buffer))
+    (declare (ignore renderer buffer))
+    nil))
+
+(defgeneric release-buffer-imports (buffer)
+  (:documentation
+   "Free every renderer's import of BUFFER: what its destroy function does.")
+  (:method ((buffer dmabuf-buffer))
+    (dolist (entry (copy-list (dmabuf-buffer-imports buffer)))
+      (release-dmabuf-buffer-import (car entry) buffer))
+    (setf (dmabuf-buffer-imports buffer) nil)
+    nil)
+  (:method (buffer)
+    (declare (ignore buffer))
+    nil))
+
+(defgeneric renderer-dmabuf-p (renderer)
+  (:documentation
+   "True when RENDERER can import a client's dma-buf and draw it.
+
+This is the question ADVERTISE-DMABUF-P asks before offering the global: a
+compositor that offered zwp_linux_dmabuf_v1 from a pixman session would promise an
+import it cannot perform (D72).")
+  (:method ((renderer renderer)) nil))
+
+(defgeneric renderer-dmabuf-formats (renderer)
+  (:documentation
+   "The (FOURCC . MODIFIERS) pairs RENDERER can import, as the driver answered.
+
+A format with no importable modifier is a pair whose MODIFIERS is empty; that is a
+different statement from not offering the format, and linux-dmabuf's feedback says so
+with DRM_FORMAT_MOD_INVALID (D72).  A renderer with no import path answers NIL, which
+is why the protocol half cannot advertise a format the renderer would refuse.")
+  (:method ((renderer renderer)) nil))
+
 
 ;;; ---------------------------------------------------------------------------
 ;;; Targets

@@ -82,14 +82,20 @@ handler claims it here."
       (object-table-remove (client-objects client) id)
       ;; Only a client-chosen id is recyclable, and only a live client needs to
       ;; hear about it: on teardown there is nobody left to reuse it.
-      (when (client-id-p id)
-        (release-client-id (client-objects client) id)
-        (unless (client-closed-p client)
-          (let ((display (client-display-resource client)))
-            (when (and display (not (resource-destroyed-p display)))
-              ;; delete_id after the destructor has been fully processed, and
-              ;; before any event that could reuse the id (docs/protocol-layer.md §8).
-              (wl-display.delete-id display id)))))
+      (if (client-id-p id)
+          (progn
+            (release-client-id (client-objects client) id)
+            (unless (client-closed-p client)
+              (let ((display (client-display-resource client)))
+                (when (and display (not (resource-destroyed-p display)))
+                  ;; delete_id after the destructor has been fully processed, and
+                  ;; before any event that could reuse the id (docs/protocol-layer.md §8).
+                  (wl-display.delete-id display id)))))
+          ;; A server-chosen id was never the client's to reuse, but it is the
+          ;; *server's* to reuse: a buffer the server created for `created'
+          ;; allocates one per buffer, and a client at 60 frames a second would
+          ;; exhaust the server range in hours if those were never recycled.
+          (release-server-id (client-objects client) id))
       ;; Foreign memory or descriptors attached to the resource go last, after
       ;; the id is unusable: nothing may reach the object again.
       (let ((destroy (resource-destroy-function resource)))

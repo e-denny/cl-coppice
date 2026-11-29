@@ -357,15 +357,19 @@ explicitly authorized step (it maps a window on the user's desktop).
 - [x] two shader programs: a solid colour and a premultiplied texture with an opaque flag (5b)
 - [x] texture upload from shm; FBO targets; damage scissor as scissor rectangles (5b)
 - [x] targets over imported dma-bufs: the scanout buffer, drawn by the GPU (5c, D71)
-- [ ] imported dma-bufs from *clients* (the `linux-dmabuf` protocol, next)
+- [x] imported dma-bufs from *clients* (5d, D72, D77): the global is advertised only when
+      the renderer can import, the format/modifier list is the driver's own, the params
+      state machine answers the XML's eight error codes, and the import is made once per
+      buffer per renderer; `create` and `create_immed` both draw the client's pixels
+      exactly where the reference renderer would (gate clause 29, 27 checks)
+- [ ] `linux-dmabuf` feedback objects (v4+): `main_device`, tranches and the fd-bearing
+      `format_table`, plus the v6 sampling-device request — a slice of its own, because
+      raising the advertised version deprecates the two events that carry the list today
 - [ ] atomic KMS: property enumeration, test/commit, rollback
 - [ ] planes: primary, cursor, overlay (cursor plane first)
 - [x] `EGL_EXT_image_dma_buf_import(_modifiers)` advertised and format/modifier lists queried (5a)
-- [ ] `linux-dmabuf`: params, plane fds, modifiers,
-      format/modifier feedback, fallback -- named for the import and not for the client,
-      since a Vulkan client never asks for EGL (GTK 4.16 defaults GSK to Vulkan on Wayland,
-      Qt 6 goes through QRhi; both present dmabufs)
-- [ ] `wl_shm` → texture cache with eviction (every draw uploads today)
+- [ ] `wl_shm` → texture cache with eviction (every draw uploads today; the dma-buf path
+      already imports once)
 - [ ] direct scanout for fullscreen single-surface frames
 - [x] equivalence: the same scene on both renderers, compared exactly -- six cases,
       byte-identical (gate clause 27, D70)
@@ -376,7 +380,9 @@ explicitly authorized step (it maps a window on the user's desktop).
 
 **Gate:** phase 4 session on the GL renderer with measured frame/CPU/GPU times; dmabuf
 clients render and fall back correctly -- one GL and one **Vulkan** (`vkcube` or a GTK 4
-app), because the toolkits' defaults moved; direct scanout engages/disengages.
+app), because the toolkits' defaults moved; direct scanout engages/disengages.  The
+protocol half is in place (D77) and answers a client of this repository; a third-party
+client, which may want feedback objects, is still the open half of this item.
 
 **Demo:** 4K session with the CPU near idle.
 

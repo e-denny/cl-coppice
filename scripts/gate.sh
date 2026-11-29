@@ -509,6 +509,30 @@ else
   fail 'gpu scanout' 'the GPU frame in a scanout buffer was not the reference frame' "$log_dir/render-scanout.log"
 fi
 
+# 29. A client hands us a dma-buf and we draw it ------------------------------
+#
+# Phase 5d (D72).  A Lisp client allocates a libdrm dumb buffer, writes four
+# coloured quadrants, exports it with drmPrimeHandleToFD and describes that plane
+# through zwp_linux_dmabuf_v1 -- twice, once on its own id (create_immed) and once
+# on the server's id (create, delivered in `created').  Each frame is compared with
+# the same quadrants filled by the reference renderer and every colour is counted,
+# because a frame with no client in it compares equal to another such frame (D76).
+# The two error cases are the XML's checklist: an unadvertised format is
+# INVALID_FORMAT and two planes for a one-plane format is INCOMPLETE, neither of
+# them a crash.  A pixman session must offer no such global at all.  77 means no
+# card or no usable EGL, which is a skip.
+printf '\nphase 5 gate: a client dma-buf, imported and drawn\n\n'
+
+dmabuf_status=0
+gb "$log_dir/render-dmabuf.log" "$repo_root/scripts/render-dmabuf-gate.sh" || dmabuf_status=$?
+if [ "$dmabuf_status" -eq 0 ]; then
+  pass 'gpu dmabuf' "$(grep -a '^render-dmabuf-gate: ' "$log_dir/render-dmabuf.log" | tail -n 1 | sed 's/^render-dmabuf-gate: //')"
+elif [ "$dmabuf_status" -eq 77 ]; then
+  skip 'gpu dmabuf' "$(grep -a '^render-dmabuf-gate: skip ' "$log_dir/render-dmabuf.log" | tail -n 1 | sed 's/^render-dmabuf-gate: skip //')"
+else
+  fail 'gpu dmabuf' 'a client dma-buf was not imported, or not drawn where the client put it' "$log_dir/render-dmabuf.log"
+fi
+
 # Purity (D1) ---------------------------------------------------------------
 if gb "$log_dir/purity.log" "$repo_root/scripts/purity-check.sh"; then
   pass 'purity' 'no libwayland or libwlroots in the image'
@@ -528,7 +552,7 @@ elif [ "$todo" -gt 0 ]; then
   rm -rf "$log_dir"
   exit 2
 else
-  printf '  gate: PASSED (phase 0, 1, 2a, 2b, 3a, 3b, 3c, 3d, 3e, tinywl parity, popups, the focus stack, the switcher, the card, the screen, the input, the keymap, the VT, the GPU context, the GPU frame and GPU scanout)\n\n'
+  printf '  gate: PASSED (phase 0, 1, 2a, 2b, 3a, 3b, 3c, 3d, 3e, tinywl parity, popups, the focus stack, the switcher, the card, the screen, the input, the keymap, the VT, the GPU context, the GPU frame, GPU scanout and a client dma-buf)\n\n'
   rm -rf "$log_dir"
   exit 0
 fi

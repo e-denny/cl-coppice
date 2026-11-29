@@ -245,8 +245,8 @@ covering a pixel too many is the failure a person does not see."
     (if buffer
         (let ((scale (max 1 (or (and surface (surface-buffer-scale surface)) 1))))
           (multiple-value-bind (width height)
-              (render:buffer-display-size (shm-buffer-width buffer)
-                                          (shm-buffer-height buffer)
+              (render:buffer-display-size (render:buffer-pixel-width buffer)
+                                          (render:buffer-pixel-height buffer)
                                           (or (surface-buffer-transform surface) 0))
             (values (max 1 (ceiling width scale))
                     (max 1 (ceiling height scale)))))
@@ -587,7 +587,7 @@ undefined and must not be blended -- so a client need not set a region to get th
 benefit.  An ARGB buffer hides only what the client says it does (D48)."
   (let ((buffer (and surface (surface-current-buffer surface))))
     (when buffer
-      (if (= (shm-buffer-format buffer) 1)
+      (if (render:buffer-opaque-p buffer)
           (multiple-value-bind (layout-width layout-height) (surface-layout-size surface)
             (list (list surface-x surface-y
                         (scale-length layout-width scale)
@@ -609,7 +609,8 @@ benefit.  An ARGB buffer hides only what the client says it does (D48)."
     ;; A rotated buffer occupies the swapped rectangle: the client's bytes are
     ;; width x height, the space they fill is the other way round.
     (multiple-value-bind (display-width display-height)
-        (render:buffer-display-size (shm-buffer-width buffer) (shm-buffer-height buffer)
+        (render:buffer-display-size (render:buffer-pixel-width buffer)
+                                    (render:buffer-pixel-height buffer)
                                     transform)
       (%make-draw-item
        :node node
@@ -659,7 +660,8 @@ some other size (nearest-neighbour, so it stays an arrow)."
               (x (scale-coordinate (- (node-x cursor) (scene-cursor-hotspot-x scene)) scale))
               (y (scale-coordinate (- (node-y cursor) (scene-cursor-hotspot-y scene)) scale)))
          (multiple-value-bind (display-width display-height)
-             (render:buffer-display-size (shm-buffer-width buffer) (shm-buffer-height buffer)
+             (render:buffer-display-size (render:buffer-pixel-width buffer)
+                                         (render:buffer-pixel-height buffer)
                                          transform)
            (%make-draw-item
             :node cursor
@@ -701,20 +703,9 @@ some other size (nearest-neighbour, so it stays an arrow)."
 ;; happened to be damaged that frame.  Copying once, at the resolution it will be
 ;; shown at, makes the thumbnail a constant -- and a constant is something a damage
 ;; diff can reason about.
-
-(defun buffer-drawable-p (buffer)
-  "Can BUFFER be read as pixels right now?
-
-A buffer is pixels when its pool is still mapped and the buffer has not been
-destroyed.  The protocol's state machine refuses everything else, but a buffer can
-outlive the mapping that gave it a pointer for a moment, and a snapshot must not be
-the thing that follows it there."
-  (and buffer
-       (not (resource-destroyed-p buffer))
-       (plusp (shm-buffer-width buffer))
-       (plusp (shm-buffer-height buffer))
-       (let ((pool (shm-buffer-pool buffer)))
-         (and pool (shm-pool-mapping pool) t))))
+;;
+;; Whether a buffer is pixels right now is RENDER:BUFFER-DRAWABLE-P's question: a
+;; shared-memory buffer's pool must still be mapped, a dma-buf must have imported.
 
 (defun snapshot-surface (surface width height &key (scale 1))
   "SURFACE's current buffer, downscaled into a WIDTH x HEIGHT layout box.
@@ -732,7 +723,7 @@ window's content is not a glyph grid, so nearest-neighbour turns a downscaled ti
 bar into a row of dropped pixels.  Text is the case where nearest is right (D51); a
 picture is the case where it is not."
   (let ((buffer (and surface (surface-current-buffer surface))))
-    (when (buffer-drawable-p buffer)
+    (when (render:buffer-drawable-p buffer)
       (let* ((pixel-width (scale-length width scale))
              (pixel-height (scale-length height scale))
              (target (render:make-target pixel-width pixel-height)))

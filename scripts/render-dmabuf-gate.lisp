@@ -1,0 +1,384 @@
+;;;; SPDX-FileCopyrightText: 2026 Edgar Denny
+;;;; SPDX-License-Identifier: GPL-3.0-or-later
+;;;;
+;;;; The phase-5 gate, fourth half (clause 29): a client hands us a dma-buf (D72).
+;;;;
+;;;; Run by scripts/render-dmabuf-gate.sh.  A Lisp client (scripts/dmabuf-client.lisp)
+;;;; allocates a libdrm dumb buffer, writes four coloured quadrants into it, exports it
+;;;; with drmPrimeHandleToFD, and describes that plane through zwp_linux_dmabuf_v1.
+;;;; This compositor imports it as an EGLImage and draws it with the texture program.
+;;;; The frame is then compared, byte for byte, with the same quadrants filled by the
+;;;; reference renderer -- and every quadrant's colour is counted, because a frame with
+;;;; no client in it compares equal to another frame with no client in it (D76).
+;;;;
+;;;; What is checked, in order:
+;;;;
+;;;;   1. a pixman compositor does not advertise the global at all (D72's first rule);
+;;;;   2. a GPU compositor does, at version 3, and offers XRGB8888 with LINEAR;
+;;;;   3. create_immed's buffer arrives and is drawn exactly where pixman would draw it;
+;;;;   4. create's buffer, whose id the *server* chose and delivered in `created', too;
+;;;;   5. an unadvertised format is INVALID_FORMAT (code 4), not a crash;
+;;;;   6. two planes for a one-plane format is INCOMPLETE (code 3), not a crash.
+;;;;
+;;;; No master, no mode, no screen: a dumb buffer can be made on a card another
+;;;; compositor owns, which is why this runs while the machine is in use.  No GPU or no
+;;;; card answers 77, which is a skip.
+
+(asdf:load-system "cl-compositor-framework")
+(load (merge-pathnames "dmabuf-client.lisp" (make-pathname :name nil :type nil
+                                                           :defaults *load-truename*)))
+
+(defpackage #:dmabuf-gate
+  (:use #:cl)
+  (:local-nicknames (#:wc #:wayland.client)))
+
+(in-package #:dmabuf-gate)
+
+(defparameter *directory* nil)
+(defparameter *gl* nil)
+(defparameter *compositor* nil)
+(defparameter *client* nil)
+(defparameter *frame* nil)
+(defparameter *captured* nil)
+(defparameter *checks* 0)
+(defparameter *failures* 0)
+
+(defparameter *width* 200)
+(defparameter *height* 150)
+(defparameter *background* #xFF000000)
+
+(defun find-global (display interface)
+  "The global named INTERFACE on DISPLAY, comparing the wire names.
+
+FIND-GLOBAL in the server compares with EQL, which is right for a symbol and wrong for
+a string -- two equal strings are two objects.  A gate that asked it by name would
+conclude, wrongly, that nothing was advertised."
+  (find interface (wayland.server:display-globals display)
+        :key #'wayland.server:global-interface :test #'string=))
+
+(defun record-check (ok description &optional detail)
+  (incf *checks*)
+  (if ok
+      (format t "  ok   ~A~@[ — ~A~]~%" description detail)
+      (progn
+        (incf *failures*)
+        (format t "  FAIL ~A~@[ — ~A~]~%" description detail))))
+
+;;; ---------------------------------------------------------------------------
+;;; Pumping both ends
+;;; ---------------------------------------------------------------------------
+
+(defun surface-mapped ()
+  (some (lambda (surface)
+          (and (wayland.server:surface-mapped-p surface)
+               (wayland.server:surface-current-buffer surface)))
+        (cf:compositor-surfaces *compositor*)))
+
+(defun capture-frame ()
+  "Render the frame while the client's buffer is on screen, and keep its pixels.
+
+Rendering here, once, at the moment the surface is first mapped, is the whole point:
+a frame captured after the client has gone is a frame with no client in it (D76)."
+  (cf:invalidate-output *compositor*)
+  (cf:render-frame *compositor*)
+  (setf *frame* (cf:frame-octets *compositor*)
+        *captured* t))
+
+(defun pump (predicate &key (seconds 30))
+  "One reactor step for the compositor and one for the client, until PREDICATE.
+
+Both ends live in this process, so neither can be allowed to block: the compositor's
+run-once and the client's dispatch each get a turn, and a mapped client is photographed
+the first time it is seen."
+  (let ((display (cf:compositor-display *compositor*))
+        (deadline (+ (get-internal-real-time)
+                     (* seconds internal-time-units-per-second))))
+    (loop
+      (when (funcall predicate)
+        (return t))
+      (when (> (get-internal-real-time) deadline)
+        (return nil))
+      (wayland.server:run-once display :timeout 0)
+      (wc:dispatch *client* :timeout 0)
+      (when (and (not *captured*) (surface-mapped))
+        (capture-frame))
+      (sleep 0.001))))
+
+;;; ---------------------------------------------------------------------------
+;;; The reference frame
+;;; ---------------------------------------------------------------------------
+
+(defun reference-frame ()
+  "The client's four quadrants at its attach offset, drawn by the reference renderer."
+  (let ((target (cf.render:make-target *width* *height*
+                                       :renderer (cf.render:reference-renderer))))
+    (unwind-protect
+         (progn
+           (cf.render:fill-target target *background*)
+           (dolist (quadrant (dmabuf-client:pattern-quadrants))
+             (destructuring-bind (x y width height argb) quadrant
+               (cf.render:fill-rect target
+                                    (+ dmabuf-client:+attach-x+ x)
+                                    (+ dmabuf-client:+attach-y+ y)
+                                    width height argb)))
+           (cf.render:target-octets-copy target))
+      (cf.render:destroy-target target))))
+
+(defun word-at (octets x y)
+  "The premultiplied ARGB word at X, Y of a frame of *WIDTH*."
+  (let ((index (+ (* y *width* 4) (* x 4))))
+    (logior (aref octets index)
+            (ash (aref octets (1+ index)) 8)
+            (ash (aref octets (+ index 2)) 16)
+            (ash (aref octets (+ index 3)) 24))))
+
+(defun count-word (octets word)
+  (loop for index below (length octets) by 4
+        count (= word (logior (aref octets index)
+                              (ash (aref octets (1+ index)) 8)
+                              (ash (aref octets (+ index 2)) 16)
+                              (ash (aref octets (+ index 3)) 24)))))
+
+(defun first-difference (a b)
+  (loop for index below (min (length a) (length b))
+        when (/= (aref a index) (aref b index))
+          return index))
+
+(defun describe-difference (a b index)
+  (let* ((pixel-start (- index (mod index 4)))
+         (word-a (logior (aref a pixel-start) (ash (aref a (1+ pixel-start)) 8)
+                         (ash (aref a (+ pixel-start 2)) 16)
+                         (ash (aref a (+ pixel-start 3)) 24)))
+         (word-b (logior (aref b pixel-start) (ash (aref b (1+ pixel-start)) 8)
+                         (ash (aref b (+ pixel-start 2)) 16)
+                         (ash (aref b (+ pixel-start 3)) 24)))
+         (total (loop for i below (min (length a) (length b))
+                      count (/= (aref a i) (aref b i)))))
+    (format nil "first at byte ~D (pixel ~D, ~D,~D): pixman #x~8,'0X, compositor #x~8,'0X; ~D of ~D bytes differ"
+            index (floor pixel-start 4) (mod (floor pixel-start 4) *width*)
+            (floor (floor pixel-start 4) *width*)
+            word-a word-b total (length a))))
+
+;;; ---------------------------------------------------------------------------
+;;; One compositor, one client, one mode
+;;; ---------------------------------------------------------------------------
+
+(defmacro with-compositor (&body body)
+  `(let ((*compositor* (cf:make-headless-compositor
+                        :width *width* :height *height* :scale 1
+                        :display-name "wayland-0"
+                        :runtime-dir *directory*
+                        :background *background*
+                        :renderer *gl*))
+         (*frame* nil)
+         (*captured* nil)
+         (*client* nil))
+     ;; The arrow would be a bitmap item over the client's buffer; this clause is
+     ;; about the client's pixels, so the pointer is taken out of the picture.
+     (setf (cf:compositor-cursor-visible-p *compositor*) nil)
+     (unwind-protect (locally ,@body)
+       (when *client*
+         (ignore-errors (wc:disconnect *client*)))
+       ;; A protocol error closed the connection from the other side; one more turn
+       ;; lets the compositor finish tearing that client down cleanly.
+       (ignore-errors (wayland.server:run-once (cf:compositor-display *compositor*)
+                                               :timeout 0.01))
+       (wayland.server:close-display (cf:compositor-display *compositor*)))))
+
+(defun run-client (mode)
+  "Connect, run one dmabuf-client session, and answer its (format modifier ...) values."
+  (setf *client* (wc:connect))
+  (dmabuf-client:run *client* :mode mode :pump #'pump))
+
+(defun check-frame (name)
+  "The captured frame against the reference, plus every quadrant's colour."
+  (record-check (and *frame* (= (length *frame*) (* *width* *height* 4)))
+                (format nil "~A: a frame was captured while the client was mapped" name)
+                (format nil "~D octets" (if *frame* (length *frame*) 0)))
+  (let* ((reference (reference-frame))
+         (index (and *frame* (first-difference reference *frame*))))
+    (record-check (and *frame* (null index))
+                  (format nil "~A: the frame equals the same pattern drawn by pixman" name)
+                  (if index
+                      (describe-difference reference *frame* index)
+                      (format nil "~D bytes, all equal" (length reference)))))
+  (when *frame*
+    (let ((red (count-word *frame* #xFFFF0000))
+          (blue (count-word *frame* #xFF0000FF))
+          (white (count-word *frame* #xFFFFFFFF))
+          (green (count-word *frame* #xFF00FF00)))
+      (record-check (and (= red 768) (= blue 768) (= white 768) (= green 768))
+                    (format nil "~A: all four quadrants arrived, none of them swapped" name)
+                    (format nil "red ~D, blue ~D, white ~D, green ~D (768 each expected)"
+                            red blue white green)))
+    (flet ((where (x y) (word-at *frame* (+ dmabuf-client:+attach-x+ x)
+                                 (+ dmabuf-client:+attach-y+ y))))
+      (record-check (= #xFFFF0000 (where 4 4))
+                    (format nil "~A: the client's red is red, at its own top left" name)
+                    (format nil "#x~8,'0X" (where 4 4)))
+      (record-check (= #xFF0000FF (where 36 4))
+                    (format nil "~A: its blue is blue, to the right of the red" name)
+                    (format nil "#x~8,'0X" (where 36 4)))
+      (record-check (= #xFFFFFFFF (where 4 28))
+                    (format nil "~A: its white is *below* the red, not above it" name)
+                    (format nil "#x~8,'0X" (where 4 28))))))
+
+(defun the-immediate-case ()
+  (format t "~%1. create_immed: the client's id, the ordinary path~%")
+  (with-compositor
+    (multiple-value-bind (format modifier width height pitch buffer)
+        (run-client :immed)
+      (record-check (= format dmabuf-client:+format-xrgb8888+)
+                    "the client drew an XRGB8888 dma-buf"
+                    (format nil "format #x~8,'0X, modifier #x~X, ~Dx~D, pitch ~D, buffer ~D"
+                            format modifier width height pitch
+                            (and buffer (wc:proxy-id buffer))))
+      (check-frame "create_immed"))))
+
+(defun the-create-case ()
+  (format t "~%2. create: the buffer's id is the server's, delivered in `created'~%")
+  (with-compositor
+    (multiple-value-bind (format modifier width height pitch buffer)
+        (run-client :create)
+      (record-check (and buffer (>= (wc:proxy-id buffer) wayland.object:+first-server-id+))
+                    "the wl_buffer's id came from the server's range, via `created'"
+                    (format nil "buffer ~D, format #x~8,'0X, modifier #x~X, ~Dx~D pitch ~D"
+                            (and buffer (wc:proxy-id buffer)) format modifier
+                            width height pitch))
+      (check-frame "create"))))
+
+;;; ---------------------------------------------------------------------------
+;;; The protocol errors
+;;; ---------------------------------------------------------------------------
+
+(defun expect-protocol-error (name mode code)
+  "Run MODE and insist the compositor answers with protocol error CODE."
+  (let ((seen :nothing))
+    (with-compositor
+      (handler-case
+          (progn
+            (run-client mode)
+            (setf seen :no-error))
+        (wc:display-error (condition)
+          (setf seen (wc:display-error-code condition)))
+        (error (condition)
+          (setf seen (format nil "~A" condition)))))
+    (record-check (eql seen code)
+                  name
+                  (format nil "error code ~A (expected ~D)" seen code))))
+
+(defun the-error-cases ()
+  (format t "~%3. the XML's error codes, which are the validation checklist~%")
+  (expect-protocol-error
+   "an unadvertised format is INVALID_FORMAT, not a crash"
+   :bad-format
+   linux-dmabuf-v1:+zwp-linux-buffer-params-v1-error-invalid-format+)
+  (expect-protocol-error
+   "two planes for a one-plane format is INCOMPLETE, not a crash"
+   :bad-planes
+   linux-dmabuf-v1:+zwp-linux-buffer-params-v1-error-incomplete+)
+  (expect-protocol-error
+   "the same plane index twice is PLANE_SET"
+   :duplicate-plane
+   linux-dmabuf-v1:+zwp-linux-buffer-params-v1-error-plane-set+)
+  (expect-protocol-error
+   "plane index 9 is PLANE_IDX, refused before any format is known"
+   :bad-plane-index
+   linux-dmabuf-v1:+zwp-linux-buffer-params-v1-error-plane-idx+)
+  (expect-protocol-error
+   "a zero width is INVALID_DIMENSIONS"
+   :bad-dimensions
+   linux-dmabuf-v1:+zwp-linux-buffer-params-v1-error-invalid-dimensions+)
+  (expect-protocol-error
+   "a stride narrower than the width it describes is OUT_OF_BOUNDS"
+   :bad-stride
+   linux-dmabuf-v1:+zwp-linux-buffer-params-v1-error-out-of-bounds+)
+  (expect-protocol-error
+   "a second create on one params object is ALREADY_USED"
+   :twice
+   linux-dmabuf-v1:+zwp-linux-buffer-params-v1-error-already-used+))
+
+;;; ---------------------------------------------------------------------------
+;;; What a session without a GPU renderer advertises
+;;; ---------------------------------------------------------------------------
+
+(defun the-pixman-case ()
+  (format t "~%0. a session that cannot import does not offer the global (D72)~%")
+  (let* ((directory *directory*)
+         (compositor (cf:make-headless-compositor
+                      :width 64 :height 64 :display-name "wayland-1"
+                      :runtime-dir directory :renderer nil)))
+    (unwind-protect
+         (let ((display (cf:compositor-display compositor)))
+           (record-check (null (find-global display "zwp_linux_dmabuf_v1"))
+                         "a pixman compositor offers no zwp_linux_dmabuf_v1")
+           (record-check (not (null (find-global display "wl_shm")))
+                         "it still offers wl_shm, which is what its clients fall back to"))
+      (wayland.server:close-display (cf:compositor-display compositor)))))
+
+(defun the-global-case ()
+  (format t "~%1. a GPU session offers it, at version 3, with the driver's formats~%")
+  (let* ((compositor (cf:make-headless-compositor
+                      :width 64 :height 64 :display-name "wayland-1"
+                      :runtime-dir *directory* :renderer *gl*))
+         (display (cf:compositor-display compositor)))
+    (unwind-protect
+         (let ((global (find-global display "zwp_linux_dmabuf_v1")))
+           (record-check (not (null global))
+                         "a GPU compositor offers zwp_linux_dmabuf_v1")
+           (record-check (eql 3 (and global (wayland.server:global-version global)))
+                         "at version 3: format and modifier events, no feedback objects")
+           (let* ((formats (cf.dmabuf:supported-formats *gl*))
+                  (entry (assoc dmabuf-client:+format-xrgb8888+ formats)))
+             (record-check (not (null entry))
+                           "XRGB8888 is offered"
+                           (format nil "~D format~:P from the driver" (length formats)))
+             (record-check (and entry (member dmabuf-client:+modifier-linear+ (cdr entry)))
+                           "with the LINEAR modifier, which is what a dumb buffer is"
+                           (format nil "modifier #x~X" (and entry (first (cdr entry)))))))
+      (wayland.server:close-display display))))
+
+;;; ---------------------------------------------------------------------------
+;;; Main
+;;; ---------------------------------------------------------------------------
+
+(defun main ()
+  (setf *directory* (uiop:getenv "XDG_RUNTIME_DIR"))
+  (unless (and *directory* (plusp (length *directory*)))
+    (format t "  FAIL no XDG_RUNTIME_DIR; the driver script provides one~%")
+    (uiop:quit 1))
+  (format t "render-dmabuf-gate: a client's dma-buf, imported and drawn (phase 5, D72)~%")
+  ;; A card is needed by the *client* half, so its absence is a skip and not a
+  ;; failure of the compositor.
+  (handler-case
+      (let ((device (cf.backend.drm:open-drm-device
+                     (or (uiop:getenv "CL_DMABUF_CARD") "/dev/dri/card1"))))
+        (cf.backend.drm:close-drm-device device))
+    (error (condition)
+      (format t "  SKIP no card for a dma-buf client: ~A~%" condition)
+      (uiop:quit 77)))
+  (handler-case (setf *gl* (cf.render.gles2:make-gles2-renderer))
+    (cf.render.gles2:gles2-error (condition)
+      (format t "  SKIP no GPU renderer on this machine: ~A~%"
+              (cf.render.gles2:gles2-error-detail condition))
+      (uiop:quit 77))
+    (error (condition)
+      (format t "  FAIL opening the GPU renderer signalled ~A: ~A~%"
+              (type-of condition) condition)
+      (uiop:quit 1)))
+  (unwind-protect
+       (handler-case
+           (progn
+             (the-pixman-case)
+             (the-global-case)
+             (the-immediate-case)
+             (the-create-case)
+             (the-error-cases))
+         (error (condition)
+           (format t "  FAIL the gate itself failed: ~A~%" condition)
+           (incf *failures*)))
+    (cf.render.gles2:close-gles2-renderer *gl*))
+  (format t "  ---- ~D checks, ~D failed~%" *checks* *failures*)
+  (uiop:quit (if (and (zerop *failures*) (plusp *checks*)) 0 1)))
+
+(main)

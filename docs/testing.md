@@ -57,11 +57,11 @@ ASDF. Assertions are Rove's own: `(ok FORM "description")` for a predicate, and
 `(ok (signals FORM 'condition-type))` for an expected error; a failure prints the test name,
 the assertion, its source location and the arguments' values.
 
-The scripts go through `wayland.test.runner`, which names the nineteen suites instead of letting
+The scripts go through `wayland.test.runner`, which names the twenty suites instead of letting
 Rove find them from the system. Rove's lookup maps each fasl back to its source, which only
 holds when the fasl is in ASDF's user cache; a build with a different output translation (a
 cold-cache check, a packager) would otherwise run zero suites and report success. The runner
-also fails when a named suite is missing or empty, so "green" always means 521 tests ran.
+also fails when a named suite is missing or empty, so "green" always means 528 tests ran.
 
 `wayland.test.data-device` is the newest suite and the reason it exists is worth a sentence:
 GDK binds `wl_seat` only after it has seen `wl_compositor` **and** `wl_data_device_manager`
@@ -812,7 +812,35 @@ Phase 5's third piece adds the twenty-eighth:
     `cl-tinywl --drm --gl` is the same session with this path in it, and `--headless
     --gl` exercises it with no screen at all.
 
-All twenty-eight clauses pass. Two details worth knowing: the protocol clause
+Phase 5's fourth piece adds the twenty-ninth:
+
+29. **A client hands us a dma-buf and we draw it** (`scripts/render-dmabuf-gate.sh`,
+    `scripts/dmabuf-client.lisp`, `scripts/render-dmabuf-gate.lisp`).  The protocol half
+    of phase 5d (D72, D77).  A Lisp client allocates a 64x48 XRGB8888 libdrm dumb buffer
+    (pitch 256), writes four quadrants into it — red top-left, blue top-right, white
+    bottom-left, green bottom-right — exports it with `drmPrimeHandleToFD`, and describes
+    plane 0 through `zwp_linux_dmabuf_v1`: `create_params`, `add` (the descriptor goes as
+    `SCM_RIGHTS`), then `create_immed` or `create`.  **Twenty-seven checks**: a pixman
+    compositor offers no such global (and still offers `wl_shm`); a GPU one offers it at
+    **version 3** with seven filtered formats and `XR24` + `LINEAR` among them; the
+    `create_immed` frame is **identical to the reference renderer's frame, 120,000 bytes
+    all equal**, with every quadrant counted (red 768, blue 768, white 768, green 768) and
+    each colour read where the client put it (`#xFFFF0000` top-left, `#xFF0000FF` to its
+    right, `#xFFFFFFFF` below it) — so a channel swap or a row flip cannot pass; `create`
+    does the same on an id from the **server's** range (4278190080) delivered in the
+    `created` event, with the same 120,000 bytes all equal; and the XML's checklist answers
+    itself, each from a request that must be refused: `NV12` is `INVALID_FORMAT` (4), two
+    planes for a one-plane format is `INCOMPLETE` (3), the same plane index twice is
+    `PLANE_SET` (2), plane index 9 is `PLANE_IDX` (1), a zero width is `INVALID_DIMENSIONS`
+    (5), a stride of 4 for a 64-pixel plane is `OUT_OF_BOUNDS` (6) and a second `create` on
+    one params object is `ALREADY_USED` (0) — none a crash, with the compositor serving the
+    next case normally.  `INVALID_WL_BUFFER` is deliberately never sent: `create_immed`
+    answers a refused import with a failed `wl_buffer` plus a `failed` event.  A machine with no card or no usable EGL answers **77** and the clause skips.
+    The client and the compositor share one image but not one reactor: the gate pumps both
+    sockets each turn and photographs the frame the first time the client's surface is
+    mapped, which is the D76 rule applied to a second kind of client buffer.
+
+All twenty-nine clauses pass. Two details worth knowing: the protocol clause
 compiles all 69 files into throwaway packages without loading them (duplicate interface
 versions across the corpus make loading unsafe, compiling is local), and the demo clause is
 skipped rather than failed when there is no `WAYLAND_DISPLAY` socket, so the gate runs
@@ -1111,6 +1139,13 @@ Preconditions the automated clauses cannot arrange for themselves:
       went 148,436 -> 162,896 kB in ~2 MB steps with one 40 MB drop at 29 min and a walk back up,
       which is the collector moving its high-water mark rather than a leak -- and is exactly what
       `consed`/`gctime` were added to settle. Eight hours remain
+- [ ] a **third-party** dma-buf client against `cl-tinywl --drm --gl`: `vkcube` (Vulkan WSI,
+      which never asks for EGL) or a GTK 4 app, then `weston-simple-dmabuf` for contrast.  The
+      protocol half is gated by clause 29 with this repository's own client (D77), and this
+      item is the one that says whether a toolkit's *preferred* path -- which wants
+      `linux-dmabuf` feedback, v4+ -- is served or falls back to `wl_shm`.  A pass is the
+      window drawn and the compositor's log showing a `dma-buf buffer` line rather than a
+      fallback
 - [ ] client kill -9 during drag, during resize, during a popup grab
 - [ ] fill the disk / exhaust fds / fork bomb a client, then disconnect it
 

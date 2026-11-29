@@ -130,12 +130,38 @@ wl_display.delete_id and the id becomes reusable."
 ;;; ---------------------------------------------------------------------------
 ;;; Buffer lifetime
 ;;; ---------------------------------------------------------------------------
+;;
+;; A buffer's lifetime is the same question for every kind of wl_buffer: attached
+;; means the compositor owns it until it says otherwise, and the client may not write
+;; into it until it hears wl_buffer.release.  What "saying otherwise" costs is the
+;; buffer's business -- shared memory just flips a flag, a dma-buf may have to wait
+;; for a GPU -- so the surface code asks a generic and each kind answers (D72).
+
+(defgeneric claim-buffer (buffer)
+  (:documentation
+   "BUFFER has been attached: from now until RELEASE-BUFFER the compositor owns it.")
+  (:method (buffer)
+    (declare (ignore buffer))
+    nil))
+
+(defgeneric release-buffer (buffer)
+  (:documentation
+   "The compositor is done with BUFFER; the client may reuse it.  Never twice per attach.")
+  (:method (buffer)
+    (declare (ignore buffer))
+    nil))
+
+(defmethod claim-buffer ((buffer shm-buffer))
+  (claim-shm-buffer buffer))
+
+(defmethod release-buffer ((buffer shm-buffer))
+  (release-shm-buffer buffer))
 
 (defun release-surface-buffer (surface)
   "The compositor is done with SURFACE's current buffer; let the client reuse it."
   (let ((buffer (surface-current-buffer surface)))
     (when buffer
-      (release-shm-buffer buffer))))
+      (release-buffer buffer))))
 
 (defmethod wl-surface.set-buffer-transform ((surface surface) transform)
   "Accept the transform a v2 client may set, and keep it for the renderer.
@@ -224,7 +250,7 @@ to an id that no longer exists."
   ;; Attaching transfers the pixels to us until we present (and release) them;
   ;; an attach of NIL is an unmap and claims nothing.
   (when buffer
-    (claim-shm-buffer buffer))
+    (claim-buffer buffer))
   (setf (surface-pending-attach-p surface) t
         (surface-pending-buffer surface) buffer
         (surface-pending-x surface) (or x 0)
@@ -301,7 +327,7 @@ before that buffer was presented."
         ;; buffer that *was* presented has been released already and this is a
         ;; no-op.
         (when (and old (not (eq old new)))
-          (release-shm-buffer old))))
+          (release-buffer old))))
     (setf (surface-pending-damage surface) nil)
     ;; Regions were copied when they were set (the client may have destroyed the
     ;; wl_region since), so committing only moves the pending copy to current.

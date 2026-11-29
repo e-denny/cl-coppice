@@ -16,6 +16,7 @@ scene graph, seat and focus policy, and the shell protocol state machines."
                (:file "src/render")
                (:file "src/render-pixman")
                (:file "src/render-gles2")
+               (:file "src/dmabuf")
                (:file "src/font")
                (:file "src/scene")
                (:file "src/grab")

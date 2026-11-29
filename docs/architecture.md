@@ -78,7 +78,11 @@ it (damage, buffer age, scale and transforms) landed inside `render-pixman.lisp`
 and the two backends rather than as the separate `cf.render.damage` module the table in
 `docs/framework.md` §1 still lists.  Phase 5a split the first of those out: `render.lisp` is
 `cf.render`, the renderer interface and the regions both renderers use (D69), and the GLES2
-renderer is a second implementation of it.
+renderer is a second implementation of it.  Phase 5d added the framework's first *protocol*
+module since the server's own: `dmabuf.lisp` is `cf.dmabuf`, `zwp_linux_dmabuf_v1`'s global,
+params state machine and `wl_buffer`s (D77), while the renderer's half of an import lives on
+the buffer (`cf.render`'s `dmabuf-buffer` and its per-renderer `EGLImage`) rather than in a
+module of its own.
 
 What is built, so a reader can tell the shape from the plan: the core (`wayland.wire`,
 `wayland.ffi`, `wayland.object`, `wayland.io`, `wayland.reactor`, `wayland.protocol`,
@@ -158,7 +162,7 @@ their plan.
 | `wayland.asdf` | — | the `:wayland-protocol` component type (build time only) |
 | `wayland.object` | — | object tables and the two id namespaces, shared by both ends (D19); destruction stays in each dispatch layer |
 | `wayland.reactor` | — | epoll sources (level-triggered), timers, idles, posted commands, signalfd; `epoll.lisp` holds the packed-event syscall wrapper |
-| `wayland.client` | `wl.client` | display, proxies, client ids, registry, roundtrip, event dispatch; since 3e: surfaces/regions/buffers, shm pools with descriptor sending, seat devices, xdg-shell toplevels |
+| `wayland.client` | `wl.client` | display, proxies, client ids, registry, roundtrip, event dispatch; since 3e: surfaces/regions/buffers, shm pools with descriptor sending, seat devices, xdg-shell toplevels; since 5d: `zwp_linux_dmabuf_v1` params and planes (D77) |
 | `wayland.server` | `wl.server` | display, globals, resources, clients |
 | `cl-compositor-framework` | `cf` | framework, one sub-package per module (`cf.backend`, `cf.scene`, …) |
 | `tinywl` | — | the tutorial compositor |

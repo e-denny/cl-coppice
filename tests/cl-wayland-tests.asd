@@ -57,6 +57,7 @@
                              (:file "server")
                              (:file "scene")
                              (:file "render")
+                             (:file "dmabuf")
                              (:file "drm")
                              (:file "drm-modeset")
                              (:file "drm-frame")

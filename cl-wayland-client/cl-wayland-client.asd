@@ -16,6 +16,7 @@
                (:file "src/registry")
                (:file "src/surface")
                (:file "src/shm")
+               (:file "src/dmabuf")
                (:file "src/seat")
                (:file "src/xdg-shell")))
 

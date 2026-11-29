@@ -41,6 +41,7 @@
     wayland.test.server
     wayland.test.scene
     wayland.test.render
+    wayland.test.dmabuf
     wayland.test.drm
     wayland.test.drm-modeset
     wayland.test.drm-frame

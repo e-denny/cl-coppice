@@ -53,6 +53,34 @@ libpixman is this package's dependency and its only one: the seam draws nothing.
    ;; geometry both renderers must agree about
    #:buffer-display-size
    #:transform-matrix
+   ;; client buffers, and the questions both renderers answer about them
+   #:buffer-pixel-width
+   #:buffer-pixel-height
+   #:buffer-opaque-p
+   #:buffer-drawable-p
+   #:dmabuf-buffer
+   #:dmabuf-buffer-width
+   #:dmabuf-buffer-height
+   #:dmabuf-buffer-fourcc
+   #:dmabuf-buffer-modifier
+   #:dmabuf-buffer-flags
+   #:dmabuf-buffer-planes
+   #:dmabuf-buffer-opaque-p
+   #:dmabuf-buffer-failed-p
+   #:dmabuf-buffer-imports
+   #:dmabuf-buffer-in-use-p
+   #:dmabuf-buffer-released-p
+   #:dmabuf-plane
+   #:make-dmabuf-plane
+   #:dmabuf-plane-fd
+   #:dmabuf-plane-offset
+   #:dmabuf-plane-stride
+   #:dmabuf-plane-modifier
+   #:dmabuf-buffer-import
+   #:release-dmabuf-buffer-import
+   #:release-buffer-imports
+   #:renderer-dmabuf-p
+   #:renderer-dmabuf-formats
    ;; regions: damage, clip, opaque
    #:region
    #:make-region
@@ -95,6 +123,10 @@ libpixman is this package's dependency and its only one: the seam draws nothing.
                 #:fill-rect
                 #:composite-buffer
                 #:composite-bitmap
+                #:buffer-pixel-width
+                #:buffer-pixel-height
+                #:dmabuf-buffer
+                #:dmabuf-buffer-fourcc
                 #:region
                 #:make-region
                 #:destroy-region
@@ -152,6 +184,21 @@ wl_shm buffers, which are read in place: no copy, no texture, no upload.")
                 #:fill-rect
                 #:composite-buffer
                 #:composite-bitmap
+                #:buffer-pixel-width
+                #:buffer-pixel-height
+                #:buffer-opaque-p
+                #:buffer-drawable-p
+                #:dmabuf-buffer
+                #:dmabuf-buffer-fourcc
+                #:dmabuf-buffer-modifier
+                #:dmabuf-buffer-planes
+                #:dmabuf-plane-fd
+                #:dmabuf-plane-stride
+                #:dmabuf-buffer-import
+                #:dmabuf-buffer-imports
+                #:release-dmabuf-buffer-import
+                #:renderer-dmabuf-p
+                #:renderer-dmabuf-formats
                 #:make-region
                 #:destroy-region
                 #:region-copy
@@ -199,6 +246,84 @@ needs, so libgbm's allocator buys nothing here and costs an API and a dependency
    #:scissor-rects
    #:rgba-bytes-to-argb
    #:gles2-target-p))
+
+(defpackage #:cf.dmabuf
+  (:use #:cl)
+  (:local-nicknames (#:render #:cf.render)
+                    (#:srv #:wayland.server))
+  (:import-from #:linux-dmabuf-v1
+                #:zwp-linux-dmabuf-v1.destroy
+                #:zwp-linux-dmabuf-v1.create-params
+                #:zwp-linux-dmabuf-v1.format
+                #:zwp-linux-dmabuf-v1.modifier
+                #:+zwp-linux-dmabuf-v1-format+
+                #:+zwp-linux-dmabuf-v1-modifier+
+                #:zwp-linux-buffer-params-v1.destroy
+                #:zwp-linux-buffer-params-v1.add
+                #:zwp-linux-buffer-params-v1.create
+                #:zwp-linux-buffer-params-v1.create-immed
+                #:zwp-linux-buffer-params-v1.created
+                #:zwp-linux-buffer-params-v1.failed
+                #:+zwp-linux-buffer-params-v1-created+
+                #:+zwp-linux-buffer-params-v1-failed+
+                #:+zwp-linux-buffer-params-v1-error-already-used+
+                #:+zwp-linux-buffer-params-v1-error-plane-idx+
+                #:+zwp-linux-buffer-params-v1-error-plane-set+
+                #:+zwp-linux-buffer-params-v1-error-incomplete+
+                #:+zwp-linux-buffer-params-v1-error-invalid-format+
+                #:+zwp-linux-buffer-params-v1-error-invalid-dimensions+
+                #:+zwp-linux-buffer-params-v1-error-out-of-bounds+)
+  (:import-from #:wayland
+                #:wl-buffer.destroy
+                #:wl-buffer.release
+                #:+wl-buffer-release+)
+  (:import-from #:wayland.object
+                #:allocate-server-id)
+  (:import-from #:wayland.ffi
+                #:close-fd
+                #:file-size)
+  (:import-from #:wayland.server
+                #:resource
+                #:resource-client
+                #:resource-id
+                #:resource-version
+                #:resource-destroyed-p
+                #:allocate-resource
+                #:make-resource
+                #:destroy-resource
+                #:add-global
+                #:send-event
+                #:protocol-error
+                #:client-id
+                #:client-objects
+                #:log-message
+                #:claim-buffer
+                #:release-buffer)
+  (:documentation
+   "zwp_linux_dmabuf_v1 on the server: the global, its params state machine and the
+wl_buffer resources whose pixels are dma-bufs (D72).
+
+One rule decides everything here: a global is a promise.  ADD-DMABUF-GLOBAL offers
+nothing unless the renderer can import, and the format and modifier events are the
+driver's own list rather than a table this file curates.  The XML's error codes are
+the validation checklist, and each one is a check in VALIDATE-PARAMETERS -- every one
+of them a condition that would otherwise be a read of memory this process does not
+own.")
+  (:export
+   #:dmabuf
+   #:buffer-params
+   #:buffer-params-owner
+   #:buffer-params-planes
+   #:buffer-params-used-p
+   #:add-dmabuf-global
+   #:send-dmabuf-formats
+   #:supported-formats
+   #:format-name
+   #:format-opaque-p
+   #:+dmabuf-version+
+   #:+dmabuf-max-dimension+
+   #:+dmabuf-max-planes+
+   #:+drm-format-mod-invalid+))
 
 (defpackage #:cf.input
   (:use #:cl)
@@ -293,12 +418,7 @@ rather than upscaled.")
                 #:surface-buffer-scale
                 #:surface-buffer-transform
                 #:surface-damage-since-frame
-                #:resource-destroyed-p
-                #:shm-buffer-width
-                #:shm-buffer-height
-                #:shm-buffer-format
-                #:shm-buffer-pool
-                #:shm-pool-mapping)
+                #:resource-destroyed-p)
   (:documentation
    "The scene graph: nodes with positions, a stacking order, hit testing and
 compositing (docs/framework.md §4).  Policy stays outside; this package knows
@@ -853,6 +973,7 @@ tests drive; the context and the event pointers are the C half.")
                     (#:scene #:cf.scene)
                     (#:grab #:cf.grab)
                     (#:kb #:cf.keybindings)
+                    (#:dmabuf #:cf.dmabuf)
                     (#:srv #:wayland.server)
                     (#:ffi #:wayland.ffi)
                     (#:reactor #:wayland.reactor))

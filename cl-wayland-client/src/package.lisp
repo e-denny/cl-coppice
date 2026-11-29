@@ -144,6 +144,18 @@ generated event generic functions, whichever the caller prefers.")
                 #:xdg-toplevel.set-title
                 #:xdg-toplevel.set-app-id
                 #:xdg-toplevel.destroy)
+  ;; linux-dmabuf is its own generated package too (stable/linux-dmabuf).
+  (:import-from #:linux-dmabuf-v1
+                #:zwp-linux-dmabuf-v1.create-params
+                #:zwp-linux-dmabuf-v1.destroy
+                #:zwp-linux-dmabuf-v1.format
+                #:zwp-linux-dmabuf-v1.modifier
+                #:zwp-linux-buffer-params-v1.add
+                #:zwp-linux-buffer-params-v1.create
+                #:zwp-linux-buffer-params-v1.create-immed
+                #:zwp-linux-buffer-params-v1.destroy
+                #:zwp-linux-buffer-params-v1.created
+                #:zwp-linux-buffer-params-v1.failed)
   (:export
    ;; conditions
    #:client-error
@@ -188,6 +200,22 @@ generated event generic functions, whichever the caller prefers.")
    #:proxy-interface
    #:proxy-version
    #:proxy-display
+   ;; linux-dmabuf: a descriptor, a plane, a wl_buffer (D72)
+   #:dmabuf
+   #:buffer-params
+   #:dmabuf-formats
+   #:buffer-params-created-buffer
+   #:buffer-params-failed-p
+   #:zwp-linux-dmabuf-v1.create-params
+   #:zwp-linux-dmabuf-v1.destroy
+   #:zwp-linux-dmabuf-v1.format
+   #:zwp-linux-dmabuf-v1.modifier
+   #:zwp-linux-buffer-params-v1.add
+   #:zwp-linux-buffer-params-v1.create
+   #:zwp-linux-buffer-params-v1.create-immed
+   #:zwp-linux-buffer-params-v1.destroy
+   #:zwp-linux-buffer-params-v1.created
+   #:zwp-linux-buffer-params-v1.failed
    #:proxy-hooks
    #:proxy-destroyed-p
    #:check-live

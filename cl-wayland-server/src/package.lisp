@@ -508,6 +508,9 @@ protocol content (surfaces, shm, seats) arrives in phase 2.")
    #:surface-presented
    #:fire-frame-callbacks
    #:release-surface-buffer
+   #:claim-buffer
+   #:release-buffer
+   #:protocol-error
    #:shm
    #:shm-pool
    #:shm-buffer

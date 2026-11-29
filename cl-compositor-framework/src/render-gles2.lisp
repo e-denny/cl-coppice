@@ -90,6 +90,13 @@
 ;; stack asks for by default.
 (defconstant +drm-format-mod-linear+ 0)
 
+(defconstant +drm-format-mod-invalid+ #x00FFFFFFFFFFFFFF
+  "DRM_FORMAT_MOD_INVALID: `the modifier is whatever the driver derives'.
+
+linux-dmabuf allows a client to send this in a plane's modifier, meaning the import
+should leave the layout implicit.  The EGL attributes are omitted for it rather than
+sending a modifier the driver would reject.")
+
 ;; Four character codes, spelled the way the kernel spells them: DRM_FORMAT_ARGB8888
 ;; is little-endian A,R,G,B, i.e. the word #x34325241.
 (defconstant +drm-format-argb8888+ #x34325241)   ; "AR24"
@@ -647,7 +654,10 @@ void main() {
    (dmabuf-formats :initarg :dmabuf-formats :reader gles2-renderer-dmabuf-formats)
    (solid-program :initarg :solid-program :reader renderer-solid-program)
    (texture-program :initarg :texture-program :reader renderer-texture-program)
-   (scratch-texture :initform 0 :accessor renderer-scratch-texture))
+   (scratch-texture :initform 0 :accessor renderer-scratch-texture)
+   ;; (BUFFER . IMPORT) for every client dma-buf this context has imported, so that
+   ;; closing the context can free what a client never destroyed (D72).
+   (imports :initform nil :accessor renderer-imports))
   (:documentation
    "A GLES2 context on the machine's GPU, with its shader programs and capabilities.
 
@@ -700,7 +710,8 @@ texture is created."))
   (%gl-viewport 0 0 (target-width target) (target-height target))
   target)
 
-(defun make-egl-image (renderer fd width height stride fourcc modifier)
+(defun make-egl-image (renderer fd width height stride fourcc
+                       &optional (modifier +drm-format-mod-linear+))
   "Import FD as an EGLImage: the one call that turns a dma-buf into something GL draws.
 
 WIDTH, HEIGHT, STRIDE and FOURCC describe the pixels; MODIFIER says how they are laid
@@ -721,7 +732,10 @@ modifier its import was agreed on with (D69's format feedback is where it comes 
           (put +egl-dma-buf-plane0-fd-ext+ fd)
           (put +egl-dma-buf-plane0-offset-ext+ 0)
           (put +egl-dma-buf-plane0-pitch-ext+ stride)
-          (when (gles2-renderer-dmabuf-import-modifiers-p renderer)
+          ;; MODIFIER NIL is `implicit': a client's DRM_FORMAT_MOD_INVALID.  Leaving
+          ;; the attributes out is how that is said; sending a modifier the driver
+          ;; did not derive is a lie the import refuses.
+          (when (and modifier (gles2-renderer-dmabuf-import-modifiers-p renderer))
             (put +egl-dma-buf-plane0-modifier-lo-ext+
                  (ldb (byte 32 0) modifier))
             (put +egl-dma-buf-plane0-modifier-hi-ext+
@@ -737,8 +751,9 @@ modifier its import was agreed on with (D69's format feedback is where it comes 
                          :pointer)))
             (when (cffi:null-pointer-p image)
               (error 'gles2-error
-                     :detail (format nil "eglCreateImageKHR(dma-buf ~Dx~D ~A stride ~D modifier #x~X) failed: ~A"
-                                     width height (fourcc-string fourcc) stride modifier
+                     :detail (format nil "eglCreateImageKHR(dma-buf ~Dx~D ~A stride ~D modifier ~A) failed: ~A"
+                                     width height (fourcc-string fourcc) stride
+                                     (if modifier (format nil "#x~X" modifier) "implicit")
                                      (egl-error-string (%egl-get-error)))))
             image))))))
 
@@ -1000,6 +1015,131 @@ the cost the cache will remove."
   ;; greys, and a white cursor (D76).
   (%gl-tex-image-2d +gl-texture-2d+ 0 +gl-bgra+ width height 0
                     +gl-bgra+ +gl-unsigned-byte+ pointer))
+
+;;; ---------------------------------------------------------------------------
+;;; A client's dma-buf: imported once, drawn many times
+;;; ---------------------------------------------------------------------------
+;;
+;; This is the other way a client hands us pixels (D72).  The import is an EGLImage
+;; over the client's plane plus a texture bound to it; both cost the driver a page
+;; table, not a copy, and both are created the moment the buffer is created so that
+;; "can we draw this" is answered by the request that made it rather than halfway
+;; through a frame.  A failed import is then a `failed' event, which is a thing the
+;; protocol has a name for.
+;;
+;; The texture is *not* the scratch texture: the scratch texture is re-uploaded per
+;; draw from shared memory, while this one points at memory the client owns and keeps
+;; re-filling, and re-creating it per frame would throw away the whole point of the
+;; dma-buf path.
+
+(defstruct (gles2-dmabuf-import (:constructor make-gles2-dmabuf-import (image texture)))
+  (image (cffi:null-pointer) :type cffi:foreign-pointer)
+  (texture 0 :type fixnum))
+
+(defun release-gles2-import (renderer import)
+  "Delete IMPORT's texture and EGLImage, if this context can still be asked to."
+  (when (not (cffi:null-pointer-p (gles2-renderer-context renderer)))
+    (when (plusp (gles2-dmabuf-import-texture import))
+      (cffi:with-foreign-object (ids :unsigned-int 1)
+        (setf (cffi:mem-aref ids :unsigned-int 0)
+              (gles2-dmabuf-import-texture import))
+        (%gl-delete-textures 1 ids)))
+    (when (not (cffi:null-pointer-p (gles2-dmabuf-import-image import)))
+      (let ((destroy-image (egl-proc "eglDestroyImageKHR")))
+        (cffi:foreign-funcall-pointer destroy-image ()
+          :pointer (gles2-renderer-display renderer)
+          :pointer (gles2-dmabuf-import-image import) :unsigned-int))))
+  (setf (gles2-dmabuf-import-texture import) 0
+        (gles2-dmabuf-import-image import) (cffi:null-pointer))
+  nil)
+
+(defmethod dmabuf-buffer-import ((renderer gles2-renderer) (buffer dmabuf-buffer))
+  "Import BUFFER into RENDERER's context, once; answer the cached import afterwards.
+
+Signals GLES2-ERROR when the driver refuses: the caller (cf.dmabuf) turns that into
+linux-dmabuf's own `failed' answer rather than a crash, because a client that asks for
+a modifier this driver cannot import has not done anything wrong."
+  (or (cdr (assoc renderer (dmabuf-buffer-imports buffer)))
+      (let* ((plane (first (dmabuf-buffer-planes buffer)))
+             (modifier (dmabuf-buffer-modifier buffer))
+             (image (make-egl-image renderer
+                                    (dmabuf-plane-fd plane)
+                                    (buffer-pixel-width buffer)
+                                    (buffer-pixel-height buffer)
+                                    (dmabuf-plane-stride plane)
+                                    (dmabuf-buffer-fourcc buffer)
+                                    (if (= modifier +drm-format-mod-invalid+)
+                                        nil
+                                        modifier)))
+             (import (make-gles2-dmabuf-import image 0)))
+        (cffi:with-foreign-object (ids :unsigned-int 1)
+          (%gl-gen-textures 1 ids)
+          (setf (gles2-dmabuf-import-texture import)
+                (cffi:mem-aref ids :unsigned-int 0)))
+        (handler-case
+            (progn
+              (%gl-bind-texture +gl-texture-2d+ (gles2-dmabuf-import-texture import))
+              (let ((bind-image (egl-proc "glEGLImageTargetTexture2DOES")))
+                (cffi:foreign-funcall-pointer bind-image ()
+                  :unsigned-int +gl-texture-2d+ :pointer image :void))
+              (when (plusp (%gl-get-error))
+                (error 'gles2-error
+                       :detail "glEGLImageTargetTexture2DOES failed on a client dma-buf"))
+              (%gl-tex-parameter-i +gl-texture-2d+ +gl-texture-min-filter+ +gl-nearest+)
+              (%gl-tex-parameter-i +gl-texture-2d+ +gl-texture-mag-filter+ +gl-nearest+)
+              (%gl-tex-parameter-i +gl-texture-2d+ +gl-texture-wrap-s+ +gl-clamp-to-edge+)
+              (%gl-tex-parameter-i +gl-texture-2d+ +gl-texture-wrap-t+ +gl-clamp-to-edge+))
+          (error (condition)
+            (release-gles2-import renderer import)
+            (error condition)))
+        (push (cons renderer import) (dmabuf-buffer-imports buffer))
+        (push (cons buffer import) (renderer-imports renderer))
+        import)))
+
+(defmethod release-dmabuf-buffer-import ((renderer gles2-renderer)
+                                         (buffer dmabuf-buffer))
+  "Forget RENDERER's import of BUFFER and free the driver objects behind it."
+  (let ((entry (assoc renderer (dmabuf-buffer-imports buffer))))
+    (when entry
+      (release-gles2-import renderer (cdr entry))
+      (setf (dmabuf-buffer-imports buffer)
+            (remove entry (dmabuf-buffer-imports buffer)))
+      (setf (renderer-imports renderer)
+            (remove (cdr entry) (renderer-imports renderer) :key #'cdr))
+      t)))
+
+(defmethod composite-buffer ((target gles2-target) (buffer dmabuf-buffer)
+                             &key (x 0) (y 0) width height (transform 0) (filter :nearest))
+  "Draw a client's linux-dmabuf buffer, through the texture its import made.
+
+The channel order is the EGL import's job, not ours: EGL_EXT_image_dma_buf_import
+defines the texture's RGBA components from the DRM fourcc, so a BGRA-ordered buffer
+samples as the same colour as an RGBA-ordered one.  That is the one place this path
+differs from the wl_shm upload, where the byte order is ours to get wrong (D76)."
+  (let ((import (and (buffer-drawable-p buffer)
+                     (dmabuf-buffer-import (target-renderer target) buffer))))
+    (when import
+      (bind-target target)
+      (let* ((renderer (target-renderer target))
+             (buffer-width (buffer-pixel-width buffer))
+             (buffer-height (buffer-pixel-height buffer))
+             (display-width (or width buffer-width))
+             (display-height (or height buffer-height))
+             (opaque (buffer-opaque-p buffer)))
+        (if opaque
+            (%gl-disable +gl-blend+)
+            (progn (%gl-enable +gl-blend+)
+                   (%gl-blend-func +gl-one+ +gl-one-minus-src-alpha+)))
+        (unwind-protect
+             (call-with-clip target
+                             (lambda ()
+                               (draw-texture renderer target
+                                             (gles2-dmabuf-import-texture import)
+                                             x y display-width display-height
+                                             buffer-width buffer-height transform filter
+                                             opaque)))
+          (%gl-disable +gl-blend+)))
+      t)))
 
 (defmethod copy-target-region ((source gles2-target) (target gles2-target) region)
   "Copy REGION of SOURCE into TARGET by drawing SOURCE's texture at 1:1.
@@ -1288,6 +1428,12 @@ A second call is a no-op, which is the promise a compositor restart needs."
   (let ((display (gles2-renderer-display renderer))
         (context (gles2-renderer-context renderer)))
     (unless (cffi:null-pointer-p display)
+      ;; A client's imports are ours to free: a compositor that exits with live
+      ;; buffers should not leave the driver's page tables to the process teardown,
+      ;; and every entry knows which buffer's alist to clean too (D72).
+      (dolist (entry (copy-list (renderer-imports renderer)))
+        (release-dmabuf-buffer-import renderer (car entry)))
+      (setf (renderer-imports renderer) nil)
       (%egl-make-current display (cffi:null-pointer) (cffi:null-pointer)
                          (cffi:null-pointer))
       (dolist (program (remove nil (list (renderer-solid-program renderer)
@@ -1319,6 +1465,17 @@ A second call is a no-op, which is the promise a compositor restart needs."
   "True when the driver can import a specific modifier, not only the linear case."
   (member "EGL_EXT_image_dma_buf_import_modifiers"
           (gles2-renderer-egl-extensions renderer) :test #'string=))
+
+(defmethod renderer-dmabuf-p ((renderer gles2-renderer))
+  "A GPU renderer serves a dma-buf client when it can import and has a format to offer.
+
+CHECK-GLES2-RENDERER is the same three questions phase 5 asks of the context, asked
+here so that the protocol half cannot promise an import the renderer cannot do (D72)."
+  (check-gles2-renderer renderer))
+
+(defmethod renderer-dmabuf-formats ((renderer gles2-renderer))
+  "The driver's own answer, cached at open time by QUERY-DMABUF-FORMATS."
+  (gles2-renderer-dmabuf-formats renderer))
 
 (defun check-gles2-renderer (renderer)
   "True when RENDERER is what a GPU renderer has to be to be useful.
