@@ -61,7 +61,7 @@ The scripts go through `wayland.test.runner`, which names the twenty suites inst
 Rove find them from the system. Rove's lookup maps each fasl back to its source, which only
 holds when the fasl is in ASDF's user cache; a build with a different output translation (a
 cold-cache check, a packager) would otherwise run zero suites and report success. The runner
-also fails when a named suite is missing or empty, so "green" always means 532 tests ran.
+also fails when a named suite is missing or empty, so "green" always means 540 tests ran.
 
 `wayland.test.data-device` is the newest suite and the reason it exists is worth a sentence:
 GDK binds `wl_seat` only after it has seen `wl_compositor` **and** `wl_data_device_manager`
@@ -511,7 +511,7 @@ Phase 4's first half adds the twenty-first:
     id by `ADDFB`, released by `RMFB`, and destroyed. Finally the claims that make it safe to run
     on a working desktop: the connector state from sysfs is **identical** before and after, the
     device still reports that it was never master, and the descriptor count is flat. On the
-    machine this was written on: 37 checks, `card1` (`amdgpu` 3.64.0) with 4 CRTCs, `DP-1`
+    machine this was written on: **49 checks**, `card1` (`amdgpu` 3.64.0) with 4 CRTCs, `DP-1`
     disconnected, `HDMI-A-1` connected at 600x340 mm, 29 modes of which the preferred is
     3840x2160 at 594000 kHz (60.000 Hz), a 3840x2160 dumb buffer at pitch 15360 and 33177600
     bytes, and framebuffer 158 added and removed. Two shapes of card were found to need
@@ -520,13 +520,31 @@ Phase 4's first half adds the twenty-first:
     excluded from the comparison by name, and a virtual card's uevent names a faux device
     (`faux_driver` for `vkms`) so the driver-name comparison is exempted only for a virtual
     driver, with the `/sys` name printed instead. When more than one card has a connector, the
-    clause probes the real one first and says which it did not probe. No card, or a card this user was not given
+    clause probes the real one first and says which it did not probe.
+    Since D83 the clause also reads the card's **atomic** half without changing anything, and
+    those twelve checks are most of the difference between 37 and 49: the client capability
+    that asks "do you commit atomically" (setting it is the only form the question has); the
+    plane list with universal planes on, every plane's kind taken from its own `type`
+    property (11 planes here: 4 primary, 3 overlay, 4 cursor); for the connected connector's
+    CRTC a primary plane that can sample XRGB8888 and carries all ten properties an atomic
+    commit names (`CRTC_ID`, `FB_ID`, `SRC_X/Y/W/H`, `CRTC_X/Y/W/H`), and a cursor plane that
+    takes ARGB8888 and nothing else; the CRTC's `ACTIVE` and `MODE_ID` and the connector's
+    `CRTC_ID`; the cursor plane's picture size from `DRM_CAP_CURSOR_WIDTH/HEIGHT` (256x256
+    here); and a **complete modeset request** -- the one `drm-atomic-set-mode` builds, property
+    for property -- committed `TEST_ONLY`, where the kernel answers **EACCES** because this
+    process does not hold master. That refusal is the check and not the failure: on a machine
+    in use it is the right answer, and it proves the request marshalled and reached the
+    kernel's permission check rather than failing on a property name. No card, or a card this user was not given
     (`EACCES`), exits 77 and the gate reports **SKIP** rather than failing: neither is a defect
     in the code, and a gate that goes red on a machine without `/dev/dri` teaches people to
-    ignore it. Twenty-two unit tests (`tests/unit/drm.lisp`, suite 14) pin the parts a card cannot isolate: refresh arithmetic in integer millihertz, mode
+    ignore it. Twenty-five unit tests (`tests/unit/drm.lisp`, suite 14) pin the parts a card cannot isolate: refresh arithmetic in integer millihertz, mode
     choice as a total order, connector naming and status, pixel addressing through a padded
     pitch over a real memfd, and -- through a recording device -- the arguments of `CREATE_DUMB`
-    and `ADDFB` and the release order `RMFB -> munmap -> DESTROY_DUMB`.
+    and `ADDFB` and the release order `RMFB -> munmap -> DESTROY_DUMB`; since D83 the
+    arithmetic atomic KMS is made of (16.16 fixed point including a negative plane position,
+    the kernel's plane-type numbers as keywords, and the cursor plane's rectangle with its
+    hotspot subtracted before scaling) and the fourcc a dumb buffer's *depth* chooses
+    (24/32 = XRGB8888, 32/32 = ARGB8888).
 
 Phase 4's second half adds the twenty-second:
 
@@ -555,11 +573,43 @@ Phase 4's second half adds the twenty-second:
     buffer at the driver's pitch, checks the pointer's pixels are in the buffer and the padding
     was not written, and presents that frame; the hardware-free half of the same claim (a padded
     memfd instead of a dumb buffer) is the `wayland.test.drm-frame` suite, six tests.
+    Since D83 the clause also asks *how* the screen was programmed, which a legacy session
+    could not say: that the mode went in as one atomic commit through a named primary plane,
+    and -- when the card lists one -- that the pointer has a plane of its own. It uploads an
+    opaque 8x8 ARGB image into that plane, puts it down at (8,8), checks it is shown and that
+    one upload and one move were counted, hides it, and checks the plane is off and nothing
+    was uploaded twice. Hiding a plane means clearing *everything* that makes it enabled --
+    `FB_ID`, `CRTC_ID` and both rectangles -- because a request that clears only `FB_ID`
+    leaves the old CRTC and rectangle in the plane's state and the kernel refuses it as
+    `enabling inactive plane without framebuffer` (EINVAL, measured on vkms); and the cursor
+    plane's commits block rather than being `NONBLOCK`, because the kernel refuses a
+    nonblocking commit that would get ahead of the previous one on the same plane (EBUSY,
+    also measured on vkms) -- a blocking commit stalls on nothing but the commit before last.
+    On vkms the clause is **42 checks, 0 failed** -- measured on 2026-11-29 after four runs
+    that each found a defect (two in the cursor plane's commit, two in these checks): the mode
+    set atomically through a named primary plane, the pointer shown, moved and hidden on its
+    plane with one upload and one move counted, a scene frame retired, three atomic flips with
+    their user-data counted (2, 3, 4) and sequences that only go forward, the restore, master
+    dropped, no descriptor leaked, and the connector's identity, plug state and mode table
+    unchanged. Two of its own questions had to be asked differently, because vkms has kernel
+    **fbdev emulation** (`vkmsdrmfb` with fbcon): the console re-programs the screen
+    *asynchronously* when the last master goes, and a CRTC that named a framebuffer freed with
+    a killed session cannot be restored, so (a) "what did the restore leave" is answered by
+    `drm-scanout-restored-state`, read by the close while the card is still held, rather than
+    by a GETCRTC afterwards, and (b) the sysfs comparison waits for the state to settle and,
+    when the saved framebuffer was dead, checks that no connector's identity, plug state or
+    mode table changed and prints what the console did with the power state. The flip loop
+    compares each completion's user-data with what the device's counter said *before* the
+    flip (the scene's own frame was a flip too), and a restore whose saved framebuffer the
+    card no longer lists -- the wreckage of a session that was killed -- restores the CRTC as
+    off and says so rather than expecting an id back that cannot exist. On a driver without atomic commits the legacy checks still run and the
+    note says which path was taken, because a fallback nobody can read is a bug with a
+    workaround.
     Four answers are **SKIP** and not failure: no `vkms`, no connected connector, `EACCES` on
     `SET MASTER` (it is a privileged ioctl, so the clause wants root), and `EBUSY` because
     another master owns the card. The last one is not hypothetical: on this machine, loading
     vkms made the live compositor claim the card, and the clause refused it -- which is the
-    behaviour the skip exists for. Seventy-five unit tests (`tests/unit/drm-modeset.lisp`,
+    behaviour the skip exists for. Eighty-nine unit tests (`tests/unit/drm-modeset.lisp`,
     suite 15) pin what a card cannot isolate: a mode written into the ABI struct and read back
     field for field, the event parser (several events per read, a partial record, an unknown
     kind, a corrupt length), the scanout's order of operations on a recording device

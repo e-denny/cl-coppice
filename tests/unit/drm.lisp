@@ -484,3 +484,55 @@ over ownership, not a loan")))
       (ok (= 2 (length paths)) "two cards and nothing else")
       (ok (uiop:string-suffix-p (first paths) "/card0") "sorted, card0 first")
       (ok (uiop:string-suffix-p (second paths) "/card1") "then card1"))))
+
+;;; ---------------------------------------------------------------------------
+;;; The atomic path's arithmetic, without a card (D83)
+;;; ---------------------------------------------------------------------------
+;;
+;; Atomic KMS is an interface of names and numbers: property names the driver has,
+;; enum values it chose, rectangles in two different units.  What can go wrong in a
+;; way no frame would show is the conversion -- 16.16 fixed point, a negative
+;; position two's-complemented in a uint64, a plane type read as the wrong kind --
+;; so those are functions and they are tested here.  What only a card can answer
+;; (does this driver have the properties, does the kernel accept the request) is
+;; clause 21's and clause 22's business.
+
+(deftest a-plane-rectangle-is-fixed-point-inside-a-whole-pixel-destination
+  (ok (= 0 (drm:drm-fixed-16-16 0)) "zero is zero in 16.16")
+  (ok (= #x10000 (drm:drm-fixed-16-16 1)) "one pixel is one, shifted sixteen")
+  (ok (= #x400000 (drm:drm-fixed-16-16 64)) "a whole cursor width")
+  (ok (= #x0F000000 (drm:drm-fixed-16-16 3840)) "a 4K width, still inside 32 bits")
+  ;; A plane may hang off the left or top edge, so CRTC_X/Y are signed -- and they
+  ;; travel in the low 32 bits of a uint64 property value.
+  (ok (= #xFFFF0000 (drm:drm-fixed-16-16 -1)) "minus one is two's complement, not a sign bit")
+  (ok (= (- (ash 1 32) #x10000) (drm:drm-fixed-16-16 -1))
+      "the low thirty-two bits of the two's complement, which is how a uint64 property
+carries a signed position"))
+
+(deftest the-kernels-plane-type-numbers-become-our-keywords
+  (ok (eq :overlay (drm:drm-plane-type-keyword 0)) "0 is an overlay plane")
+  (ok (eq :primary (drm:drm-plane-type-keyword 1)) "1 is the primary plane")
+  (ok (eq :cursor (drm:drm-plane-type-keyword 2)) "2 is the cursor plane")
+  (ok (eq :unknown (drm:drm-plane-type-keyword 3)) "and a number the kernel may add later is
+not silently the cursor"))
+
+(deftest a-cursor-plane-rectangle-subtracts-its-hotspot-before-scaling
+  ;; The software cursor's arithmetic, in the one place the hardware path can
+  ;; disagree with it: a pointer that jumps by its hotspot when a scale-2 output
+  ;; picks up the plane is a bug a person reports as "the cursor is offset".
+  (flet ((rect (x y hotspot-x hotspot-y width height &key (scale 1) (buffer-scale 1))
+           (multiple-value-list
+            (drm:drm-cursor-plane-rect x y hotspot-x hotspot-y width height
+                                       :scale scale :buffer-scale buffer-scale))))
+    (ok (equal '(10 20 24 24) (rect 10 20 0 0 24 24))
+        "at scale 1 with no hotspot, the plane sits where the pointer is")
+    (ok (equal '(8 18 24 24) (rect 10 20 2 2 24 24))
+        "the hotspot moves the image up and left, as the protocol says")
+    (ok (equal '(20 40 48 48) (rect 10 20 0 0 24 24 :scale 2))
+        "a scale-2 output doubles both the position and the size")
+    (ok (equal '(16 36 48 48) (rect 10 20 2 2 24 24 :scale 2))
+        "and the hotspot is subtracted before the doubling, not after")
+    (ok (equal '(10 20 12 12) (rect 10 20 0 0 24 24 :buffer-scale 2))
+        "a client that drew at buffer scale 2 is shown at its layout size")
+    (ok (equal '(-4 -4 24 24) (rect 10 20 14 24 24 24))
+        "a pointer hanging off the top-left corner is a negative position, not a wrap")))

@@ -96,6 +96,7 @@ MSG_CMSG_CLOEXEC is a silent descriptor leak.")
    #:+emsgsize+
    #:+enoent+
    #:+eacces+
+   #:+eperm+
    #:+eexist+
    #:+enotsup+
    #:+enosys+

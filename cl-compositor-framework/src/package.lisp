@@ -460,6 +460,7 @@ nothing about seats, toplevels or focus.")
    #:scene-clear-overlay
    #:scene-cursor
    #:scene-cursor-visible-p
+   #:scene-cursor-drawn-elsewhere-p
    #:scene-cursor-surface
    #:scene-cursor-hotspot-x
    #:scene-cursor-hotspot-y
@@ -792,6 +793,7 @@ project keeps rather than works around.")
    #:drm-scanout-front
    #:drm-scanout-frames
    #:drm-scanout-master-p
+   #:drm-scanout-restored-state
    #:drm-scanout-last-event
    #:drm-scanout-open-p
    #:drm-scanout-width
@@ -801,6 +803,67 @@ project keeps rather than works around.")
    #:drm-scanout-next-buffer
    #:drm-scanout-present
    #:drm-scanout-present-next
+   ;; atomic KMS: properties, planes, and the pointer on a plane (D83)
+   #:drm-device-atomic-p
+   #:drm-atomic-available-p
+   #:drm-forget-properties
+   #:drm-property-table
+   #:drm-property-id
+   #:drm-property-value
+   #:drm-property-names
+   #:drm-property-description
+   #:drm-property-enum-value
+   #:drm-plane
+   #:drm-plane-id
+   #:drm-plane-type
+   #:drm-plane-possible-crtcs
+   #:drm-plane-formats
+   #:drm-plane-crtc-id
+   #:drm-plane-fb-id
+   #:drm-planes
+   #:drm-plane-for-crtc
+   #:drm-plane-type-keyword
+   #:drm-fixed-16-16
+   #:drm-atomic-request
+   #:atomic-set
+   #:atomic-set-connector
+   #:atomic-set-crtc
+   #:atomic-set-plane
+   #:atomic-set-plane-rect
+   #:atomic-commit
+   #:drm-mode-blob
+   #:drm-destroy-blob
+   #:drm-atomic-set-mode
+   #:drm-atomic-page-flip
+   #:+atomic-test-only+
+   #:+atomic-nonblock+
+   #:+atomic-allow-modeset+
+   #:+client-cap-atomic+
+   #:+client-cap-universal-planes+
+   #:+plane-type-overlay+
+   #:+plane-type-primary+
+   #:+plane-type-cursor+
+   #:+cap-cursor-width+
+   #:+cap-cursor-height+
+   #:+drm-mode-object-crtc+
+   #:+drm-mode-object-connector+
+   #:+drm-mode-object-plane+
+   #:drm-scanout-atomic-p
+   #:drm-scanout-atomic-note
+   #:drm-scanout-plane
+   #:drm-scanout-cursor-plane
+   #:drm-scanout-cursor-buffer
+   #:drm-scanout-cursor-available-p
+   #:drm-scanout-cursor-size
+   #:drm-scanout-cursor-uploads
+   #:drm-scanout-cursor-moves
+   #:drm-scanout-cursor-shown-p
+   #:drm-cursor-plane-rect
+   #:drm-cursor-buffer-fits-p
+   #:drm-scanout-upload-cursor
+   #:drm-scanout-upload-cursor-rows
+   #:drm-scanout-commit-cursor
+   #:drm-scanout-hide-cursor
    #:drm-scanout-target
    #:drm-scanout-render
    ;; the kernel-call protocol
@@ -1051,7 +1114,10 @@ frame clock, and `read-pixels' for golden tests (docs/memory-and-rendering.md §
    #:compositor-cursor-y
    #:seat-pointer-cursor-image
    #:sync-cursor-image
+   #:sync-hardware-cursor
    #:compositor-cursor-visible-p
+   #:compositor-cursor-mover
+   #:compositor-cursor-plane-p
    #:compositor-placement-x
    #:compositor-placement-y
    #:on-new-toplevel
@@ -1107,6 +1173,7 @@ frame clock, and `read-pixels' for golden tests (docs/memory-and-rendering.md §
                     (#:session #:cf.session)
                     (#:render #:cf.render)
                     (#:pix #:cf.render.pixman)
+                    (#:srv #:wayland.server)
                     (#:scene #:cf.scene))
   (:documentation
    "The card a seat hands out -- the VT backend (docs/framework.md §2, 4d-3).
@@ -1144,6 +1211,7 @@ the compositor's (D58's DRM-SCANOUT-RENDER is what draws into the buffer).")
    #:vt-output-enable-count
    #:vt-output-disable-count
    #:vt-output-hotplug-count
+   #:vt-output-cursor-errors
    ;; hotplug, as a question rather than an event (D62)
    #:pump-vt-hotplug
    #:blank-vt-output
@@ -1310,6 +1378,9 @@ that, so a compositor chooses it by binding START-SWITCHER.")
                 #:seat-pointer-cursor-image
                 #:sync-cursor-image
                 #:compositor-cursor-visible-p
+                #:compositor-cursor-mover
+                #:compositor-cursor-plane-p
+                #:sync-hardware-cursor
                 #:compositor-placement-x
                 #:compositor-placement-y
                 #:on-new-toplevel
@@ -1465,7 +1536,10 @@ docs/framework.md §1 follow.")
    #:compositor-cursor-y
    #:seat-pointer-cursor-image
    #:sync-cursor-image
+   #:sync-hardware-cursor
    #:compositor-cursor-visible-p
+   #:compositor-cursor-mover
+   #:compositor-cursor-plane-p
    #:compositor-placement-x
    #:compositor-placement-y
    #:on-new-toplevel

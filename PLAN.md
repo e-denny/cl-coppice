@@ -544,11 +544,15 @@ still owed.
   are next.
 - `cf.backend.drm` gains the atomic path: property enumeration, `ATOMIC` commits with
   `ALLOW_MODESET`/`NONBLOCK`, plane assignment (primary, cursor, overlay), test commits
-  for mode changes, rollback on failure.
+  for mode changes, rollback on failure.  **Landed as 5f** (D83): the primary plane and
+  the cursor plane, with the legacy SETCRTC/PAGE_FLIP path kept as a recorded fallback;
+  overlay planes are still listed and unassigned.
 - `zwp_linux_dmabuf_v1`: params, plane fds and modifiers, `EGL_EXT_image_dma_buf_import`
   (+`_modifiers`), format/modifier feedback, fallback to shm when import fails.
-- Hardware cursor plane with software fallback; direct scanout for fullscreen buffers
-  when the format/modifier allows.
+- Hardware cursor plane with software fallback (**landed as 5f**, D83: a client's shm
+  cursor image or the built-in arrow goes to the plane, a dma-buf or turned image keeps
+  the composited pointer, and a motion the plane handles costs no frame); direct scanout
+  for fullscreen buffers when the format/modifier allows.
 - `wl_shm` gains the remaining formats and `wl_shm.release`.
 
 **Exit gate**
@@ -685,6 +689,41 @@ reading **0 calls, 0 octets** with its frame byte-identical to the reference ren
 import is a page table over the client's own memory, not a copy of its pixels, so there is
 nothing to give back and the buffer's lifetime is still the bound), eviction on memory
 pressure, an asynchronous upload, and a padded-stride gate.
+
+**5f** landed as D83: atomic KMS and the pointer on a plane.  The screen is programmed by
+one atomic request -- the connector's `CRTC_ID`, the CRTC's `ACTIVE` and `MODE_ID` blob,
+and the primary plane's framebuffer and two rectangles -- which is *tested* with
+`TEST_ONLY` before it is committed with `ALLOW_MODESET`, and moved by a request that
+changes one property (`FB_ID`) with `PAGE_FLIP_EVENT|NONBLOCK`.  Every property name is
+read from the driver's own table, cached by object *and* type, and a missing one is a
+refusal to try; a driver without atomic commits falls back to SETCRTC and PAGE_FLIP with
+the reason kept on the scanout.  The cursor plane is found by type, filled from a dumb
+buffer created at **depth 32** (ARGB8888: a cursor needs its fourth byte) at the driver's
+`DRM_CAP_CURSOR_WIDTH/HEIGHT`, shown with `SRC_*` over the image and `CRTC_W/H` at the
+size it should appear, and hidden with `FB_ID` 0.  The compositor asks the backend for the
+pointer's fate (`:plane` or `:scene`), so a motion the plane handles does not dirty the
+output, and a frame draws a pointer only when told to.  Clause 21 grew twelve checks and
+is **49 checks, 0 failed** without master: 11 planes typed from their own properties, a
+primary plane with all ten properties a commit names, a cursor plane that takes only
+ARGB8888, and a full modeset request that reaches the kernel and is refused **EACCES**,
+which is the right answer on a machine in use.  Clause 22 gained the checks that need a
+screen (atomic modeset, an 8x8 image uploaded, moved and hidden on the plane) and **skips in
+the agent's own session**, which cannot take master.  On vkms it is **42 checks, 0 failed**:
+the mode set by one atomic commit through primary plane 35, the pointer shown, moved and
+hidden on its plane (256x256, ARGB8888) with one upload and one move counted, a scene frame
+retired, three atomic flips with user-data 2/3/4 and monotonic sequences, the restore, master
+dropped and no descriptor leaked.  It took five runs to get there, and the four failures were
+worth having: the plane's disable cleared only `FB_ID` (EINVAL), the cursor's commits were
+`NONBLOCK` (EBUSY, because the kernel refuses a nonblocking commit that gets ahead of the
+previous one on the same plane), the sysfs comparison raced the kernel's fbdev console, and
+the stale-framebuffer question was asked after the descriptor had been closed.  Run it on a
+screen of your own with:
+
+    sudo ./scripts/drm-modeset-gate.sh          # vkms, the gate's own default
+    sudo CL_DRM_MODESET_CARD=/dev/dri/card1 CL_DRM_MODESET_ALLOW=1 ./scripts/drm-modeset-gate.sh
+What it deliberately does not have yet: overlay planes (typed and unassigned), async
+flips, in-fence commits, plane rotation/`zpos`/`pixel blend mode`, a dma-buf cursor image
+on the plane, and an asynchronous cursor update.
 
 ### Phase 6 — `cl-coppice` v1: daily driver (12-17 weeks)
 

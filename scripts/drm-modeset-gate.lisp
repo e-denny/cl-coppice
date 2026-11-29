@@ -63,6 +63,24 @@
 (defun fd-count ()
   (length (uiop:directory-files #p"/proc/self/fd/")))
 
+(defun settled-sysfs-state (card &key (tries 40) (interval 0.025))
+  "CARD's connector state once it stops changing, or after TRIES polls.
+
+Dropping DRM master hands the screen to whatever else wants it, and on a card with
+kernel fbdev emulation -- vkms has one, `vkmsdrmfb' with fbcon attached -- the console
+re-programs the connector *asynchronously* when the last master goes.  Reading sysfs
+the instant after DRM-DROP-MASTER therefore reads the intermediate state, not what was
+left behind: this gate saw \"disabled/Off\" once and \"enabled/On\" a second later, and a
+safety check that races the kernel is not evidence of anything (D83)."
+  (loop with previous = (cf.backend.drm:drm-sysfs-state card)
+        repeat tries
+        do (sleep interval)
+           (let ((current (cf.backend.drm:drm-sysfs-state card)))
+             (when (equal previous current)
+               (return current))
+             (setf previous current))
+        finally (return previous)))
+
 (defun card-of (path)
   (string-right-trim "/" (file-namestring path)))
 
@@ -126,6 +144,10 @@ that will draw frames."
           (sysfs-before (cf.backend.drm:drm-sysfs-state card))
           (scanout nil)
           (saved nil)
+          ;; Whether the state to restore named a framebuffer the card still had.  Decided
+          ;; while the device is open -- the sysfs comparison at the end runs after the
+          ;; descriptor is closed, and asking a closed device is a DRM-ERROR (it was, once).
+          (saved-stale-p nil)
           (events '()))
       (note "card ~A (~A), driver ~A~@[ (/sys says ~A)~]"
             card path (cf.backend.drm:drm-device-driver-name device)
@@ -212,6 +234,53 @@ that will draw frames."
                           (cf.backend.drm:drm-crtc-width after)
                           (cf.backend.drm:drm-crtc-height after)))
 
+                 ;; --- how the screen is programmed, and the pointer on a plane (D83) ---
+                 ;;
+                 ;; Two things a legacy session could not ask: whether the mode was set
+                 ;; by one atomic commit of named properties, and whether the pointer is
+                 ;; on the cursor plane rather than in the frame.  Both are checked here
+                 ;; because this is the clause that is allowed to take a screen; on a
+                 ;; driver without atomic commits the gate says so and the legacy checks
+                 ;; below still run.
+                 (if (cf.backend.drm:drm-scanout-atomic-p scanout)
+                     (let ((plane (cf.backend.drm:drm-scanout-plane scanout)))
+                       (check (not (null plane))
+                              "the mode was set atomically, through primary plane ~A"
+                              (and plane (cf.backend.drm:drm-plane-id plane)))
+                       (if (not (cf.backend.drm:drm-scanout-cursor-available-p scanout))
+                           (note "this card lists no cursor plane; the pointer stays in the frame")
+                           (let ((cursor (cf.backend.drm:drm-scanout-cursor-plane scanout)))
+                             (multiple-value-bind (cursor-width cursor-height)
+                                 (cf.backend.drm:drm-scanout-cursor-size scanout)
+                               (check (plusp (* cursor-width cursor-height))
+                                      "the pointer has a plane ~D of its own (~Dx~D)"
+                                      (cf.backend.drm:drm-plane-id cursor)
+                                      cursor-width cursor-height)
+                               ;; An opaque 8x8 image: what a client's cursor is, in
+                               ;; miniature.  Upload, put it down, take it away.
+                               (let ((image (make-array (* 8 8 4)
+                                                        :element-type '(unsigned-byte 8)
+                                                        :initial-element #xFF)))
+                                 (check (cf.backend.drm:drm-scanout-upload-cursor
+                                         scanout image 8 8)
+                                        "an 8x8 ARGB image fit the plane's buffer")
+                                 (cf.backend.drm:drm-scanout-commit-cursor scanout 8 8 8 8)
+                                 (check (cf.backend.drm:drm-scanout-cursor-shown-p scanout)
+                                        "the pointer is on the plane at (8,8), 8x8")
+                                 (check (and (= 1 (cf.backend.drm:drm-scanout-cursor-uploads scanout))
+                                             (= 1 (cf.backend.drm:drm-scanout-cursor-moves scanout)))
+                                        "one upload and one move were counted")
+                                 (cf.backend.drm:drm-scanout-hide-cursor scanout)
+                                 (check (not (cf.backend.drm:drm-scanout-cursor-shown-p scanout))
+                                        "and hiding it turned the plane off")
+                                 (check (= 1 (cf.backend.drm:drm-scanout-cursor-uploads scanout))
+                                        "without uploading anything again"))))))
+                     ;; The *else* of the atomic test above, which is why it is outside
+                     ;; that LET: a note that runs on both paths would announce the
+                     ;; fallback on a card that took the atomic one (and did, once).
+                     (note "this driver has no atomic commits (~A); the legacy path programmed the screen"
+                           (cf.backend.drm:drm-scanout-atomic-note scanout)))
+
                  ;; --- paint each buffer, and read it back --------------------------
                  (let ((zero (cf.backend.drm:drm-scanout-buffer scanout 0))
                        (one (cf.backend.drm:drm-scanout-buffer scanout 1)))
@@ -271,10 +340,18 @@ that will draw frames."
                             "and it was our CRTC that retired it")))
 
                  ;; --- flip, and wait for the kernel to say so ----------------------
-                 (let ((start (wayland.ffi:monotonic-seconds)))
+                 (let ((start (wayland.ffi:monotonic-seconds))
+                       ;; The counter, not the loop index: the scene's frame above was
+                       ;; a flip too, and every flip on this device takes the next
+                       ;; number.  Asking what the next one will be, before queueing
+                       ;; it, is the only comparison that survives another caller.
+                       (frames-before (cf.backend.drm:drm-scanout-frames scanout)))
                    (dotimes (index 3)
                      (let* ((buffer (cf.backend.drm:drm-scanout-buffer
                                      scanout (mod index 2)))
+                            (expected-user-data
+                              (1+ (cf.backend.drm:drm-device-flips
+                                   (cf.backend.drm:drm-scanout-device scanout))))
                             (event (cf.backend.drm:drm-scanout-present scanout buffer
                                                                       :timeout-ms 2000)))
                        (push event events)
@@ -284,8 +361,8 @@ that will draw frames."
                               (getf event :tv-sec) (getf event :tv-usec))
                        (check (= crtc-id (getf event :crtc-id))
                               "flip ~D named our CRTC (~D)" (1+ index) crtc-id)
-                       (check (= (1+ index) (getf event :user-data))
-                              "flip ~D carried the user-data we sent"
+                       (check (= expected-user-data (getf event :user-data))
+                              "flip ~D carried the user-data we sent (~D)"
                               (1+ index) (getf event :user-data))))
                    (let* ((ordered (nreverse events))
                           (sequences (mapcar (lambda (event) (getf event :sequence)) ordered))
@@ -300,8 +377,9 @@ that will draw frames."
                      (check (equal times (sort (copy-list times) #'<=))
                             "the vblank timestamps only go forward: ~{~,6F~^, ~}" times)
                      (check (plusp elapsed) "the three flips took ~,3F s" elapsed)
-                     (check (= 3 (cf.backend.drm:drm-scanout-frames scanout))
-                            "the scanout counted three completed frames")))
+                     (check (= 3 (- (cf.backend.drm:drm-scanout-frames scanout)
+                                    frames-before))
+                            "the scanout counted three more completed frames")))
                  ))
         ;; --- give the card back -----------------------------------------------
         (when scanout
@@ -312,26 +390,81 @@ that will draw frames."
         (check (not (cf.backend.drm:drm-device-master-p device))
                "master was dropped")
         (when saved
-          (let ((restored (cf.backend.drm:drm-crtc-state device (cf.backend.drm:drm-crtc-id saved))))
-            (check (= (cf.backend.drm:drm-crtc-buffer-id saved)
-                      (cf.backend.drm:drm-crtc-buffer-id restored))
-                   "the CRTC scans out the framebuffer it did before (~D)"
-                   (cf.backend.drm:drm-crtc-buffer-id restored))
-            (check (equal (and (cf.backend.drm:drm-crtc-mode-valid-p saved)
-                               (cf.backend.drm:drm-mode-name (cf.backend.drm:drm-crtc-mode saved)))
-                          (and (cf.backend.drm:drm-crtc-mode-valid-p restored)
-                               (cf.backend.drm:drm-mode-name (cf.backend.drm:drm-crtc-mode restored))))
-                   "the CRTC is programmed with the mode it had before")))
+          ;; What the *restore* left, recorded by the close while this process still
+          ;; held the card; a fresh GETCRTC here would race the kernel's fbdev console,
+          ;; which re-takes the screen the moment the last master goes (D83).
+          (let* ((restored (or (and scanout (cf.backend.drm:drm-scanout-restored-state scanout))
+                               (cf.backend.drm:drm-crtc-state
+                                device (cf.backend.drm:drm-crtc-id saved))))
+                 ;; A saved framebuffer the card no longer lists is the wreckage of a
+                 ;; session that was killed: the kernel freed that memory with the
+                 ;; descriptor, so "restore" means switch the CRTC off and say so
+                 ;; rather than expect an id back that cannot exist (D83).
+                 (saved-framebuffer (cf.backend.drm:drm-crtc-buffer-id saved))
+                 (stale (and (plusp saved-framebuffer)
+                             (not (member saved-framebuffer
+                                          (cf.backend.drm:drm-inventory-framebuffers
+                                           (cf.backend.drm:drm-inventory device)))))))
+            (setf saved-stale-p stale)
+            (if stale
+                (progn
+                  (check (zerop (cf.backend.drm:drm-crtc-buffer-id restored))
+                         "the CRTC was naming framebuffer ~D from a dead process: ~
+restored as off" saved-framebuffer)
+                  (check (not (cf.backend.drm:drm-crtc-mode-valid-p restored))
+                         "and with no mode, which is how a CRTC is off"))
+                (progn
+                  (check (= saved-framebuffer (cf.backend.drm:drm-crtc-buffer-id restored))
+                         "the CRTC scans out the framebuffer it did before (~D)"
+                         saved-framebuffer)
+                  (check (equal (and (cf.backend.drm:drm-crtc-mode-valid-p saved)
+                                     (cf.backend.drm:drm-mode-name
+                                      (cf.backend.drm:drm-crtc-mode saved)))
+                                (and (cf.backend.drm:drm-crtc-mode-valid-p restored)
+                                     (cf.backend.drm:drm-mode-name
+                                      (cf.backend.drm:drm-crtc-mode restored))))
+                         "the CRTC is programmed with the mode it had before")))))
         (when (cf.backend.drm:drm-device-open-p device)
           (cf.backend.drm:close-drm-device device))
         (check (not (cf.backend.drm:drm-device-open-p device)) "the descriptor is closed")
         (check (= descriptors-before (fd-count))
                "no descriptor leaked (~D before, ~D after)" descriptors-before (fd-count))
-        (check (equal sysfs-before (cf.backend.drm:drm-sysfs-state card))
-               "the kernel's connector state is identical to before the probe")
-        (unless (equal sysfs-before (cf.backend.drm:drm-sysfs-state card))
-          (note "before: ~S" sysfs-before)
-          (note "after:  ~S" (cf.backend.drm:drm-sysfs-state card)))
+        ;; The safety claim, in two shapes.  Normally the kernel's connector state is
+        ;; *identical*: the probe took the screen, painted on it and put it back.  A card
+        ;; that was left naming a framebuffer nobody owns -- the wreckage of a killed
+        ;; session -- cannot be put back, and the restore switches the CRTC off; then the
+        ;; claim is the precise one: nothing about the connectors changed except the power
+        ;; state of the one this probe had to switch off, and it says why.
+        (let* ((sysfs-after (settled-sysfs-state card))
+               (saved-framebuffer (and saved (cf.backend.drm:drm-crtc-buffer-id saved)))
+               (stale saved-stale-p)
+               (payload (lambda (state)
+                          (mapcar (lambda (entry)
+                                    (list :name (getf entry :name)
+                                          :status (getf entry :status)
+                                          :modes (getf entry :modes)))
+                                  state))))
+          (cond
+            ((equal sysfs-before sysfs-after)
+             (check t "the kernel's connector state is identical to before the probe"))
+            ;; The card was in the wreckage of a session that was killed: the frame it
+            ;; named had been freed with that session's descriptor, so the restore could
+            ;; switch the CRTC off and do nothing else.  What must still hold is the part
+            ;; this gate is responsible for: no connector changed identity, plug state or
+            ;; mode table, and the power state that did change is the console's to set.
+            (stale
+             (check (equal (funcall payload sysfs-before) (funcall payload sysfs-after))
+                    "no connector's identity, plug state or mode table changed")
+             (note "the card was naming framebuffer ~D from a dead process, so the CRTC ~
+was restored off and the console re-took the screen: ~S -> ~S"
+                   saved-framebuffer
+                   (mapcar (lambda (entry) (getf entry :enabled)) sysfs-before)
+                   (mapcar (lambda (entry) (getf entry :enabled)) sysfs-after)))
+            (t
+             (check nil "the kernel's connector state changed and this was not ~
+a stale framebuffer")
+             (note "before: ~S" sysfs-before)
+             (note "after:  ~S" sysfs-after))))
         (finish "~A (~A) took master, set ~A, retired 3 page flips, restored the CRTC and dropped master"
                 card (cf.backend.drm:drm-device-driver-name device)
                 (and scanout (cf.backend.drm:drm-mode-name

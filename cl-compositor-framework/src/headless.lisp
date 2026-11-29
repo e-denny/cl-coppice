@@ -145,6 +145,16 @@ SLOT-VALUE shows a different one."))
    ;; keeping a second copy that can disagree.  The seat's pointer position is
    ;; surface-local, which is a different number by design (D32).
    (cursor-visible-p :initform t :accessor compositor-cursor-visible-p)
+   ;; A backend function that draws the pointer itself -- a DRM cursor plane (D83)
+   ;; -- or NIL when the scene draws it.  Installed and removed by the backend that
+   ;; owns the plane; one slot rather than a flag plus a hook, because "the pointer
+   ;; is on a plane" and "here is how to move it" are the same statement.
+   (cursor-mover :initform nil :accessor compositor-cursor-mover)
+   ;; What the mover answered last time.  A pointer that changes hands -- from a
+   ;; plane to a composited one or back -- leaves a stale image on the screen if
+   ;; nothing repaints it, so the change is recorded and forces the next frame to be
+   ;; a full one (D83).
+   (cursor-plane-p :initform nil :accessor compositor-cursor-plane-p)
    ;; Where the next toplevel goes: a cascade, so two windows are two windows.
    (placement-x :initform 0 :accessor compositor-placement-x)
    (placement-y :initform 0 :accessor compositor-placement-y)
@@ -692,6 +702,27 @@ the wrong picture (D41)."
               (scene:scene-cursor-hotspot-y scene) (or hotspot-y 0))
         (setf (compositor-dirty-p compositor) t)))))
 
+(defun sync-hardware-cursor (compositor)
+  "Let the backend put the pointer wherever the scene says it is: :PLANE or :SCENE.
+
+:PLANE means a cursor plane owns the pointer now -- it moved it, showed it or hid it --
+so the frame about to be drawn must not paint one.  :SCENE means it does not (no
+plane, no output, an image a plane cannot sample) and the frame must.  Both are
+answers; NIL is the third, for a compositor with no mover at all, and it means :SCENE.
+
+Called before the draw (RENDER-FRAME, next to SYNC-CURSOR-IMAGE) and after a motion
+that no frame will follow, because a pointer that waits for a client to damage
+something lags every drag (D83)."
+  (let ((mover (compositor-cursor-mover compositor)))
+    (let ((answer (if (null mover) :scene (or (funcall mover) :scene))))
+      (unless (eq answer (compositor-cursor-plane-p compositor))
+        (setf (compositor-cursor-plane-p compositor) answer)
+        ;; The pointer changed hands: whatever frame is on screen may hold the other
+        ;; kind of pointer, at the other position.  Repaint it all once (D83).
+        (setf (compositor-dirty-p compositor) t)
+        (invalidate-output compositor))
+      answer)))
+
 ;;; ---------------------------------------------------------------------------
 ;;; The focus stack (D45)
 ;;;
@@ -1030,8 +1061,11 @@ takes the pointer away (D43), and the one case where nothing can continue."
         (update-pointer compositor)
         (multiple-value-bind (grab-x grab-y) (clamp-pointer compositor x y)
           (grab:grab-motion grab grab-x grab-y))))
-  ;; The cursor moved, so the frame changed even if no client did anything.
-  (mark-dirty compositor))
+  ;; The cursor moved, so the frame changed even if no client did anything -- unless
+  ;; a plane draws the pointer, in which case the frame did not change at all and
+  ;; marking it dirty would be paying for a picture that is already on screen (D83).
+  (when (eq :scene (sync-hardware-cursor compositor))
+    (mark-dirty compositor)))
 
 (defun inject-pointer-leave (compositor)
   "The pointer is no longer over the output at all: park it, drop the focus, end a grab.
@@ -1046,7 +1080,10 @@ where 'the pointer is outside' really does mean 'there is no pointer any more'."
   (when (compositor-grab compositor)
     (end-active-grab compositor :reason :pointer-left-output))
   (update-pointer compositor)
-  (mark-dirty compositor))
+  ;; A plane is told the pointer is gone and the frame is left alone; a composited
+  ;; pointer has to be erased by the next frame, so that one is marked dirty (D83).
+  (when (eq :scene (sync-hardware-cursor compositor))
+    (mark-dirty compositor)))
 
 (defparameter +pointer-buttons+
   '((:left . #x110) (:right . #x111) (:middle . #x112)))
@@ -1413,11 +1450,21 @@ because those are answers to clients, not to pixels (D48)."
       ;; draws what it is told.  One flag, projected here rather than duplicated:
       ;; a nested session is a compositor whose pointer is drawn by its parent, and
       ;; it says so with COMPOSITOR-CURSOR-VISIBLE-P (D39).
-      (setf (scene:scene-cursor-visible-p scene) (compositor-cursor-visible-p compositor))
       ;; The client's pointer image is not a thing a frame is told about; it is a
       ;; thing a frame asks for (D41).  Before the draw, so the frame that is about
       ;; to be presented already has the right picture.
       (sync-cursor-image compositor)
+      ;; A backend that draws the pointer itself does it here too -- and may give up
+      ;; (see SYNC-HARDWARE-CURSOR), which is why the scene is told afterwards.
+      ;; Two different questions, and the scene is told both.  CURSOR-VISIBLE-P is
+      ;; whether a pointer should be seen at all (a nested session sets it to NIL
+      ;; because its parent draws one, D39); CURSOR-DRAWN-ELSEWHERE-P is whether a
+      ;; plane is drawing it, in which case the frame must contain neither the
+      ;; built-in arrow nor a client's image (D83).
+      (setf (scene:scene-cursor-visible-p scene)
+            (compositor-cursor-visible-p compositor)
+            (scene:scene-cursor-drawn-elsewhere-p scene)
+            (eq :plane (sync-hardware-cursor compositor)))
       (prune-surfaces compositor)
       ;; A popup's place is a function of its parent's place, and its parent may have
       ;; moved since the last frame (a drag, a resize, a cycle).  Asked here, before

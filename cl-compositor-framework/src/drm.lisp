@@ -149,6 +149,48 @@
   (sequence :uint32)
   (crtc-id :uint32))
 
+(cffi:defcstruct drm-mode-object-properties
+  (count-props :uint32)
+  (props :pointer)
+  (prop-values :pointer))
+
+(cffi:defcstruct drm-mode-property
+  (prop-id :uint32)
+  (flags :uint32)
+  (name :char :count 32)
+  (count-values :int)
+  (values :pointer)
+  (count-enums :int)
+  (enums :pointer)
+  (count-blobs :int)
+  (blob-ids :pointer))
+
+(cffi:defcstruct drm-mode-property-enum
+  (value :uint64)
+  (name :char :count 32))
+
+(cffi:defcstruct drm-mode-plane
+  (count-formats :uint32)
+  (formats :pointer)
+  (plane-id :uint32)
+  (crtc-id :uint32)
+  (fb-id :uint32)
+  (crtc-x :uint32)
+  (crtc-y :uint32)
+  (x :uint32)
+  (y :uint32)
+  (possible-crtcs :uint32)
+  (gamma-size :uint32))
+
+(cffi:defcstruct drm-mode-plane-res
+  (count-planes :uint32)
+  (planes :pointer))
+
+(cffi:defcstruct drm-mode-property-blob
+  (id :uint32)
+  (length :uint32)
+  (data :pointer))
+
 (defun check-layouts ()
   "Refuse to load if a transcribed struct does not match this libdrm's ABI.
 
@@ -173,7 +215,26 @@ sizes, which is the same assumption wayland.ffi's socket check already makes."
                  (= 40 (offset '(:struct drm-mode-connector) 'modes))
                  (= 28 (offset '(:struct drm-mode-crtc) 'mode))
                  (= 8 (offset '(:struct drm-event-vblank) 'user-data))
-                 (= 24 (offset '(:struct drm-event-vblank) 'sequence)))
+                 (= 24 (offset '(:struct drm-event-vblank) 'sequence))
+                 ;; libdrm's own structs, read by the atomic path (measured against
+                 ;; xf86drmMode.h on this machine: property 88 with its name at 8 and
+                 ;; its enum table at 64, plane 56 with its format list at 8, the
+                 ;; object-property list 24 with its two arrays at 8 and 16).
+                 (= 24 (size '(:struct drm-mode-object-properties)))
+                 (= 8 (offset '(:struct drm-mode-object-properties) 'props))
+                 (= 16 (offset '(:struct drm-mode-object-properties) 'prop-values))
+                 (= 88 (size '(:struct drm-mode-property)))
+                 (= 8 (offset '(:struct drm-mode-property) 'name))
+                 (= 64 (offset '(:struct drm-mode-property) 'enums))
+                 (= 40 (size '(:struct drm-mode-property-enum)))
+                 (= 8 (offset '(:struct drm-mode-property-enum) 'name))
+                 (= 56 (size '(:struct drm-mode-plane)))
+                 (= 8 (offset '(:struct drm-mode-plane) 'formats))
+                 (= 16 (offset '(:struct drm-mode-plane) 'plane-id))
+                 (= 16 (size '(:struct drm-mode-plane-res)))
+                 (= 8 (offset '(:struct drm-mode-plane-res) 'planes))
+                 (= 16 (size '(:struct drm-mode-property-blob)))
+                 (= 8 (offset '(:struct drm-mode-property-blob) 'data)))
       (error "cf.backend.drm: the transcribed DRM structs do not match this libdrm; check them against xf86drm.h, xf86drmMode.h and libdrm/drm_mode.h"))))
 
 (eval-when (:load-toplevel :execute)
@@ -213,6 +274,51 @@ drivers.")
 (defconstant +event-buffer-size+ 1024)
 
 ;;; ---------------------------------------------------------------------------
+;;; Constants the atomic path adds (D83)
+;;; ---------------------------------------------------------------------------
+;;
+;; Atomic KMS is not a different API so much as the same objects set by *name*:
+;; a request is a list of (object, property, value) triples, and the kernel either
+;; applies all of them or none.  That is why the properties have to be discovered
+;; rather than assumed -- there is no header that says a CRTC has an ACTIVE, a
+;; driver may not have one -- and why the enum values below are read out of the
+;; kernel's own property tables rather than written down here.
+
+;; drmSetClientCap
+(defconstant +client-cap-universal-planes+ 2
+  "DRM_CLIENT_CAP_UNIVERSAL_PLANES: list every plane, not just the primary ones.")
+(defconstant +client-cap-atomic+ 3
+  "DRM_CLIENT_CAP_ATOMIC: the answer is whether this driver has atomic modesetting.
+
+The capability is not a GET_CAP: the only way to ask is to set the client cap, and
+libdrm/kernel have always spelled that as a request that fails cleanly on a driver
+without atomic commits.")
+
+;; drmModeAtomicCommit flags (the page-flip bit above is part of the same word)
+(defconstant +atomic-test-only+ #x0100)
+(defconstant +atomic-nonblock+ #x0200)
+(defconstant +atomic-allow-modeset+ #x0400)
+
+;; A plane's "type" property values.
+(defconstant +plane-type-overlay+ 0)
+(defconstant +plane-type-primary+ 1)
+(defconstant +plane-type-cursor+ 2)
+
+;; The object types a property list is asked for (DRM_MODE_OBJECT_*).
+(defconstant +drm-mode-object-crtc+ #xcccccccc)
+(defconstant +drm-mode-object-connector+ #xc0c0c0c0)
+(defconstant +drm-mode-object-encoder+ #xe0e0e0e0)
+(defconstant +drm-mode-object-plane+ #xeeeeeeee)
+
+;; drmGetCap numbers for the cursor's size.
+(defconstant +cap-cursor-width+ 8)
+(defconstant +cap-cursor-height+ 9)
+
+(defconstant +property-immutable+ 1
+  "DRM_MODE_PROP_IMMUTABLE: a property the kernel owns, which an atomic request must
+not set.  It is how a plane's `type' is read and also why it must never be written.")
+
+;;; ---------------------------------------------------------------------------
 ;;; Conditions
 ;;; ---------------------------------------------------------------------------
 ;;
@@ -234,9 +340,15 @@ drivers.")
                           (ffi:strerror (drm-error-errno condition)))
                      (drm-error-errno condition)))))
 
-(defun drm-failed (operation &key errno path)
-  "Signal a DRM-ERROR.  ERRNO defaults to the current errno, read at the call."
-  (error 'drm-error :operation operation :errno (or errno (ffi:errno)) :path path))
+(defun drm-failed (operation &key (errno nil errno-supplied-p) path)
+  "Signal a DRM-ERROR.  ERRNO defaults to the current errno, read at the call.
+
+`No errno' has to be askable: a missing property and a request that was never sent
+to the kernel fail for reasons the kernel did not name, and reporting whatever
+errno a previous call left behind would be a lie a log would repeat (D83)."
+  (error 'drm-error :operation operation
+                     :errno (if errno-supplied-p errno (ffi:errno))
+                     :path path))
 
 (defun result-errno (result)
   "The errno behind a libdrm call that returns 0 on success.
@@ -337,6 +449,62 @@ call site."
 (cffi:defcfun ("drmModePageFlip" %drm-mode-page-flip) :int
   (fd :int) (crtc-id :uint32) (framebuffer-id :uint32)
   (flags :uint32) (user-data :pointer))
+
+;;; ---------------------------------------------------------------------------
+;;; The atomic path's entry points (D83)
+;;; ---------------------------------------------------------------------------
+;;
+;; All of them are libdrm helpers rather than raw ioctls, for the reason the mode
+;; helpers are: they are the documented spelling of the same ioctls and they own
+;; the marshalling of a request whose arrays are 64-bit on a 64-bit kernel.  The
+;; two structs above are the ones libdrm *fills*, so their layout is libdrm's
+;; (xf86drmMode.h), not the kernel's (libdrm/drm_mode.h) -- a distinction that is
+;; invisible until a field is at the wrong offset, which is why CHECK-LAYOUTS
+;; measures them.
+
+(cffi:defcfun ("drmSetClientCap" %drm-set-client-cap) :int
+  (fd :int) (capability :uint64) (value :uint64))
+
+(cffi:defcfun ("drmModeObjectGetProperties" %drm-mode-object-get-properties) :pointer
+  (fd :int) (object-id :uint32) (object-type :uint32))
+
+(cffi:defcfun ("drmModeFreeObjectProperties" %drm-mode-free-object-properties) :void
+  (properties :pointer))
+
+(cffi:defcfun ("drmModeGetProperty" %drm-mode-get-property) :pointer
+  (fd :int) (property-id :uint32))
+
+(cffi:defcfun ("drmModeFreeProperty" %drm-mode-free-property) :void
+  (property :pointer))
+
+(cffi:defcfun ("drmModeGetPlaneResources" %drm-mode-get-plane-resources) :pointer
+  (fd :int))
+
+(cffi:defcfun ("drmModeFreePlaneResources" %drm-mode-free-plane-resources) :void
+  (planes :pointer))
+
+(cffi:defcfun ("drmModeGetPlane" %drm-mode-get-plane) :pointer
+  (fd :int) (plane-id :uint32))
+
+(cffi:defcfun ("drmModeFreePlane" %drm-mode-free-plane) :void
+  (plane :pointer))
+
+(cffi:defcfun ("drmModeCreatePropertyBlob" %drm-mode-create-property-blob) :int
+  (fd :int) (data :pointer) (length :size) (id :pointer))
+
+(cffi:defcfun ("drmModeDestroyPropertyBlob" %drm-mode-destroy-property-blob) :int
+  (fd :int) (id :uint32))
+
+(cffi:defcfun ("drmModeAtomicAlloc" %drm-mode-atomic-alloc) :pointer)
+
+(cffi:defcfun ("drmModeAtomicFree" %drm-mode-atomic-free) :void
+  (request :pointer))
+
+(cffi:defcfun ("drmModeAtomicAddProperty" %drm-mode-atomic-add-property) :int
+  (request :pointer) (object-id :uint32) (property-id :uint32) (value :uint64))
+
+(cffi:defcfun ("drmModeAtomicCommit" %drm-mode-atomic-commit) :int
+  (fd :int) (request :pointer) (flags :uint32) (user-data :pointer))
 
 ;;; ---------------------------------------------------------------------------
 ;;; What a card says about itself
@@ -555,7 +723,18 @@ never reports a disconnect."
    (capabilities :initarg :capabilities :initform '() :reader drm-device-capabilities)
    (events :initform '() :accessor drm-device-events)
    (event-leftovers :initform nil :accessor drm-device-event-leftovers)
-   (flips :initform 0 :accessor drm-device-flips))
+   (flips :initform 0 :accessor drm-device-flips)
+   ;; Whether this descriptor's driver does atomic commits: :UNKNOWN until asked,
+   ;; then the kernel's answer (D83).
+   (atomic-p :initform :unknown :accessor drm-device-atomic-p)
+   ;; Per-object property tables, per-property descriptions, and the plane list.
+   ;; All three are fixed for the life of the card's objects, which is why they are
+   ;; caches rather than queries; DRM-FORGET-PROPERTIES is the way out (D83).
+   (property-cache :initform (make-hash-table :test #'eql)
+                   :reader drm-device-property-cache)
+   (property-detail-cache :initform (make-hash-table :test #'eql)
+                          :reader drm-device-property-detail-cache)
+   (plane-cache :initform nil :accessor drm-device-plane-cache))
   (:documentation
    "One open DRM device node: a card (or a render node) and what it says about
 itself.
@@ -876,6 +1055,427 @@ without a constant that might itself be wrong."
       (%drm-mode-free-resources resources))))
 
 ;;; ---------------------------------------------------------------------------
+;;; Properties, planes and atomic commits (D83)
+;;; ---------------------------------------------------------------------------
+;;
+;; Everything up to here speaks the legacy API: one ioctl per object, one object
+;; per call, and an object the driver does not have is invisible.  Atomic KMS is a
+;; different shape.  The kernel describes every object with *named* properties --
+;; a CRTC has ACTIVE and MODE_ID, a plane has CRTC_ID, FB_ID and two rectangles --
+;; and one commit sets any subset of them on any set of objects, all or nothing.
+;;
+;; Two consequences, and they are the whole design:
+;;
+;;   1. No property name in this file is an assumption about a driver.  The names
+;;      live in whatever property table the kernel is running, so they are looked
+;;      up per object, cached on the device (a property id is stable for the life
+;;      of the card), and a missing one is a *refusal to try* rather than a commit
+;;      with a zero in it.  That is also what makes the fallback honest: a driver
+;;      without the properties is told apart from a driver that refused a commit,
+;;      and both are reasons, not crashes.
+;;   2. A commit is testable.  DRM_MODE_ATOMIC_TEST_ONLY runs every check the real
+;;      commit would and changes nothing, so a modeset is verified before it is
+;;      made; the test and the commit are the same request, which is the only way
+;;      the two can be about the same thing.
+;;
+;; The rectangle properties are where a planes-capable driver and the legacy API
+;; disagree silently: SRC_* are 16.16 fixed point *inside the framebuffer*, CRTC_*
+;; are device pixels *on the screen*.  Getting that wrong draws a window at
+;; quarter scale, which is exactly the kind of wrong a person notices immediately
+;; and a log never mentions, so the conversion is one function.
+
+(defun drm-client-cap (device capability value)
+  "Set one drmSetClientCap bit for DEVICE.  Returns true when the driver agreed.
+
+libdrm's Set helpers answer 0 on success and a negative errno on failure, which is
+the opposite of the question being asked: a `plusp' here would report every driver
+that said yes as one that said no, and the fallback would be the only path anybody
+ever measured (it was, for one probe run)."
+  (zerop (%drm-set-client-cap (device-fd device) capability value)))
+
+(defun drm-atomic-available-p (device)
+  "Does DEVICE's driver do atomic commits?
+
+Asked by setting DRM_CLIENT_CAP_ATOMIC, because that is the only way the kernel
+offers the question: a driver without atomic modesetting answers a negative and
+leaves the client's caps alone.  Asked once per device and remembered, because the
+answer cannot change while the descriptor lives."
+  (let ((cached (drm-device-atomic-p device)))
+    (if (eq cached :unknown)
+        (let ((answer (drm-client-cap device +client-cap-atomic+ 1)))
+          (setf (drm-device-atomic-p device) answer)
+          (when answer
+            ;; A plane is only in the resources list when universal planes are on,
+            ;; and every atomic compositor needs the planes: one client cap, asked
+            ;; for next to the other.
+            (drm-client-cap device +client-cap-universal-planes+ 1))
+          answer)
+        cached)))
+
+(defun drm-forget-properties (device)
+  "Forget every cached property and plane on DEVICE.
+
+Called when the card's objects may have changed -- a scanout opening, a hotplug,
+a revalidation -- because a property id read before a driver reload, or a plane
+list read before a CRTC was created, would be a stale id passed to a commit that
+then fails for a reason nobody can see."
+  (clrhash (drm-device-property-cache device))
+  (clrhash (drm-device-property-detail-cache device))
+  (setf (drm-device-plane-cache device) nil)
+  device)
+
+(defun drm-property-table (device object-id &key (object-type +drm-mode-object-crtc+))
+  "OBJECT-ID's properties as a list of (:NAME :ID :VALUE), read from the kernel.
+
+Cached on the device: the property set of an object is fixed for its lifetime, and
+a frame that asked the kernel for a CRTC's property list would be a syscall per
+property per frame, which is how a compositor spends 4% of a core on a syscall.
+
+:VALUE is what the kernel says the property is *now*, which is what an immutable
+property has to be read for: a plane's `type' is a number in an enum table, and the
+table has an entry per kind of plane, so the value is what says which kind this one
+is -- looking up a name would answer for whichever plane we asked about last."
+  (let* ((cache (drm-device-property-cache device))
+         ;; Keyed by the object *and* the type it was asked about: drmModeObject's
+         ;; id space is shared, and asking for a plane's properties as if it were a
+         ;; connector answers with the plane's list -- which the cache would then
+         ;; hand to a caller that asked the right question (D83).
+         (key (cons object-id object-type))
+         (cached (gethash key cache)))
+    (or cached
+        (let ((properties (%drm-mode-object-get-properties
+                           (device-fd device) object-id object-type)))
+          (if (cffi:null-pointer-p properties)
+              (drm-failed 'drm-mode-object-get-properties
+                          :errno nil :path (drm-device-path device))
+              (let ((table '()))
+                (unwind-protect
+                     (let ((count (cffi:foreign-slot-value
+                                   properties '(:struct drm-mode-object-properties)
+                                   'count-props))
+                           (ids (cffi:foreign-slot-value
+                                 properties '(:struct drm-mode-object-properties)
+                                 'props))
+                           (prop-values (cffi:foreign-slot-value
+                                         properties '(:struct drm-mode-object-properties)
+                                         'prop-values)))
+                       (dotimes (index count)
+                         (let* ((id (cffi:mem-aref ids :uint32 index))
+                                (detail (or (gethash id (drm-device-property-detail-cache device))
+                                            (setf (gethash id (drm-device-property-detail-cache device))
+                                                  (drm-property-description device id)))))
+                           (when detail
+                             (push (list :name (getf detail :name)
+                                         :id id
+                                         :value (cffi:mem-aref prop-values :uint64 index))
+                                   table)))))
+                  (%drm-mode-free-object-properties properties))
+                (setf table (nreverse table)
+                      (gethash key cache) table)))))))
+
+(defun drm-property-description (device property-id)
+  "What PROPERTY-ID is: a plist of :ID, :NAME, :FLAGS and :ENUMS.
+
+:ENUMS maps the property's names to its values -- `cursor' to 2, `ARGB8888' to a
+fourcc -- so that a commit can be written in the kernel's words rather than in
+numbers only one driver's header knows.  A property the kernel no longer has comes
+back NIL, which is a hotplug between two calls and not an error."
+  (let ((property (%drm-mode-get-property (device-fd device) property-id)))
+    (when (cffi:null-pointer-p property)
+      (return-from drm-property-description nil))
+    (unwind-protect
+         (flet ((slot (name)
+                  (cffi:foreign-slot-value property '(:struct drm-mode-property) name)))
+           (let ((count (slot 'count-enums))
+                 (enums (slot 'enums)))
+             (list :id property-id
+                   :name (cffi:foreign-string-to-lisp
+                          (cffi:foreign-slot-pointer property '(:struct drm-mode-property) 'name)
+                          :max-chars 32)
+                   :flags (slot 'flags)
+                   :enums (loop for index below count
+                                for entry = (cffi:mem-aptr
+                                             enums '(:struct drm-mode-property-enum) index)
+                                collect (cons
+                                         (cffi:foreign-string-to-lisp
+                                          (cffi:foreign-slot-pointer
+                                           entry '(:struct drm-mode-property-enum) 'name)
+                                          :max-chars 32)
+                                         (cffi:foreign-slot-value
+                                          entry '(:struct drm-mode-property-enum) 'value))))))
+      (%drm-mode-free-property property))))
+
+(defun drm-property-id (device object-id name &key (object-type +drm-mode-object-crtc+))
+  "The id of property NAME on OBJECT-ID, or NIL when that object has no such property."
+  (getf (find name (drm-property-table device object-id :object-type object-type)
+              :key (lambda (entry) (getf entry :name)) :test #'string=)
+        :id))
+
+(defun drm-property-value (device object-id name &key (object-type +drm-mode-object-crtc+))
+  "What OBJECT-ID's property NAME is set to now, or NIL when it has none."
+  (getf (find name (drm-property-table device object-id :object-type object-type)
+              :key (lambda (entry) (getf entry :name)) :test #'string=)
+        :value))
+
+(defun drm-property-names (device object-id &key (object-type +drm-mode-object-crtc+))
+  "Every property NAME on OBJECT-ID, in the kernel's order: what a gate reads."
+  (mapcar (lambda (entry) (getf entry :name))
+          (drm-property-table device object-id :object-type object-type)))
+
+(defun drm-property-enum-value (device property-id name)
+  "The value NAME means for PROPERTY-ID's enum, or NIL."
+  (cdr (assoc name (getf (drm-property-description device property-id) :enums)
+              :test #'string=)))
+
+(defun drm-plane-type-keyword (value)
+  "The kernel's plane-type number as :OVERLAY, :PRIMARY or :CURSOR.
+
+Spelled out here, as DRM-CONNECTION-STATUS is: one place translates the encoding,
+so that the value a property table offered can be checked against the word a
+selection rule used."
+  (case value
+    (#.+plane-type-overlay+ :overlay)
+    (#.+plane-type-primary+ :primary)
+    (#.+plane-type-cursor+ :cursor)
+    (t :unknown)))
+
+(defstruct (drm-plane (:constructor %make-drm-plane))
+  "One plane: what it is for, which CRTCs may drive it, and what it can sample.
+
+TYPE comes from the plane's own `type' property (immutable, and the kernel's word
+for it), not from its position in the list.  POSSIBLE-CRTICS is the mask over CRTC
+*indices* in the resources array, which is the same encoding an encoder's possible
+mask uses -- and the same index arithmetic, so DRM-PLANE-FOR-CRTC and
+DRM-CONNECTOR-CRNCS answer the same question the same way."
+  (id 0 :type (unsigned-byte 32))
+  (type :unknown :type keyword)
+  (possible-crtcs 0 :type (unsigned-byte 32))
+  (formats '() :type list)
+  (crtc-id 0 :type (unsigned-byte 32))
+  (fb-id 0 :type (unsigned-byte 32)))
+
+(defun drm-plane-description (device plane-id)
+  "One plane as a DRM-PLANE, with its type read out of its property table."
+  (let ((plane (%drm-mode-get-plane (device-fd device) plane-id)))
+    (when (cffi:null-pointer-p plane)
+      (return-from drm-plane-description nil))
+    (unwind-protect
+         (flet ((slot (name)
+                  (cffi:foreign-slot-value plane '(:struct drm-mode-plane) name)))
+           (let ((type (drm-property-value device plane-id "type"
+                                           :object-type +drm-mode-object-plane+)))
+             (%make-drm-plane
+              :id plane-id
+              :type (drm-plane-type-keyword (or type 0))
+              :possible-crtcs (slot 'possible-crtcs)
+              :formats (loop for index below (slot 'count-formats)
+                             collect (cffi:mem-aref (slot 'formats) :uint32 index))
+              :crtc-id (slot 'crtc-id)
+              :fb-id (slot 'fb-id))))
+      (%drm-mode-free-plane plane))))
+
+(defun drm-planes (device)
+  "Every plane DEVICE lists, with the types the kernel gave them.
+
+Universal planes have to be switched on first, or the list is only the primary
+planes and a cursor plane looks like a thing the card does not have."
+  (let ((cached (drm-device-plane-cache device)))
+    (or cached
+        (progn
+          (drm-client-cap device +client-cap-universal-planes+ 1)
+          (let ((resources (%drm-mode-get-plane-resources (device-fd device))))
+            (if (cffi:null-pointer-p resources)
+                (drm-failed 'drm-mode-get-plane-resources
+                            :errno nil :path (drm-device-path device))
+                (let ((planes '()))
+                  (unwind-protect
+                       (let ((count (cffi:foreign-slot-value
+                                     resources '(:struct drm-mode-plane-res) 'count-planes))
+                             (ids (cffi:foreign-slot-value
+                                   resources '(:struct drm-mode-plane-res) 'planes)))
+                         (dotimes (index count)
+                           (let ((plane (drm-plane-description
+                                         device (cffi:mem-aref ids :uint32 index))))
+                             (when plane (push plane planes)))))
+                    (%drm-mode-free-plane-resources resources))
+                  (setf planes (nreverse planes)
+                        (drm-device-plane-cache device) planes))))))))
+
+(defun drm-plane-for-crtc (device crtc-id type)
+  "The first plane of TYPE that may drive CRTC-ID, or NIL when the card has none.
+
+The mask is over the *index* of the CRTC in the resources array, which is the same
+order DRM-INVENTORY keeps and the same rule DRM-CONNECTOR-CRNCS follows for
+encoders: a mask is a set of positions, and a position is not an id."
+  (let* ((inventory (drm-inventory device))
+         (index (position crtc-id (mapcar #'drm-crtc-id (drm-inventory-crtcs inventory)))))
+    (when index
+      (find-if (lambda (plane)
+                 (and (eq type (drm-plane-type plane))
+                      (logbitp index (drm-plane-possible-crtcs plane))))
+               (drm-planes device)))))
+
+(defun drm-fixed-16-16 (value)
+  "VALUE in 16.16 fixed point, as the low 32 bits a property value carries.
+
+One function for the two kinds of number a plane takes: SRC_* are fixed point
+inside the framebuffer, CRTC_X/Y are *signed* device pixels (a plane may hang off
+the edge of the screen), and both travel in a uint64.  A negative X is two's
+complement in its low 32 bits, which is why this masks rather than shifts twice."
+  (logand #xFFFFFFFF (ash value 16)))
+
+(defmacro with-atomic-request ((request device) &body body)
+  "Run BODY with a fresh atomic request bound to REQUEST, freed when it ends.
+
+A request is libdrm's, not the kernel's: it accumulates triples and marshals them
+once at commit.  Freeing it here is the only thing that can leak."
+  `(let ((,request (%drm-mode-atomic-alloc)))
+     (when (cffi:null-pointer-p ,request)
+       (drm-failed 'drm-mode-atomic-alloc :errno nil :path (drm-device-path ,device)))
+     (unwind-protect (progn ,@body)
+       (%drm-mode-atomic-free ,request))))
+
+(defun atomic-set (device request object-id object-type property-name value)
+  "Add (OBJECT-ID, PROPERTY-NAME) = VALUE to REQUEST, for an object of OBJECT-TYPE.
+
+Signals DRM-ERROR when the object has no such property: an atomic commit with a
+zero where a property should be is a modeset the kernel would accept and a screen
+that would not come on, and a refusal to try is the honest alternative."
+  (let ((property-id (drm-property-id device object-id property-name
+                                      :object-type object-type)))
+    (unless property-id
+      (drm-failed (format nil "object ~D has no property ~A" object-id property-name)
+                  :errno nil :path (drm-device-path device)))
+    (when (minusp (%drm-mode-atomic-add-property request object-id property-id
+                                                (logand #xFFFFFFFFFFFFFFFF value)))
+      (drm-failed 'drm-mode-atomic-add-property :errno nil
+                                                 :path (drm-device-path device))))
+  value)
+
+(defun atomic-set-connector (device request connector-id property-name value)
+  (atomic-set device request connector-id +drm-mode-object-connector+
+              property-name value))
+
+(defun atomic-set-crtc (device request crtc-id property-name value)
+  (atomic-set device request crtc-id +drm-mode-object-crtc+ property-name value))
+
+(defun atomic-set-plane (device request plane-id property-name value)
+  (atomic-set device request plane-id +drm-mode-object-plane+ property-name value))
+
+(defun atomic-set-plane-rect (device request plane-id
+                              &key src-x src-y src-width src-height
+                                   crtc-x crtc-y crtc-width crtc-height)
+  "Set a plane's two rectangles: source in pixels, destination in device pixels.
+
+The property names are the kernel's; the conversion from pixels to fixed point is
+DRM-FIXED-16-16's, and the destination stays in whole pixels because that is what
+the hardware positions a plane in."
+  (atomic-set-plane device request plane-id "SRC_X" (drm-fixed-16-16 src-x))
+  (atomic-set-plane device request plane-id "SRC_Y" (drm-fixed-16-16 src-y))
+  (atomic-set-plane device request plane-id "SRC_W" (drm-fixed-16-16 src-width))
+  (atomic-set-plane device request plane-id "SRC_H" (drm-fixed-16-16 src-height))
+  (atomic-set-plane device request plane-id "CRTC_X" crtc-x)
+  (atomic-set-plane device request plane-id "CRTC_Y" crtc-y)
+  (atomic-set-plane device request plane-id "CRTC_W" crtc-width)
+  (atomic-set-plane device request plane-id "CRTC_H" crtc-height))
+
+(defun atomic-commit (device request flags &key user-data)
+  "Commit REQUEST.  Signals DRM-ERROR carrying the kernel's errno when it refuses.
+
+FLAGS is a combination of +PAGE-FLIP-EVENT+, +ATOMIC-TEST-ONLY+,
++ATOMIC-NONBLOCK+ and +ATOMIC-ALLOW-MODESET+."
+  (let ((result (%drm-mode-atomic-commit (device-fd device) request flags
+                                        (cffi:make-pointer (or user-data 0)))))
+    (when (minusp result)
+      (drm-failed 'drm-mode-atomic-commit
+                  :errno (result-errno result) :path (drm-device-path device))))
+  (values))
+
+;;; ---------------------------------------------------------------------------
+;;; Modesets and flips, atomically (D83)
+;;; ---------------------------------------------------------------------------
+;;
+;; A modeset and a flip are the same operation at two sizes: one commit that names
+;; what changes.  The difference that matters is that a modeset must be allowed to
+;; change the CRTC's timing (ALLOW_MODESET) and a flip must not, so a flip that is
+;; quietly a modeset fails here rather than flashing the screen.
+;;
+;; A modeset is tested before it is made.  TEST_ONLY runs the kernel's checks --
+;; resources, formats, timing, voltage -- and changes nothing; the request is then
+;; committed as it is, so "the test passed" and "the commit is the one that was
+;; tested" are the same statement rather than two.
+
+(defun drm-mode-blob (device mode)
+  "Store MODE as a property blob on DEVICE and return its id.
+
+A mode is 68 bytes of timing that the kernel wants by *reference*; the blob is that
+reference.  The caller destroys it after the commit that used it, because the commit
+takes its own reference."
+  (cffi:with-foreign-object (blob :uint32)
+    (cffi:with-foreign-object (mode-info '(:struct drm-mode-info))
+      (setf (cffi:mem-ref blob :uint32) 0)
+      (write-mode-info mode mode-info)
+      (when (minusp (%drm-mode-create-property-blob
+                     (device-fd device) mode-info
+                     (cffi:foreign-type-size '(:struct drm-mode-info)) blob))
+        (drm-failed 'drm-mode-create-property-blob
+                    :errno (ffi:errno) :path (drm-device-path device)))
+      (cffi:mem-ref blob :uint32))))
+
+(defun drm-destroy-blob (device id)
+  "Release a property blob.  Idempotent enough for an unwind-protect: a zero is not
+a blob and is skipped rather than passed to the kernel."
+  (when (and id (plusp id))
+    (%drm-mode-destroy-property-blob (device-fd device) id))
+  (values))
+
+(defun drm-atomic-set-mode (device &key connector-id crtc-id plane-id framebuffer-id mode)
+  "Program a screen atomically: the connector's CRTC, the CRTC's mode, and the
+primary plane's framebuffer and rectangle, in one tested commit.
+
+Signals DRM-ERROR carrying the kernel's errno when the test or the commit refuses;
+DRM-OPEN-SCANOUT is where that becomes a fallback, and it is the only place that
+should be allowed to make that decision."
+  (with-atomic-request (request device)
+    (let ((blob (drm-mode-blob device mode)))
+      (unwind-protect
+           (progn
+             ;; The connector first: it is the object whose CRTC_ID says "this
+             ;; socket shows that CRTC", and the kernel checks the plane's CRTC
+             ;; against it during TEST_ONLY.
+             (atomic-set-connector device request connector-id "CRTC_ID" crtc-id)
+             (atomic-set-crtc device request crtc-id "ACTIVE" 1)
+             (atomic-set-crtc device request crtc-id "MODE_ID" blob)
+             (atomic-set-plane device request plane-id "CRTC_ID" crtc-id)
+             (atomic-set-plane device request plane-id "FB_ID" framebuffer-id)
+             (atomic-set-plane-rect device request plane-id
+                                    :src-x 0 :src-y 0
+                                    :src-width (drm-mode-hdisplay mode)
+                                    :src-height (drm-mode-vdisplay mode)
+                                    :crtc-x 0 :crtc-y 0
+                                    :crtc-width (drm-mode-hdisplay mode)
+                                    :crtc-height (drm-mode-vdisplay mode))
+             (atomic-commit device request (+ +atomic-test-only+ +atomic-allow-modeset+))
+             (atomic-commit device request +atomic-allow-modeset+))
+        (drm-destroy-blob device blob)))
+    (values)))
+
+(defun drm-atomic-page-flip (device &key crtc-id plane-id framebuffer-id (timeout-ms 1000))
+  "Flip the primary plane to FRAMEBUFFER-ID and wait for the display to retire it.
+
+One property changes, which is what makes this a flip rather than a modeset: no
+ALLOW_MODESET, so a request the kernel would have to reprogram the timing for is
+refused instead of flashing the screen.  NONBLOCK because the wait is the next
+line, and the event is asked for with the same counter the legacy flip uses, so
+DRM-AWAIT-FLIP can tell this completion from an older one."
+  (let ((user-data (incf (drm-device-flips device))))
+    (with-atomic-request (request device)
+      (atomic-set-plane device request plane-id "FB_ID" framebuffer-id)
+      (atomic-commit device request (+ +page-flip-event+ +atomic-nonblock+)
+                     :user-data user-data))
+    (drm-await-flip device crtc-id :timeout-ms timeout-ms :user-data user-data)))
+
+;;; ---------------------------------------------------------------------------
 ;;; Dumb buffers
 ;;; ---------------------------------------------------------------------------
 ;;
@@ -900,6 +1500,10 @@ without a constant that might itself be wrong."
    (width :initarg :width :reader dumb-buffer-width)
    (height :initarg :height :reader dumb-buffer-height)
    (bits-per-pixel :initarg :bits-per-pixel :reader dumb-buffer-bits-per-pixel)
+   ;; 24 for a scanout buffer (XRGB8888: the fourth byte is padding) and 32 for a
+   ;; cursor (ARGB8888: the fourth byte is the pointer's transparency).  ADDFB takes
+   ;; depth and bpp separately and the pair is what picks the format (D83).
+   (depth :initarg :depth :initform +dumb-buffer-depth+ :reader dumb-buffer-depth)
    (handle :initarg :handle :reader dumb-buffer-handle)
    (pitch :initarg :pitch :reader dumb-buffer-pitch)
    (size :initarg :size :reader dumb-buffer-size)
@@ -916,11 +1520,6 @@ framebuffer id that names it to a CRTC if one was made.
 PITCH is the driver's answer, not WIDTH x 4: a driver may pad rows, and every
 pixel access goes through PITCH for that reason.  SIZE is the driver's answer
 too, and is never smaller than PITCH x HEIGHT."))
-
-(defun dumb-buffer-depth (buffer)
-  "The framebuffer depth for BUFFER: 24 for a 32-bit buffer (see +DUMB-BUFFER-DEPTH+)."
-  (declare (ignore buffer))
-  +dumb-buffer-depth+)
 
 (defun dumb-buffer-mapped-p (buffer)
   (not (null (dumb-buffer-mapping buffer))))
@@ -1086,7 +1685,9 @@ the next one."))
 ;;; The contract
 ;;; ---------------------------------------------------------------------------
 
-(defun drm-create-dumb (device width height &key (bits-per-pixel +dumb-buffer-bits-per-pixel+))
+(defun drm-create-dumb (device width height
+                        &key (bits-per-pixel +dumb-buffer-bits-per-pixel+)
+                          (depth +dumb-buffer-depth+))
   "Ask DEVICE for a WIDTH x HEIGHT linear buffer: unmapped, and with no
 framebuffer id yet.
 
@@ -1103,6 +1704,7 @@ narrower pitch would have us write one row over another."
                    :width width
                    :height height
                    :bits-per-pixel bits-per-pixel
+                   :depth depth
                    :handle handle
                    :pitch pitch
                    :size (max size (* pitch height)))))
@@ -1152,12 +1754,15 @@ The caller must not close it -- DRM-DESTROY-DUMB does, in the right order."
   buffer)
 
 (defun dumb-buffer-fourcc (buffer)
-  "The DRM fourcc BUFFER's pixels are in: a dumb buffer is always 32-bit XRGB8888.
+  "The DRM fourcc BUFFER's pixels are in, which its depth chose.
 
-The kernel's dumb-buffer interface takes a bits-per-pixel and no format, and every
-driver that implements it produces XRGB8888 -- the alpha byte is padding."
-  (declare (ignore buffer))
-  #x34325258)                                  ; DRM_FORMAT_XRGB8888, "XR24"
+The kernel's dumb-buffer interface takes a depth and a bits-per-pixel and no
+format: 24/32 is XRGB8888 (the alpha byte is padding, which is what a scanout
+buffer wants) and 32/32 is ARGB8888 (the alpha byte means something, which is what
+a cursor wants)."
+  (if (= 32 (dumb-buffer-depth buffer))
+      #x34325241                                ; DRM_FORMAT_ARGB8888, "AR24"
+      #x34325258))                              ; DRM_FORMAT_XRGB8888, "XR24"
 
 (defun drm-add-framebuffer (device buffer)
   "Name BUFFER's memory to a CRTC.  Returns the framebuffer id, which is also
@@ -1280,9 +1885,20 @@ Both branches are real and only one of them takes connectors:
 A state that is inconsistent -- a mode with no framebuffer -- is restored as off,
 because that is the nearest legal state to it and the kernel will not accept the
 combination we read."
-  (let ((buffer-id (drm-crtc-buffer-id state))
-        (mode (and (drm-crtc-mode-valid-p state) (drm-crtc-mode state))))
-    (if (and (plusp buffer-id) connector-ids)
+  (let* ((buffer-id (drm-crtc-buffer-id state))
+         ;; A saved framebuffer the card no longer lists is a state that cannot be
+         ;; put back: the memory belonged to a process that is gone (a crash, a killed
+         ;; session), the kernel freed it with the descriptor, and SETCRTC with a dead
+         ;; id is EINVAL.  Measured on vkms: a session killed mid-frame leaves the
+         ;; CRTC naming a framebuffer that no longer exists, and the next session's
+         ;; restore would fail on it.  Such a CRTC is restored as off, the same answer
+         ;; an inconsistent state gets and for the same reason -- there is nothing
+         ;; left to show (D83).
+         (live-p (or (zerop buffer-id)
+                     (member buffer-id
+                             (drm-inventory-framebuffers (drm-inventory device)))))
+         (mode (and (drm-crtc-mode-valid-p state) (drm-crtc-mode state))))
+    (if (and live-p (plusp buffer-id) connector-ids)
         (drm-program-crtc device (drm-crtc-id state) buffer-id
                           (drm-crtc-x state) (drm-crtc-y state)
                           connector-ids mode)
@@ -1426,7 +2042,30 @@ assignment (the rest of the masks, and what happens when nothing is idle) is pha
                      :reader drm-scanout-saved-connectors)
    (front :initform 0 :accessor drm-scanout-front)
    (frames :initform 0 :accessor drm-scanout-frames)
+   ;; Which way the screen is programmed: atomic (D83) or the legacy SETCRTC and
+   ;; PAGE_FLIP.  ATOMIC-P is the answer this scanout is using, and ATOMIC-NOTE says
+   ;; why when it is NIL -- the driver's lack of the capability, or the condition a
+   ;; test commit raised.  A fallback nobody can read is a bug with a workaround.
+   (atomic-p :initarg :atomic-p :initform nil :accessor drm-scanout-atomic-p)
+   (atomic-note :initarg :atomic-note :initform nil :reader drm-scanout-atomic-note)
+   ;; The CRTC's primary plane, when the atomic path found one.
+   (plane :initarg :plane :initform nil :reader drm-scanout-plane)
+   ;; The CRTC's cursor plane and what draws the pointer on it (D83).
+   (cursor-plane :initarg :cursor-plane :initform nil :reader drm-scanout-cursor-plane)
+   (cursor-buffer :initform nil :accessor drm-scanout-cursor-buffer)
+   ;; Evidence for the frame log and the gate: how many times the plane was given a
+   ;; new picture, how many times it was moved, and whether it is showing (D83).
+   (cursor-uploads :initform 0 :accessor drm-scanout-cursor-uploads)
+   (cursor-moves :initform 0 :accessor drm-scanout-cursor-moves)
+   (cursor-shown-p :initform nil :accessor drm-scanout-cursor-shown-p)
    (master-p :initarg :master-p :initform nil :accessor drm-scanout-master-p)
+   ;; What the CRTC was doing immediately after the restore, read through GETCRTC
+   ;; while this process still held the card.  It is not the same question as "what
+   ;; is the screen doing now": on a card with kernel fbdev emulation the console
+   ;; re-programs the screen asynchronously when the last master goes, so a caller
+   ;; that asked afterwards would be asking about the console's frame, not this
+   ;; scanout's restore (D83).
+   (restored-state :initform nil :accessor drm-scanout-restored-state)
    (last-event :initform nil :accessor drm-scanout-last-event)
    (open-p :initform t :accessor drm-scanout-open-p))
   (:documentation
@@ -1437,7 +2076,13 @@ FRAMES counts completed flips, so it is the frame number the next buffer is chos
 with.  SAVED-STATE is the CRTC as it was before this object existed -- the thing
 DRM-CLOSE-SCANOUT puts back.  OPEN-P is false once closing has begun, which makes
 closing idempotent and makes presenting a closed scanout an error rather than a
-flip into nowhere."))
+flip into nowhere.
+
+ATOMIC-P, PLANE and CURSOR-PLANE are how this screen is programmed: one atomic
+commit of named properties when the driver supports it (D83), the legacy SETCRTC and
+PAGE_FLIP otherwise, with ATOMIC-NOTE carrying the reason for the fallback.  The
+pointer is drawn by the cursor plane when there is one, and by the scene when there
+is not -- one flag, two implementations, and the output decides per frame."))
 
 (defun drm-scanout-width (scanout)
   (drm-mode-hdisplay (drm-scanout-mode scanout)))
@@ -1473,7 +2118,14 @@ the middle undoes what was done -- restore, destroy, drop master -- and re-signa
 so a failed open never leaves a card taken.
 
 CONNECTOR is a DRM-CONNECTOR or a name such as `Virtual-1'; the first connected
-connector is used when it is NIL.  MODE defaults to the connector's choice."
+connector is used when it is NIL.  MODE defaults to the connector's choice.
+
+The screen is programmed atomically when the driver commits atomically (D83): the
+connector's CRTC, the CRTC's mode and the primary plane's framebuffer are one
+request, and that request is *tested* before it is made.  A driver without atomic
+commits, or a commit the kernel refuses, falls back to SETCRTC and PAGE_FLIP and
+keeps the reason on the scanout.  The cursor plane is looked for only on the atomic
+path, because driving it is the same shape of commit."
   (unless (<= 1 buffer-count 4)
     (error "a scanout wants one to four buffers, not ~D" buffer-count))
   (let* ((inventory (drm-inventory device))
@@ -1492,7 +2144,11 @@ connector is used when it is NIL.  MODE defaults to the connector's choice."
          (saved-connectors '())
          (buffers '())
          (took-master nil)
-         (opened nil))
+         (opened nil)
+         (atomic-p nil)
+         (atomic-note nil)
+         (plane nil)
+         (cursor-plane nil))
     (unwind-protect
          (progn
            ;; Master is best effort here, and the reason is measured (D59): a VT
@@ -1511,21 +2167,53 @@ connector is used when it is NIL.  MODE defaults to the connector's choice."
                  ;; What the CRTC was feeding, so a later restore can name it.
                  saved-connectors (drm-crtc-connectors
                                    (drm-inventory device) crtc-id))
+           ;; A fresh object set: a property id or a plane list read before a driver
+           ;; reload would be about objects that no longer exist (D83).
+           (drm-forget-properties device)
            (dotimes (index buffer-count)
              (let ((buffer (drm-create-dumb device width height)))
                (push buffer buffers)
                (drm-map-dumb device buffer)
                (drm-add-framebuffer device buffer)))
            (setf buffers (nreverse buffers))
-           (drm-set-mode device crtc-id connector
-                         (dumb-buffer-framebuffer-id (first buffers))
-                         :mode mode)
+           ;; Two ways to program the same screen, and the atomic one is tried first
+           ;; with a reason kept when it does not happen (D83).
+           (setf atomic-p (drm-atomic-available-p device))
+           (when atomic-p
+             (handler-case
+                 (progn
+                   (setf plane (drm-plane-for-crtc device crtc-id :primary))
+                   (unless plane
+                     (drm-failed "the card lists no primary plane for this CRTC"
+                                 :errno nil :path (drm-device-path device)))
+                   (drm-atomic-set-mode device
+                                        :connector-id (drm-connector-id connector)
+                                        :crtc-id crtc-id
+                                        :plane-id (drm-plane-id plane)
+                                        :framebuffer-id (drm-add-framebuffer device (first buffers))
+                                        :mode mode)
+                   (setf cursor-plane (drm-plane-for-crtc device crtc-id :cursor)))
+               (drm-error (condition)
+                 (setf atomic-p nil
+                       atomic-note condition
+                       plane nil
+                       cursor-plane nil))))
+           (unless atomic-p
+             (unless atomic-note
+               (setf atomic-note "the driver has no atomic commits"))
+             (drm-set-mode device crtc-id connector
+                           (dumb-buffer-framebuffer-id (first buffers))
+                           :mode mode))
            (setf opened t)
            (make-instance 'drm-scanout
                           :device device :crtc-id crtc-id :connector connector
                           :mode mode :buffers (coerce buffers 'vector)
                           :saved-state saved-state
                           :saved-connectors saved-connectors
+                          :atomic-p atomic-p
+                          :atomic-note atomic-note
+                          :plane plane
+                          :cursor-plane cursor-plane
                           :master-p (drm-device-master-p device)))
       ;; A failed open: undo what was done, newest first, without letting one
       ;; failure hide the next.  On success OPENED is true and the scanout owns
@@ -1545,13 +2233,24 @@ connector is used when it is NIL.  MODE defaults to the connector's choice."
 
 Returns the completion event.  Drawing into BUFFER again before this returns would
 be drawing into the frame the display is still reading, which is why there is no
-version of this that does not wait."
+version of this that does not wait.
+
+The flip is one property of one plane on the atomic path -- the framebuffer changes
+and nothing else does -- and PAGE_FLIP on the legacy one (D83).  Both ask for the
+same completion event, so what a caller waits on is the same event either way."
   (unless (drm-scanout-open-p scanout)
     (error "this scanout is closed"))
   (let* ((device (drm-scanout-device scanout))
-         (event (drm-page-flip device (drm-scanout-crtc-id scanout)
-                               (drm-add-framebuffer device buffer)
-                               :timeout-ms timeout-ms)))
+         (framebuffer (drm-add-framebuffer device buffer))
+         (event (if (drm-scanout-atomic-p scanout)
+                    (drm-atomic-page-flip device
+                                          :crtc-id (drm-scanout-crtc-id scanout)
+                                          :plane-id (drm-plane-id (drm-scanout-plane scanout))
+                                          :framebuffer-id framebuffer
+                                          :timeout-ms timeout-ms)
+                    (drm-page-flip device (drm-scanout-crtc-id scanout)
+                                   framebuffer
+                                   :timeout-ms timeout-ms))))
     (setf (drm-scanout-front scanout)
           (or (position buffer (drm-scanout-buffers scanout) :test #'eq)
               (drm-scanout-front scanout)))
@@ -1562,6 +2261,193 @@ version of this that does not wait."
 (defun drm-scanout-present-next (scanout &key (timeout-ms 1000))
   "Draw into DRM-SCANOUT-NEXT-BUFFER, then present it."
   (drm-scanout-present scanout (drm-scanout-next-buffer scanout) :timeout-ms timeout-ms))
+
+;;; ---------------------------------------------------------------------------
+;;; The pointer on a plane (D83)
+;;; ---------------------------------------------------------------------------
+;;
+;; A cursor plane exists to make the pointer cost nothing: the compositor moves one
+;; rectangle, the hardware composites it over the frame already on screen, and no
+;; client's pixels are read and no framebuffer is drawn.  The price is that the
+;; pointer is now two things -- the scene's node, which is where it is, and a
+;; framebuffer that holds what it looks like -- and the two have to agree about
+;; scale, hotspot and visibility.  The rule that keeps them agreeing is the same
+;; one the software cursor has always used: the image is whatever the scene would
+;; have drawn, so a client's cursor surface and the built-in arrow take the same
+;; path through here.
+;;
+;; Three facts decide whether the plane can be used at all:
+;;
+;;   * the plane's buffer is ARGB8888 -- depth 32, not the 24 a scanout buffer has
+;;     -- because a cursor's fourth byte is transparency and ADDFB picks the format
+;;     from the depth (a XRGB cursor is a black box around an arrow);
+;;   * its size is the driver's DRM_CAP_CURSOR_WIDTH/HEIGHT, and an image larger
+;;     than that is scaled by the plane rather than refused: SRC_* is a subrectangle
+;;     of the buffer and CRTC_W/H is the size on screen, so the two rectangles are
+;;     what a scale factor is written in;
+;;   * an image that is not in shared memory, or is turned by a wl_surface
+;;     transform, is *not* copied here: the caller keeps the software cursor for it
+;;     and says so, because a wrong pointer is worse than a composited one.
+
+(defun drm-scanout-cursor-available-p (scanout)
+  "Does this scanout draw its pointer with a plane?"
+  (and (drm-scanout-atomic-p scanout)
+       (not (null (drm-scanout-cursor-plane scanout)))))
+
+(defun drm-scanout-cursor-size (scanout)
+  "The cursor plane's picture size: the driver's capability, or 64x64.
+
+The capability is a *maximum*, and every driver that has a cursor plane at all
+documents one.  A driver that answers zero gets the size every cursor theme uses."
+  (let ((fd (device-fd (drm-scanout-device scanout))))
+    (values (let ((width (capability fd +cap-cursor-width+)))
+              (if (plusp width) (min width 256) 64))
+            (let ((height (capability fd +cap-cursor-height+)))
+              (if (plusp height) (min height 256) 64)))))
+
+(defun drm-scanout-ensure-cursor-buffer (scanout)
+  "The cursor plane's buffer, created on first use: ARGB8888, at the plane's size.
+
+Created lazily because most sessions never need it twice: a compositor with a
+cursor theme uploads once and then moves a rectangle."
+  (or (drm-scanout-cursor-buffer scanout)
+      (multiple-value-bind (width height) (drm-scanout-cursor-size scanout)
+        (let ((buffer (drm-create-dumb (drm-scanout-device scanout) width height
+                                       :depth 32)))
+          (drm-map-dumb (drm-scanout-device scanout) buffer)
+          (drm-add-framebuffer (drm-scanout-device scanout) buffer)
+          (setf (drm-scanout-cursor-buffer scanout) buffer)))))
+
+(defun drm-cursor-plane-rect (x y hotspot-x hotspot-y width height
+                              &key (scale 1) (buffer-scale 1))
+  "The cursor plane's destination rectangle for a pointer at (X, Y); four values.
+
+X and Y are layout coordinates (the scene's, and the protocol's), WIDTH and HEIGHT
+are the image's own pixels, HOTSPOT is the image point under the pointer in layout
+coordinates, SCALE is the output scale and BUFFER-SCALE the client's.  The result is
+device pixels, because that is the space a plane lives in, and the hotspot is
+subtracted *before* scaling -- the order the software cursor uses, so a pointer does
+not jump by its hotspot when a scale-2 output picks up the plane."
+  (let ((device-x (round (* (- x hotspot-x) scale)))
+        (device-y (round (* (- y hotspot-y) scale))))
+    (values device-x device-y
+            (max 1 (round (/ (* width scale) buffer-scale)))
+            (max 1 (round (/ (* height scale) buffer-scale))))))
+
+(defun drm-cursor-buffer-fits-p (scanout width height)
+  "Can the cursor plane's buffer hold a WIDTH x HEIGHT image?"
+  (and (drm-scanout-cursor-available-p scanout)
+       (let ((scanout-width (drm-scanout-width scanout))
+             (scanout-height (drm-scanout-height scanout)))
+         ;; A pointer is not bigger than the screen it is on, and a client that says
+         ;; otherwise gets the software cursor rather than a plane nobody can see.
+         (and (<= width scanout-width) (<= height scanout-height)))))
+
+(defun drm-scanout-upload-cursor-rows (scanout pointer stride width height)
+  "Copy WIDTH x HEIGHT ARGB8888 pixels at POINTER, STRIDE bytes apart, to the plane.
+
+The client's mapping is not ours to repack: a cursor surface may be a subrectangle of
+a pool and its stride the driver's, so the rows are copied one at a time through
+both strides.  Returns true when the image fit the plane's buffer."
+  (let* ((buffer (drm-scanout-ensure-cursor-buffer scanout))
+         (buffer-width (dumb-buffer-width buffer))
+         (buffer-height (dumb-buffer-height buffer)))
+    (when (and (<= width buffer-width) (<= height buffer-height))
+      (let ((pitch (dumb-buffer-pitch buffer))
+            (mapping (dumb-buffer-pointer buffer)))
+        (dotimes (row height)
+          (cffi:foreign-funcall "memcpy" :pointer
+                                (cffi:inc-pointer mapping (* pitch row))
+                                :pointer (cffi:inc-pointer pointer (* stride row))
+                                :size (* width 4) :pointer)))
+      (incf (drm-scanout-cursor-uploads scanout))
+      t)))
+
+(defun drm-scanout-upload-cursor (scanout octets width height)
+  "Copy a WIDTH x HEIGHT premultiplied ARGB8888 image into the cursor buffer.
+
+Returns true when it fit.  An image larger than the plane's buffer is refused rather
+than clipped: the caller has a software cursor that can draw it, and half a pointer
+on the screen would be a defect nobody would connect to a capability.
+"
+  (let* ((buffer (drm-scanout-ensure-cursor-buffer scanout))
+         (buffer-width (dumb-buffer-width buffer))
+         (buffer-height (dumb-buffer-height buffer)))
+    (when (and (<= width buffer-width) (<= height buffer-height))
+      (let ((pitch (dumb-buffer-pitch buffer))
+            (mapping (dumb-buffer-pointer buffer))
+            (data (if (typep octets '(simple-array (unsigned-byte 8) (*)))
+                      octets
+                      (coerce octets '(simple-array (unsigned-byte 8) (*))))))
+        (cffi:with-pointer-to-vector-data (source data)
+          (dotimes (row height)
+            (cffi:foreign-funcall "memcpy" :pointer
+                                  (cffi:inc-pointer mapping (* pitch row))
+                                  :pointer (cffi:inc-pointer source (* row width 4))
+                                  :size (* width 4) :pointer))))
+      (incf (drm-scanout-cursor-uploads scanout))
+      t)))
+
+(defun drm-scanout-commit-cursor (scanout x y width height)
+  "Put the cursor plane at device position (X, Y) showing WIDTH x HEIGHT pixels.
+
+One request, one property per fact: the plane's CRTC, its framebuffer, the source
+rectangle (which part of the buffer to sample) and the destination rectangle (where
+on the screen, at what size).
+
+The commit **blocks** (no NONBLOCK).  Two nonblocking commits on one plane are not
+allowed to get ahead of each other -- the kernel's rule, from
+DRM_ATOMIC_HELPER_SETUP_COMMIT: `Userspace is not allowed to get ahead of the previous
+commit with nonblocking ones', answered **EBUSY** -- and a cursor plane gets exactly
+that shape of traffic: show, move, hide, one after another, faster than a commit
+completes.  A blocking commit does *not* wait for a vblank or for the previous flip
+(the helper only stalls on the commit before last, to keep the queue from growing), so
+what it costs is the plane's own update and nothing else.  Measured on vkms: a
+nonblocking hide straight after a nonblocking show is EBUSY, and a blocking one is not."
+  (let* ((device (drm-scanout-device scanout))
+         (plane-id (drm-plane-id (drm-scanout-cursor-plane scanout)))
+         (buffer (drm-scanout-ensure-cursor-buffer scanout)))
+    (with-atomic-request (request device)
+      (atomic-set-plane device request plane-id "CRTC_ID" (drm-scanout-crtc-id scanout))
+      (atomic-set-plane device request plane-id "FB_ID"
+                        (dumb-buffer-framebuffer-id buffer))
+      (atomic-set-plane-rect device request plane-id
+                             :src-x 0 :src-y 0
+                             :src-width width :src-height height
+                             :crtc-x x :crtc-y y
+                             :crtc-width width :crtc-height height)
+      ;; Blocking: see this function's docstring.  Nothing waits for a pointer, but
+      ;; two unsynchronised commits on one plane are refused with EBUSY.
+      (atomic-commit device request 0))
+    (incf (drm-scanout-cursor-moves scanout))
+    (setf (drm-scanout-cursor-shown-p scanout) t)))
+
+(defun drm-scanout-hide-cursor (scanout)
+  "Turn the cursor plane off.  Idempotent: hiding a hidden pointer is not a commit.
+
+The plane is not the screen, so hiding it repaints nothing and the frame underneath
+is the frame that was already there -- which is exactly why the caller must stop
+painting the pointer into the scanout buffer at the same moment."
+  (when (drm-scanout-cursor-shown-p scanout)
+    (let* ((device (drm-scanout-device scanout))
+           (plane-id (drm-plane-id (drm-scanout-cursor-plane scanout))))
+      (with-atomic-request (request device)
+        ;; *Everything* that makes a plane enabled, not just the framebuffer: the
+        ;; kernel refuses a plane with no framebuffer that still names a CRTC or a
+        ;; rectangle (`enabling inactive plane without framebuffer', EINVAL), and a
+        ;; request that changes only FB_ID leaves the old CRTC and the old rectangle
+        ;; in the plane's state.  Measured the hard way on vkms: FB_ID = 0 alone is
+        ;; EINVAL, all ten properties zero is a hidden pointer (D83).
+        (atomic-set-plane device request plane-id "CRTC_ID" 0)
+        (atomic-set-plane device request plane-id "FB_ID" 0)
+        (atomic-set-plane-rect device request plane-id
+                               :src-x 0 :src-y 0 :src-width 0 :src-height 0
+                               :crtc-x 0 :crtc-y 0 :crtc-width 0 :crtc-height 0)
+        ;; Blocking, for the same reason a show is (DRM-SCANOUT-COMMIT-CURSOR): the
+        ;; kernel refuses a nonblocking commit that would get ahead of the last one.
+        (atomic-commit device request 0))
+      (setf (drm-scanout-cursor-shown-p scanout) nil)))
+  (values))
 
 (defun drm-close-scanout (scanout)
   "Give the screen back and release everything, in the order KMS allows.
@@ -1587,7 +2473,17 @@ Idempotent: a second call does nothing."
           (attempt (lambda ()
                      (drm-restore-crtc device (drm-scanout-saved-state scanout)
                                        :connector-ids
-                                       (drm-scanout-saved-connectors scanout)))))
+                                       (drm-scanout-saved-connectors scanout))))
+          ;; Recorded here, before the master bit is dropped and before any console can
+          ;; take the screen back: this is what *our* restore left (D83).
+          (setf (drm-scanout-restored-state scanout)
+                (ignore-errors (drm-crtc-state device (drm-scanout-crtc-id scanout)))))
+        ;; The cursor buffer before the frames it is composited over: it is the
+        ;; newest resource and the one a plane may still be showing (D83).
+        (when (drm-scanout-cursor-buffer scanout)
+          (attempt (lambda ()
+                     (ignore-errors (drm-scanout-hide-cursor scanout))
+                     (drm-destroy-dumb device (drm-scanout-cursor-buffer scanout)))))
         (loop for buffer across (drm-scanout-buffers scanout)
               do (attempt (lambda () (drm-destroy-dumb device buffer))))
         (when (drm-scanout-master-p scanout)
@@ -1601,9 +2497,11 @@ Idempotent: a second call does nothing."
 ;;; The cursor is in the frame: rendering into the scanout (D58)
 ;;; ---------------------------------------------------------------------------
 ;;
-;; There is no cursor plane here and no overlay plane: the pointer is drawn into the
-;; same mapping the CRTC scans out of, as the last thing the scene draws.  Two facts
-;; make that a function of its own rather than a line in a compositor.
+;; A session with no cursor plane draws the pointer into the same mapping the CRTC
+;; scans out of, as the last thing the scene draws; a session with one leaves it to
+;; the plane (D83, further down this file).  Either way the *scene* render below is
+;; what a frame is, and two facts make that a function of its own rather than a line
+;; in a compositor.
 ;;
 ;;   1. The buffer's pitch is the driver's, not the width's.  A dumb buffer at
 ;;      3840x2160 on this monitor has pitch 15360 (= width * 4), but the kernel is

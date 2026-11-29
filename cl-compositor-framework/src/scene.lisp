@@ -300,6 +300,12 @@ covering a pixel too many is the failure a person does not see."
    ;; would be the one thing the pointer can never leave.
    (cursor :initarg :cursor :reader scene-cursor)
    (cursor-visible-p :initform t :accessor scene-cursor-visible-p)
+   ;; True when the pointer is drawn by something that is not this scene at all -- a
+   ;; DRM cursor plane (D83).  A separate flag from CURSOR-VISIBLE-P because the two
+   ;; questions are different: a nested session hides the built-in arrow because its
+   ;; parent draws *a* pointer, and still draws a client's cursor image itself; a
+   ;; cursor plane draws the pointer, both kinds, so the frame must have neither.
+   (cursor-drawn-elsewhere-p :initform nil :accessor scene-cursor-drawn-elsewhere-p)
    ;; The pointer image a *client* has installed (wl_pointer.set_cursor), if any,
    ;; and where its hotspot is inside the image.  Drawn at the pointer instead of
    ;; the built-in arrow: the image is the client's statement about what the
@@ -711,6 +717,9 @@ some other size (nearest-neighbour, so it stays an arrow)."
   (let ((cursor (scene-cursor scene))
         (surface (scene-cursor-surface scene)))
     (cond
+      ;; A backend that draws the pointer itself -- a cursor plane -- must not get a
+      ;; second one painted into the frame under it, whichever kind it is (D83).
+      ((scene-cursor-drawn-elsewhere-p scene) nil)
       ((client-cursor-usable-p surface)
        (let* ((buffer (surface-current-buffer surface))
               (buffer-scale (max 1 (or (surface-buffer-scale surface) 1)))

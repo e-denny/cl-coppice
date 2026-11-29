@@ -243,6 +243,34 @@ into it; it failed 100% of the time before targets moved to foreign memory (D35)
     (ok (= #xFF000000 (cf:frame-pixel compositor 6 8))
         "the arrow's white pixel is background when the cursor is hidden")))
 
+(deftest a-pointer-a-backend-draws-is-not-painted-into-the-frame
+  ;; A DRM session with a cursor plane (D83) draws the pointer over the frame instead
+  ;; of into it: the frame must contain none of it, and a motion the plane handled must
+  ;; not ask for a frame at all.  Both are asserted with a *mover* -- the function a
+  ;; backend installs -- so that the compositor's half is tested without a screen.
+  (with-compositor (compositor :width 32 :height 32)
+    (let ((asked 0))
+      (setf (cf:compositor-cursor-mover compositor)
+            (lambda () (incf asked) :plane))
+      ;; The first answer is a change (the pointer changes hands), so it repaints: the
+      ;; frame that had an arrow in it must not keep one.
+      (cf:inject-pointer-motion compositor 5 5)
+      (cf:render-frame compositor)
+      (ok (= #xFF000000 (cf:frame-pixel compositor 6 8))
+          "a frame drawn with the pointer on a plane has no pointer in it")
+      ;; From here the pointer is the plane's business, so a motion is not a frame.
+      (cf:inject-pointer-motion compositor 6 6)
+      (ok (not (cf.backend.headless:compositor-dirty-p compositor))
+          "and moving it did not dirty the output")
+      (ok (= 3 asked) "the backend was asked each time (once per motion, once per frame)")
+      ;; A mover that cannot draw this pointer answers :scene, and the software cursor
+      ;; comes back -- the fallback is a keyword, not a crash.
+      (setf (cf:compositor-cursor-mover compositor) (lambda () :scene))
+      (cf:inject-pointer-motion compositor 5 5)
+      (cf:render-frame compositor)
+      (ok (not (= #xFF000000 (cf:frame-pixel compositor 6 8)))
+          "a pointer the plane declines is painted by the frame again"))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; A client's cursor image is not a window
 ;;;

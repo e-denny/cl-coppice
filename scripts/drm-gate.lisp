@@ -144,6 +144,141 @@ framebuffer, and release everything."
                   (not (cf.backend.drm:dumb-buffer-framebuffer-p buffer)))
              "~A: destroyed with neither a mapping nor a framebuffer left" name))))
 
+(defun probe-atomic (device inventory)
+  "The atomic half, read without taking the screen: properties, planes, one request.
+
+Nothing here changes the card.  A modeset is *built* -- every property a real one
+needs, in one request -- and committed with TEST_ONLY, which runs the kernel's
+checks and applies none of them.  Without master the kernel refuses the commit
+itself, which is the expected answer on a machine somebody is using: what the check
+records is that the whole request marshalled and the refusal came from the kernel's
+permissions rather than from a property that was not found (D83)."
+  (let ((atomic-p (cf.backend.drm:drm-atomic-available-p device)))
+    (note "atomic commits: ~A" (if atomic-p "yes" "no"))
+    (unless atomic-p
+      (note "this driver does not commit atomically; the atomic checks are skipped")
+      (return-from probe-atomic nil))
+    (let* ((planes (cf.backend.drm:drm-planes device))
+           (types (mapcar #'cf.backend.drm:drm-plane-type planes)))
+      (check (plusp (length planes)) "~D planes are listed with universal planes on"
+             (length planes))
+      (check (not (member :unknown types))
+             "every plane's type came from its own `type' property (~A)"
+             (remove-duplicates types))
+      (check (member :primary types) "the card has primary planes")
+      (dolist (connector (cf.backend.drm:drm-inventory-connected-connectors inventory))
+        (let* ((name (cf.backend.drm:drm-connector-name connector))
+               (crtc-id (cf.backend.drm:drm-scanout-crtc inventory connector))
+               (primary (cf.backend.drm:drm-plane-for-crtc device crtc-id :primary))
+               (cursor (cf.backend.drm:drm-plane-for-crtc device crtc-id :cursor)))
+          (check (not (null primary)) "~A: CRTC ~D has a primary plane (~A)" name crtc-id
+                 (and primary (cf.backend.drm:drm-plane-id primary)))
+          (check (not (null cursor)) "~A: and a cursor plane (~A)" name
+                 (and cursor (cf.backend.drm:drm-plane-id cursor)))
+          (when primary
+            (check (member #x34325258 (cf.backend.drm:drm-plane-formats primary))
+                   "~A: the primary plane can sample XRGB8888" name)
+            (check (subsetp '("CRTC_ID" "FB_ID" "SRC_X" "SRC_Y" "SRC_W" "SRC_H"
+                              "CRTC_X" "CRTC_Y" "CRTC_W" "CRTC_H")
+                            (cf.backend.drm:drm-property-names
+                             device (cf.backend.drm:drm-plane-id primary)
+                             :object-type cf.backend.drm:+drm-mode-object-plane+)
+                            :test #'string=)
+                   "~A: the primary plane has the two rectangles an atomic commit names"
+                   name))
+          (when cursor
+            (check (member #x34325241 (cf.backend.drm:drm-plane-formats cursor))
+                   "~A: the cursor plane takes ARGB8888, so a pointer has transparency"
+                   name))
+          (check (subsetp '("ACTIVE" "MODE_ID")
+                          (cf.backend.drm:drm-property-names device crtc-id)
+                          :test #'string=)
+                 "~A: CRTC ~D has ACTIVE and MODE_ID" name crtc-id)
+          (check (member "CRTC_ID"
+                         (cf.backend.drm:drm-property-names
+                          device (cf.backend.drm:drm-connector-id connector)
+                          :object-type cf.backend.drm:+drm-mode-object-connector+)
+                         :test #'string=)
+                 "~A: the connector has a CRTC_ID" name)
+          (when (and primary cursor)
+            (probe-atomic-request device connector crtc-id primary cursor)))))
+    (multiple-value-bind (width height)
+        (let ((fake (make-instance 'cf.backend.drm:drm-scanout
+                                   :device device :crtc-id 0 :connector nil
+                                   :mode nil :buffers (vector))))
+          (cf.backend.drm:drm-scanout-cursor-size fake))
+      (check (and (plusp width) (plusp height))
+             "the cursor plane's picture is ~Dx~D" width height))))
+
+(defun probe-atomic-request (device connector crtc-id primary cursor)
+  "Build a full modeset and commit it TEST_ONLY: the kernel must answer, not crash.
+
+The request is the one DRM-ATOMIC-SET-MODE builds, minus its commit: the connector's
+CRTC_ID, the CRTC's ACTIVE and MODE_ID, and the primary plane's framebuffer and two
+rectangles.  A refusal is not the check failing -- being refused is what a card
+somebody else is presenting does -- so the check is that the answer is *one of* the
+two the kernel can give without a bug."
+  (declare (ignore cursor))
+  (let* ((connector-id (cf.backend.drm:drm-connector-id connector))
+         (mode (cf.backend.drm:drm-pick-mode connector))
+         (width (cf.backend.drm:drm-mode-hdisplay mode))
+         (height (cf.backend.drm:drm-mode-vdisplay mode))
+         (buffer (cf.backend.drm:drm-create-dumb device (min width 64) (min height 64))))
+    (unwind-protect
+         (progn
+           (cf.backend.drm:drm-map-dumb device buffer)
+           (cf.backend.drm:drm-add-framebuffer device buffer)
+           (let ((outcome
+                   (handler-case
+                       (progn
+                         (cf.backend.drm::with-atomic-request (request device)
+                           (let ((blob (cf.backend.drm:drm-mode-blob device mode)))
+                             (unwind-protect
+                                  (progn
+                                    (cf.backend.drm:atomic-set-connector
+                                     device request connector-id "CRTC_ID" crtc-id)
+                                    (cf.backend.drm:atomic-set-crtc
+                                     device request crtc-id "ACTIVE" 1)
+                                    (cf.backend.drm:atomic-set-crtc
+                                     device request crtc-id "MODE_ID" blob)
+                                    (cf.backend.drm:atomic-set-plane
+                                     device request (cf.backend.drm:drm-plane-id primary)
+                                     "CRTC_ID" crtc-id)
+                                    (cf.backend.drm:atomic-set-plane
+                                     device request (cf.backend.drm:drm-plane-id primary)
+                                     "FB_ID"
+                                     (cf.backend.drm:dumb-buffer-framebuffer-id buffer))
+                                    (cf.backend.drm:atomic-set-plane-rect
+                                     device request (cf.backend.drm:drm-plane-id primary)
+                                     :src-x 0 :src-y 0
+                                     :src-width (cf.backend.drm:dumb-buffer-width buffer)
+                                     :src-height (cf.backend.drm:dumb-buffer-height buffer)
+                                     :crtc-x 0 :crtc-y 0
+                                     :crtc-width (cf.backend.drm:dumb-buffer-width buffer)
+                                     :crtc-height (cf.backend.drm:dumb-buffer-height buffer))
+                                    (cf.backend.drm:atomic-commit
+                                     device request
+                                     (logior cf.backend.drm:+atomic-test-only+
+                                             cf.backend.drm:+atomic-allow-modeset+)))
+                               (cf.backend.drm:drm-destroy-blob device blob))))
+                         :accepted)
+                     (cf.backend.drm::drm-error (condition)
+                       (list :refused
+                             (cf.backend.drm::drm-error-operation condition)
+                             (cf.backend.drm::drm-error-errno condition))))))
+             (check (or (eq :accepted outcome)
+                        (member (third outcome)
+                                (list wayland.ffi:+eacces+ wayland.ffi:+eperm+)))
+                    "~A: a full modeset request reaches the kernel (~A)"
+                    (cf.backend.drm:drm-connector-name connector)
+                    (if (eq :accepted outcome)
+                        "TEST_ONLY accepted: this process already has master"
+                        (format nil "refused with errno ~D, as a card in use should be"
+                                (third outcome))))
+             (when (eq :accepted outcome)
+               (note "a test-only commit was accepted; nothing was applied"))))
+      (cf.backend.drm:drm-destroy-dumb device buffer))))
+
 (defun check-inventory (inventory sysfs-before)
   "Everything enumeration claims, checked against the kernel's own view."
   (let ((connectors (cf.backend.drm:drm-inventory-connectors inventory))
@@ -333,7 +468,8 @@ framebuffer, and release everything."
                  (setf connected-count (length connectors))
                  (check-inventory inventory sysfs-before)
                  (dolist (connector connectors)
-                   (probe-connector device connector))))
+                   (probe-connector device connector))
+                 (probe-atomic device inventory)))
           (cf.backend.drm:close-drm-device device))
 
         (check (not (cf.backend.drm:drm-device-open-p device)) "the descriptor is closed")

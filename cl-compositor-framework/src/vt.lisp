@@ -89,6 +89,11 @@
    ;; Evidence for the same reason the two above are: how many times a cable changing
    ;; made this output act.  A poll that finds nothing does not count (D62).
    (hotplugs :initform 0 :accessor vt-output-hotplug-count)
+   ;; Cursor-plane commits the kernel refused.  A counter rather than a log line
+   ;; because the symptom is a pointer drawn into the frame instead of by the plane
+   ;; (`cursor=frame' in the frame log), and the question a hardware run asks is
+   ;; whether that was one transient refusal or every motion (D83).
+   (cursor-errors :initform 0 :accessor vt-output-cursor-errors)
    ;; The machine's two clocks as they were at the last iteration, so a gap between
    ;; them -- the time the machine was suspended -- can be noticed at all (D63).
    (last-boottime :initform nil :accessor vt-output-last-boottime)
@@ -780,6 +785,129 @@ would tear."
     (drm:drm-scanout-present-next scanout :timeout-ms timeout-ms)))
 
 ;;; ---------------------------------------------------------------------------
+;;; The pointer on the cursor plane (D83)
+;;; ---------------------------------------------------------------------------
+;;
+;; A DRM session that has a cursor plane can stop drawing the pointer into the frame
+;; at all: the plane composites it over whatever the CRTC is scanning, and moving it
+;; is one commit that costs neither a client's pixels nor a frame.  The compositor
+;; asks a *mover* -- this section is the one that answers -- and the answer is
+;; allowed to be no: a client's cursor image that is a dma-buf, or turned by a
+;; wl_surface transform, or bigger than the plane, is drawn by the scene instead.
+;;
+;; What the plane shows is exactly what the software cursor would have drawn, which
+;; is the invariant that keeps the two paths from being two pointers: the same image
+;; (the client's surface, else the built-in arrow), the same hotspot arithmetic
+;; (subtracted before scaling), the same visibility rule.
+
+(defun vt-cursor-image (compositor)
+  "The pointer's pixels, as the cursor plane wants them.
+
+Returns one of
+  (values :buffer POINTER STRIDE WIDTH HEIGHT BUFFER-SCALE HOTSPOT-X HOTSPOT-Y)
+  (values :octets OCTETS WIDTH HEIGHT 1 0 0)
+  (values NIL)                                   -- nothing to show, or not showable.
+
+The two shapes are the two things a cursor can be: a client's shared-memory buffer,
+which is copied row by row straight out of its mapping, and the built-in arrow, which
+is ours and is an octet vector already.  A dma-buf cursor or a turned one answers NIL
+rather than being approximated: the software path draws those correctly."
+  (let* ((scene (headless:compositor-scene compositor))
+         (surface (scene:scene-cursor-surface scene)))
+    (cond
+      ((and (scene:client-cursor-usable-p surface)
+            (zerop (or (srv:surface-buffer-transform surface) 0)))
+       (let ((buffer (srv:surface-current-buffer surface)))
+         (if (typep buffer 'srv:shm-buffer)
+             (values :buffer
+                     (srv:shm-buffer-pointer buffer)
+                     (srv:shm-buffer-stride buffer)
+                     (render:buffer-pixel-width buffer)
+                     (render:buffer-pixel-height buffer)
+                     (max 1 (or (srv:surface-buffer-scale surface) 1))
+                     (scene:scene-cursor-hotspot-x scene)
+                     (scene:scene-cursor-hotspot-y scene))
+             (values nil))))
+      ((headless:compositor-cursor-visible-p compositor)
+       (let ((cursor (scene:scene-cursor scene)))
+         (values :octets (scene:image-node-octets cursor)
+                 (scene:node-width cursor) (scene:node-height cursor)
+                 1 0 0)))
+      (t (values nil)))))
+
+(defun vt-output-cursor-mover (output compositor)
+  "The mover INSTALL-VT-FRAME-HOOKS gives COMPOSITOR: the closure, not its answer.
+
+The compositor calls it before every frame and after every motion, and reads the
+keyword: :PLANE when the cursor plane has the pointer (whether it moved it or hid
+it), :SCENE when it does not and the frame must paint one (D83)."
+  (lambda () (vt-output-sync-cursor output compositor)))
+
+(defun vt-output-sync-cursor (output compositor)
+  "Put the pointer on OUTPUT's cursor plane; :PLANE when the plane owns it.
+
+:SCENE means the plane cannot draw this pointer -- the output is disabled, the card
+lists no cursor plane, or the image is one VT-CURSOR-IMAGE refuses -- and the frame
+that is about to be drawn has to paint one.  Hiding the pointer is a :PLANE answer:
+the plane is showing nothing and the frame underneath is the frame already there.
+
+A commit the kernel *refuses* is not an error a session can afford: the answer becomes
+:SCENE, the frame paints the pointer instead, and the refusal is counted on the output
+(VT-OUTPUT-CURSOR-ERRORS) rather than signalled into the frame path.  The plane is
+hidden best-effort first, so a composited pointer is not painted on top of a stale one;
+if even hiding fails, the next motion tries again."
+  (handler-case (vt-output-cursor-plane-update output compositor)
+    (drm:drm-error ()
+      (incf (vt-output-cursor-errors output))
+      (ignore-errors (let ((scanout (vt-output-scanout output)))
+                       (when scanout
+                         (drm:drm-scanout-hide-cursor scanout))))
+      :scene)))
+
+(defun vt-output-cursor-plane-update (output compositor)
+  "The commits VT-OUTPUT-SYNC-CURSOR makes, able to signal a DRM-ERROR."
+  (let ((scanout (vt-output-scanout output)))
+    (if (null scanout)
+        :scene
+        (if (not (drm:drm-scanout-cursor-available-p scanout))
+            :scene
+            (let ((scale (headless:compositor-scale compositor))
+                  (cursor (scene:scene-cursor (headless:compositor-scene compositor))))
+              (multiple-value-bind (kind first second third fourth fifth sixth seventh)
+                  (vt-cursor-image compositor)
+                (flet ((show (width height buffer-scale hotspot-x hotspot-y upload)
+                         (unless (and (drm:drm-cursor-buffer-fits-p scanout width height)
+                                      (funcall upload))
+                           (return-from vt-output-cursor-plane-update :scene))
+                         (multiple-value-bind (device-x device-y device-width device-height)
+                             (drm:drm-cursor-plane-rect (scene:node-x cursor)
+                                                        (scene:node-y cursor)
+                                                        hotspot-x hotspot-y
+                                                        width height
+                                                        :scale scale
+                                                        :buffer-scale buffer-scale)
+                           (drm:drm-scanout-commit-cursor scanout device-x device-y
+                                                          device-width device-height)
+                           :plane)))
+                  (case kind
+                    (:buffer
+                     ;; first = pointer, second = stride, third/fourth = width/height,
+                     ;; fifth = the client's buffer scale, sixth/seventh = the hotspot.
+                     (show third fourth fifth sixth seventh
+                           (lambda ()
+                             (drm:drm-scanout-upload-cursor-rows
+                              scanout first second third fourth))))
+                    (:octets
+                     ;; first = octets, second/third = width/height, fourth = scale,
+                     ;; fifth/sixth = the hotspot (always 0,0 for the arrow).
+                     (show second third fourth fifth sixth
+                           (lambda ()
+                             (drm:drm-scanout-upload-cursor scanout first second third))))
+                    (t
+                     (drm:drm-scanout-hide-cursor scanout)
+                     :plane)))))))))
+
+;;; ---------------------------------------------------------------------------
 ;;; One line per frame, for a flicker that has to be read from the console
 ;;; ---------------------------------------------------------------------------
 ;;
@@ -822,7 +950,7 @@ would tear."
                                   damage change required client flip kernel-sequence
                                   user-data expected-user-data draw-ms wait-ms gap-ms
                                   elapsed damage-area damage-rectangles
-                                  client-area client-rectangles
+                                  client-area client-rectangles cursor
                                   copy copy-area copy-rectangles)
   "One frame as one line; pure, so its shape is a test.
 
@@ -838,7 +966,12 @@ buffers.
 COPY is the part of the frame's work done as a copy from the other scanout buffer
 rather than as a composite (D74).  It is a separate field because it is a separate
 claim: a frame that copied a whole window read no client's buffer at all, and printing
-that as PX would make a repair look like the flash it was meant to prevent."
+that as PX would make a repair look like the flash it was meant to prevent.
+
+CURSOR is :PLANE when the pointer was left to the cursor plane rather than painted
+into this frame (D83): a screen whose pointer is composited and a screen whose pointer
+is not are two different sets of pixel costs, and a run of `cursor=plane' frames with
+`px=empty' is what a working hardware pointer looks like in a log."
   (concatenate
    'string
    (format nil "vt-frame f=~D seq=~D buf=~D front=~D->~D dmg=~A chg=~A cli=~A req=~A"
@@ -868,7 +1001,10 @@ that as PX would make a repair look like the flash it was meant to prevent."
        (format nil " flip=ud=~@[~D~]/~@[~D~] kseq=~@[~D~] draw=~,1Fms wait=~,1Fms ~
 gap=~,1Fms"
                user-data expected-user-data kernel-sequence
-               (or draw-ms 0.0) (or wait-ms 0.0) (or gap-ms -1.0)))))
+               (or draw-ms 0.0) (or wait-ms 0.0) (or gap-ms -1.0)))
+   (if (eq cursor :plane)
+       " cursor=plane"
+       " cursor=frame")))
 
 (defun write-vt-frame-line (stream line)
   "Write LINE and flush it: a log read while the compositor runs must be current."
@@ -1008,6 +1144,7 @@ the answer is NIL and the debt is painted, which is slower and always correct."
                                     (render:region-bounds damage))
                         :change change-box
                         :client (headless:compositor-client-damage compositor)
+                        :cursor (headless:compositor-cursor-plane-p compositor)
                         :draw-ms (headless:compositor-draw-ms compositor)
                         :required (vt-output-current-required output)
                         :flip present-p
@@ -1047,4 +1184,10 @@ is slower by exactly the copy, and nothing on screen says so.  Returns COMPOSITO
     (setf (headless:compositor-frame-preparer compositor) preparer
           (headless:compositor-frame-presenter compositor) presenter
           (headless:compositor-frame-repairer compositor) repairer)
+    ;; The fourth hook, and the one a frame does not need: it decides whether the
+    ;; pointer is a plane's business at all.  Installed here rather than at enable so
+    ;; that a VT switch (which destroys the scanout and makes another) does not have
+    ;; to remember it, and answered per call rather than per session (D83).
+    (setf (headless:compositor-cursor-mover compositor)
+          (vt-output-cursor-mover output compositor))
     compositor))

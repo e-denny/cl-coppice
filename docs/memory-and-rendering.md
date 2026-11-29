@@ -437,19 +437,46 @@ Frame pacing: double or triple buffer, flip on the previous flip's completion, a
 single detail is the difference between smooth and stuttery output, and it is why page-flip
 completion is the output's clock rather than a timer.
 
-Known limitations that phase 5 removes: no hardware cursor plane, no overlay planes, no
-dmabuf, no VRR/HDR, no direct scanout. Software cursor is composited into the scanout buffer.
+Known limitations that phase 5 removes: no overlay planes, no dmabuf, no VRR/HDR, no direct
+scanout. The hardware cursor plane and atomic commits landed in 5f (D83, §8.4); on a
+driver without atomic commits the pointer is composited into the scanout buffer, which is
+what this table describes.
 
 ### 8.4 EGL and atomic KMS (phase 5)
 
 A surfaceless EGL context and a render target over a dma-buf we already own (D69: a
 libdrm dumb buffer imports and renders exactly like a GBM bo, so there is no swapchain
 of GBM buffers and no libgbm); `eglSwapBuffersWithDamageKHR` for a GBM surface if one
-is ever needed,
-`drmModeAtomicCommit` with plane properties, hardware cursor plane, `IN_FENCE_FD`/
-`OUT_FENCE_PTR` for explicit sync, plane offloading for direct scanout. Everything behind
-the same renderer interface, with an automatic fallback to the dumb-buffer path if context
-creation or import fails.
+is ever needed. Everything behind the same renderer interface, with an automatic fallback
+to the dumb-buffer path if context creation or import fails.
+
+The atomic path (5f, D83) replaces the last four rows of §8.3's table when the driver has
+it. There is no atomic API to learn so much as a change of shape: an object is described by
+*named properties* and one commit sets any subset of them, all or nothing.
+
+| Step | libdrm call | Notes |
+|---|---|---|
+| ask | `drmSetClientCap(fd, DRM_CLIENT_CAP_ATOMIC, 1)` | the only form the question has; **0 means yes** |
+| planes | `drmSetClientCap(UNIVERSAL_PLANES)`, `drmModeGetPlaneResources`, `drmModeGetPlane` | a plane's kind is its own `type` property, not its position |
+| properties | `drmModeObjectGetProperties`, `drmModeGetProperty` | per object and *type*; a mode is a blob (`drmModeCreatePropertyBlob`) |
+| set mode | `drmModeAtomicAlloc`, `...AddProperty`, `drmModeAtomicCommit(TEST_ONLY)`, then `(...|ALLOW_MODESET)` | connector `CRTC_ID`; CRTC `ACTIVE`, `MODE_ID`; plane `CRTC_ID`, `FB_ID`, `SRC_*` (16.16), `CRTC_*` (pixels) |
+| present | `drmModeAtomicCommit(PAGE_FLIP_EVENT\|NONBLOCK)` with the plane's `FB_ID` | one property; no `ALLOW_MODESET`, so a flip cannot quietly become a modeset |
+| wait | the same `read(drm_fd)` event with the same counter | |
+| restore | the saved state, or `SETCRTC` when the atomic path was never usable | why the fallback keeps its reason |
+
+The cursor plane is the one place the *depth* of a dumb buffer matters: `ADDFB` picks the
+format from the depth and the bits-per-pixel, so a scanout buffer is 24/32 (XRGB8888, the
+fourth byte padding) and a cursor buffer is 32/32 (ARGB8888, the fourth byte the pointer's
+transparency). Its size is the driver's `DRM_CAP_CURSOR_WIDTH/HEIGHT` -- a maximum, and a
+client's image is shown through `SRC_*` (a subrectangle of the buffer) and `CRTC_W/H` (the
+size on screen), which is how output scale and a client's buffer scale are expressed
+without resampling anything. A pointer motion then costs one commit and no frame, which
+is the whole point: the frame log says `cursor=plane` for those frames. Those commits
+**block** where a flip does not: the kernel refuses a nonblocking commit that would get ahead
+of the previous one on the same plane (EBUSY), and a cursor plane sees exactly that traffic --
+show, move, hide, faster than a commit completes. Disabling it clears everything that makes it
+enabled (`CRTC_ID`, `FB_ID` and both rectangles), because a plane with no framebuffer that
+still names a CRTC and a rectangle is EINVAL.
 
 ## 9. Readback
 

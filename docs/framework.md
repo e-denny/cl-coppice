@@ -198,8 +198,13 @@ The screen half in three calls:
 ```
 
 The frame the CRTC scans out is the scene, drawn by `drm-scanout-render` into the buffer's
-mapping at the driver's pitch, with the cursor last: there is no cursor plane in this design, so
-the pointer is part of the frame (D58).
+mapping at the driver's pitch (D58).  Since D83 there are two ways a session is programmed: an
+atomic commit of named properties with the primary plane, or the legacy `SETCRTC`/`PAGE_FLIP`
+path with the reason for the fallback kept on the scanout.  On the atomic path the pointer is
+usually *not* in that frame at all -- a cursor plane draws it, the compositor asks the backend
+for its fate (`compositor-cursor-mover`) and a motion costs a plane commit rather than a frame;
+where there is no cursor plane, or the image is one the plane cannot take, the scene draws the
+pointer last, as before.
 
 What gives it its manners: `EBUSY` from `SET MASTER` means another client owns the card and is
 where the story ends, not a problem to work around; `DRM-CLOSE-SCANOUT` attempts every step even

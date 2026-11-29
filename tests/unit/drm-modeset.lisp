@@ -72,12 +72,15 @@ lighting it."
   (drm::%make-drm-encoder :id id :type 0 :crtc-id crtc-id
                           :possible-crtcs possible-crtcs :possible-clones 0))
 
-(defun make-inventory (&key connector crtcs encoder)
+(defun make-inventory (&key connector crtcs encoder (framebuffers '(55 77 99)))
+  "A recording card.  FRAMEBUFFERS is what the card has, because a restore may only
+name one of them: an id that is not there is memory a dead process freed (D83)."
   (drm::%make-drm-inventory
    :driver-name "vkms" :driver-version "1.0.0"
    :connectors (list (or connector (make-connector :modes (list (make-mode)))))
    :crtcs (or crtcs (list (make-crtc)))
-   :encoders (list (or encoder (make-encoder)))))
+   :encoders (list (or encoder (make-encoder)))
+   :framebuffers framebuffers))
 
 (defun flip-event (&key (crtc-id 33) (sequence 10) (user-data 1))
   (list :type :flip-complete :length 32 :user-data user-data
@@ -395,6 +398,28 @@ header, which is how an unknown event looks."
       (ok (= 2 (count :set-crtc kinds)))
       (ok (not (drm:drm-device-master-p device))))))
 
+(deftest a-card-without-atomic-commits-falls-back-and-keeps-the-reason
+  ;; The recording device's descriptor is a number that is not a card, so the client
+  ;; capability that asks "do you commit atomically" is refused -- which is exactly
+  ;; what a driver without atomic modesetting does.  The scanout must then be
+  ;; programmed the legacy way *and say so*: a fallback nobody can read is a bug with
+  ;; a workaround (D83).
+  (let* ((device (new-screen-device))
+         (scanout (drm:drm-open-scanout device)))
+    (unwind-protect
+         (progn
+           (ok (not (drm:drm-scanout-atomic-p scanout))
+               "no atomic commits: the scanout says which path it used")
+           (ok (not (null (drm:drm-scanout-atomic-note scanout)))
+               "and keeps the reason rather than swallowing it")
+           (ok (not (null (find-call device :set-crtc)))
+               "the legacy SETCRTC programmed the screen")
+           (ok (null (drm:drm-scanout-plane scanout))
+               "and no primary plane was looked for")
+           (ok (null (drm:drm-scanout-cursor-available-p scanout))
+               "a scanout with no cursor plane leaves the pointer to the scene"))
+      (drm:drm-close-scanout scanout))))
+
 (deftest a-scanout-programs-the-crtc-with-its-first-buffer-and-connector
   (let* ((device (new-screen-device))
          (scanout (drm:drm-open-scanout device)))
@@ -474,6 +499,40 @@ header, which is how an unknown event looks."
       (ok (= 77 (third call)))
       (ok (equal '(7) (sixth call)))
       (ok (string= "800x600" (seventh call))))))
+
+(deftest a-scanout-records-what-its-restore-left
+  ;; The question "did the screen go back" has to be asked while this process still
+  ;; holds the card: on a card with kernel fbdev emulation the console re-programs the
+  ;; screen asynchronously the moment the last master goes, so a GETCRTC afterwards is
+  ;; about the console's frame and not about the restore (D83).
+  (let* ((inventory (make-inventory :crtcs (list (make-crtc :id 33 :buffer-id 77
+                                                            :mode (make-mode)))))
+         (device (new-screen-device :inventory inventory))
+         (scanout (drm:drm-open-scanout device)))
+    (ok (null (drm:drm-scanout-restored-state scanout))
+        "nothing has been restored before the scanout is closed")
+    (drm:drm-close-scanout scanout)
+    (let ((restored (drm:drm-scanout-restored-state scanout)))
+      (ok (not (null restored)) "closing records the CRTC's state after the restore")
+      (ok (= 33 (drm:drm-crtc-id restored)) "and it is the CRTC this scanout had taken"))))
+
+(deftest a-saved-framebuffer-the-card-no-longer-has-is-restored-as-off
+  ;; A session that was killed leaves its framebuffer id on the CRTC and nothing
+  ;; behind it: the kernel freed the memory with the descriptor.  Putting that state
+  ;; back is SETCRTC with a dead id, which is EINVAL -- so the nearest legal state is
+  ;; used, and the next session does not fail on the wreckage of the last one (D83).
+  (let* ((mode (make-mode :name "640x480" :width 640 :height 480))
+         (inventory (make-inventory
+                     :crtcs (list (make-crtc :id 33 :buffer-id 99 :mode mode))
+                     ;; The card has a framebuffer, just not that one.
+                     :framebuffers '(55)))
+         (device (new-screen-device :inventory inventory)))
+    (drm:drm-restore-crtc device (drm:drm-crtc-state device 33)
+                          :connector-ids '(7))
+    (let ((call (first (find-calls device :set-crtc))))
+      (ok (= 0 (third call)) "no framebuffer is named")
+      (ok (null (sixth call)) "and no connectors")
+      (ok (null (seventh call)) "and no mode: the CRTC is switched off"))))
 
 (deftest only-connectors-lit-through-a-crtc-belong-to-it
   (let ((inventory (make-inventory
@@ -1675,6 +1734,20 @@ check that a frame drawn into one buffer was not flipped over another."
                 line))
     (ok (search "flip=ud=41/41 kseq=987 draw=3.4ms wait=16.8ms gap=16.7ms" line)
         (format nil "and the flip's own numbers: ~A" line))))
+
+(deftest a-frame-line-says-whether-a-plane-drew-the-pointer
+  ;; A pointer on a cursor plane is not in the frame at all (D83), so the two kinds of
+  ;; session look different in exactly the fields a flicker is read with: pixels and
+  ;; the pointer.  The line names which one this frame was.
+  (let ((on-plane (vt:format-vt-frame-line
+                   :frame 7 :sequence 7 :buffer 0 :damage nil :flip nil
+                   :cursor :plane))
+        (in-frame (vt:format-vt-frame-line
+                   :frame 8 :sequence 8 :buffer 1 :damage nil :flip nil)))
+    (ok (search " cursor=plane" on-plane)
+        (format nil "a frame the plane drew the pointer over: ~A" on-plane))
+    (ok (search " cursor=frame" in-frame)
+        (format nil "and one that painted it: ~A" in-frame))))
 
 (deftest a-frame-that-painted-nothing-says-so
   (let ((line (vt:format-vt-frame-line

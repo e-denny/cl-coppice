@@ -939,11 +939,22 @@ tests can read."
                "while a scanout target's scissor is the device rectangle itself"))
       (render:destroy-region region))))
 
-(deftest a-dumb-buffer-is-always-xrgb8888
-  (ok (= #x34325258 (cf.backend.drm:dumb-buffer-fourcc nil))
-      (format nil "the kernel's dumb-buffer interface takes a depth, not a format, ~
-and every driver that implements it answers XRGB8888 -- so the fourcc is not a guess ~
-about the driver, it is the interface")))
+(deftest a-dumb-buffers-fourcc-is-what-its-depth-says
+  ;; The kernel's dumb-buffer interface takes a depth and a bits-per-pixel and no
+  ;; format; ADDFB turns the *pair* into one.  24/32 is XRGB8888, whose fourth byte
+  ;; is padding -- a scanout buffer, where an alpha channel would be a lie -- and
+  ;; 32/32 is ARGB8888, whose fourth byte is the pointer's transparency.  The second
+  ;; half is what a cursor plane needs and what a "dumb buffers are XRGB8888" rule
+  ;; would have made impossible to get right (D83).
+  (flet ((fourcc-of (depth)
+           (cf.backend.drm:dumb-buffer-fourcc
+            (make-instance 'cf.backend.drm:dumb-buffer
+                           :device nil :width 8 :height 8 :bits-per-pixel 32
+                           :depth depth :handle 1 :pitch 32 :size 256))))
+    (ok (= #x34325258 (fourcc-of 24))
+        "a 24-bit-depth dumb buffer is XRGB8888: the alpha byte is padding")
+    (ok (= #x34325241 (fourcc-of 32))
+        "and a 32-bit-depth one is ARGB8888: the alpha byte means something")))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Only visible change is damage (D73)

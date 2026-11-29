@@ -370,8 +370,20 @@ explicitly authorized step (it maps a window on the user's desktop).
 - [ ] `linux-dmabuf` feedback objects (v4+): `main_device`, tranches and the fd-bearing
       `format_table`, plus the v6 sampling-device request — a slice of its own, because
       raising the advertised version deprecates the two events that carry the list today
-- [ ] atomic KMS: property enumeration, test/commit, rollback
-- [ ] planes: primary, cursor, overlay (cursor plane first)
+- [x] atomic KMS (5f, D83): properties read from the driver's own tables and cached by
+      object *and* type, one request per modeset (connector `CRTC_ID`, CRTC `ACTIVE` and
+      `MODE_ID`, primary plane `FB_ID` and both rectangles) tested with `TEST_ONLY` before
+      it is committed with `ALLOW_MODESET`, one property per flip with
+      `PAGE_FLIP_EVENT|NONBLOCK`, and the legacy `SETCRTC`/`PAGE_FLIP` path kept as a
+      fallback whose reason is recorded on the scanout (gate clause 21's twelve atomic
+      checks, on a card in use, without master; clause 22's committing half skips here)
+- [x] the cursor plane (5f, D83): an ARGB8888 buffer at the driver's cursor size, filled
+      from a client's shm image or the built-in arrow, positioned with the hotspot
+      subtracted before scaling, hidden with `FB_ID` 0, and a pointer motion that costs a
+      plane commit instead of a frame (`cursor=plane` in the frame log)
+- [ ] overlay planes: the third kind is listed and typed, and nothing assigns one yet, so
+      a fullscreen client still goes through the compositor's frame (direct scanout below
+      is the other half of that question)
 - [x] `EGL_EXT_image_dma_buf_import(_modifiers)` advertised and format/modifier lists queried (5a)
 - [x] `wl_shm` → one texture per buffer, uploaded only where the client damaged it (5e,
       D81): a full repaint of an unchanged window reads no client memory at all, and a
