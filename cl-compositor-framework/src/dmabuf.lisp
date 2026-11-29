@@ -241,7 +241,7 @@ keeps its own reference and is released by the import's teardown, so closing our
 safe; an import that failed never took it, and this is the only place that closes.
 The buffer does not own the memory -- the client does, for the wl_buffer's whole
 lifetime, as the protocol promises (D72)."
-  (render:release-buffer-imports buffer)
+  (render:release-buffer-caches buffer)
   (close-plane-fds (render:dmabuf-buffer-planes buffer))
   (setf (render:dmabuf-buffer-planes buffer) nil))
 

@@ -61,7 +61,7 @@ The scripts go through `wayland.test.runner`, which names the twenty suites inst
 Rove find them from the system. Rove's lookup maps each fasl back to its source, which only
 holds when the fasl is in ASDF's user cache; a build with a different output translation (a
 cold-cache check, a packager) would otherwise run zero suites and report success. The runner
-also fails when a named suite is missing or empty, so "green" always means 530 tests ran.
+also fails when a named suite is missing or empty, so "green" always means 531 tests ran.
 
 `wayland.test.data-device` is the newest suite and the reason it exists is worth a sentence:
 GDK binds `wl_seat` only after it has seen `wl_compositor` **and** `wl_data_device_manager`
@@ -769,8 +769,10 @@ Phase 5's second slice adds the twenty-seventh:
     and transform 180 (the seam's matrix table, 160,000 each), the scene (solid fills,
     the clip, and the bitmap path — 43,200 bytes), and a buffer repaired by **copying the
     other one** against the same frame painted whole (D74: two buffers, one copy and a
-    translucent veil over the copied pixels, 43,200 bytes each).  **Measured here on
-    2026-11-28**: 14 checks, 0 failed, every frame identical.  Every client case first
+    translucent veil over the copied pixels, 43,200 bytes each), and — D81 — a client that
+    changes one small rectangle at a time, drawn by both renderers with the GPU's upload
+    counters checked as well as its pixels — untransformed, and again turned a quarter.
+    **Measured here on 2026-11-29**: 24 checks, 0 failed, every frame identical.  Every client case first
     checks that **the client's own red and blue are in the frame** (512 px at 1:1, 2048
     magnified): until D76 the client was run to completion and the frame drawn afterwards,
     so all five cases compared a frame with no client in it — 40,000 pixels of black
@@ -784,8 +786,34 @@ Phase 5's second slice adds the twenty-seventh:
     clause skips, as clause 26 does.  Four unit tests in `wayland.test.render` pin the
     arithmetic a driver cannot answer for us: clip-space corners with y up, texture
     coordinates through the transform table, a clip region into bottom-up scissor
-    rectangles, and a readback that is reversed and byte-swapped to mean what a pixman
-    target's octets mean.
+    rectangles, a readback that is reversed and byte-swapped to mean what a pixman target's
+    octets mean, and — since D81 — a client's damage mapped back from surface coordinates
+    onto the buffer pixels it names (through each of the eight transforms, a buffer scale,
+    the edges of the buffer, and GTK's `INT_MAX` whole-surface damage).
+
+    The eighth case is the per-buffer texture cache (D81).  A client
+    (`tests/c-client/wayland-damage-client.c`) paints a 64x48 buffer with a 2D ramp — red
+    rises with x, green with y, blue with x+y, so a rectangle uploaded at the wrong offset
+    or a row taken from the wrong place is a visibly wrong patch rather than a
+    plausible-looking one — then changes three small rectangles one at a time, damaging
+    only that rectangle each commit, then commits once with nothing changed and waits.  The
+    frames are the compositor's own (a commit marks the output dirty and the reactor draws
+    it), so the counters are what a real session reads: **13,188 octets** for the run —
+    12,288 for the whole buffer once, plus 900 for the three rectangles (10x6, 12x7, 9x9) —
+    in **23 calls** (one, then one per damaged row: 6, 7, 9).  The last frame is forced to
+    be a **full repaint**, which paints every pixel of the window out of the texture cached
+    across four commits and reads **0 calls, 0 octets**; it is compared against the
+    reference renderer's frame byte for byte (160,000 bytes, all equal) with each changed
+    rectangle counted in it (magenta 60 px, cyan 84, yellow 81).  Both halves are needed: a
+    cache that re-uploaded everything would pass the comparison and fail the counters, and
+    a cache that uploaded the wrong pixels would do the reverse — checked by breaking each
+    on purpose (D81's evidence).  The whole sequence then runs again with
+    `--transform 1`: the client damages the same *buffer* rectangles while stating them in
+    the turned surface's coordinates, so the run is the conversion from surface to buffer
+    pixels end to end, with the same 13,188 octets and 23 calls expected.  Making that
+    conversion ignore the transform fails the turned case only, on pixels (567 of 160,000
+    bytes differ) and on counters (13,360 octets, 27 calls), which is what "the second run
+    exercises the conversion" means as evidence rather than as an intention.
 
 Phase 5's third piece adds the twenty-eighth:
 
@@ -847,7 +875,11 @@ Phase 5's fourth piece adds the twenty-ninth:
     importing every one of them, draws it (the run that found D78 measured red 874 px, blue
     854 px, 12,240 non-black pixels).  The animation check replaced a count of saturated
     colours, which was 0 on one run only because the gradient square sat where the visible
-    200x150 corner did not include it.  The sixth case is a **Vulkan** client: `vkcube
+    200x150 corner did not include it.  Since D81 it also waits for a commit that named
+    damage before taking its second picture: the earlier version photographed the frame one
+    pump iteration later, which is a millisecond, and two captures of a client rendering at
+    60 Hz are the same picture unless a commit happened to land in between (a run under D81
+    caught exactly that: 12,305 non-black pixels twice, of a turning cube).  The sixth case is a **Vulkan** client: `vkcube
     --wsi wayland` (from `extra/vulkan-tools`, skipped when absent) must map a `vkcube`
     toplevel whose surface buffer is a `DMABUF-BUFFER` — Mesa's Wayland WSI can also
     present through `wl_shm`, so the buffer's type is the evidence, not the client's

@@ -524,6 +524,10 @@ protocol content (surfaces, shm, seats) arrives in phase 2.")
    #:shm-buffer-byte-length
    #:shm-buffer-in-use-p
    #:shm-buffer-released-p
+   #:shm-buffer-damage
+   #:shm-buffer-damage-generation
+   #:shm-buffer-caches
+   #:buffer-destroyed
    #:shm-pool-fd
    #:shm-pool-size
    #:shm-pool-mapping

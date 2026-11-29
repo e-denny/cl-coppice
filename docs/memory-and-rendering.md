@@ -226,8 +226,22 @@ Semantics:
   region becomes one scissor rectangle per rectangle rather than one pixman clip.  Each of
   those is a place a mirror image ships silently, so each is a test, and the frames are
   compared byte for byte: `scripts/render-equivalence.sh` (gate clause 27) draws a client's
-  buffer at five geometries and a scene with a veil and a cursor on both renderers and
-  finds them identical.
+  buffer at five geometries, a scene with a veil and a cursor, and a client that damages one
+  small rectangle at a time on both renderers and finds them identical.
+- **A client's shared memory is uploaded once, and then only where it changed** (D81).
+  `cf.render.gles2` keeps one texture per `wl_shm` buffer per context, and a draw uploads
+  the damage the client named — in buffer pixels, converted from surface coordinates
+  through the same `TRANSFORM-MATRIX` table the draw uses — so a full repaint of a window
+  nobody repainted reads no client memory at all.  The damage is unioned into one region on
+  the buffer with a generation count; a renderer's copy at that generation reads nothing, a
+  copy behind reads the region, and the region is cleared only when *every* context's copy
+  has caught up, so a second renderer cannot be handed an empty list and draw the pixels
+  from before.  GLES2 has no `GL_UNPACK_ROW_LENGTH`, so a rectangle that is not the buffer's
+  full width — or a buffer whose stride is padded — goes a row at a time with
+  `glTexSubImage2D`, which is also why a padded stride is read correctly.  The scratch
+  texture stays for what is transient (the cursor bitmap, a switcher thumbnail); the
+  renderer counts what it reads from client memory (`upload-count`, `upload-bytes`), because
+  the cache is a claim about not reading.
 - **A target may be the scanout buffer itself** (D71).  `make-target-from-dmabuf` imports a
   libdrm dumb buffer (linear modifier) as a texture through an EGLImage, so a VT session
   draws into the memory the CRTC reads with nothing copied; `flush-target` is what makes

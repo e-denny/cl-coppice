@@ -763,6 +763,38 @@ tests can read."
              (render:transform-matrix 4 4 4 4 1))
       "and the same 90-degree matrix the pixman renderer applies"))
 
+(deftest a-clients-damage-maps-back-onto-the-pixels-it-names
+  ;; The other direction of the table above: a client states its damage in surface
+  ;; coordinates and a renderer that keeps a copy of the pixels needs them in buffer
+  ;; coordinates.  A wrong answer here is not a wrong number in a log -- it is a stale
+  ;; or misplaced rectangle on screen for as long as the buffer lives, which is why the
+  ;; gate compares the frame and not only the counters (D81).
+  (ok (equal '(8 6 10 6)
+             (render:surface-rect-to-buffer-rect '(8 6 10 6) 64 48 64 48 0))
+      "untransformed and unscaled, a rectangle is itself")
+  (ok (equal '(16 12 20 12)
+             (render:surface-rect-to-buffer-rect '(8 6 10 6) 32 24 64 48 0))
+      "at buffer scale 2 the surface rect names twice the pixels")
+  (ok (equal '(4 8 6 10)
+             (render:surface-rect-to-buffer-rect '(8 6 10 6) 24 16 16 24 1))
+      "a 90-degree turn passes the rectangle to the other buffer axis")
+  (ok (equal '(46 36 10 6)
+             (render:surface-rect-to-buffer-rect '(8 6 10 6) 64 48 64 48 2))
+      "180 degrees mirrors it into the opposite corner")
+  (ok (equal '(0 6 6 6)
+             (render:surface-rect-to-buffer-rect '(-4 6 10 6) 64 48 64 48 0))
+      "and a rectangle hanging off the surface is clipped, not wrapped")
+  (ok (equal '(64 48 0 0)
+             (render:surface-rect-to-buffer-rect '(100 100 10 10) 64 48 64 48 0))
+      "one that is entirely outside names no pixels at all")
+  ;; GTK damages (0, 0, INT_MAX, INT_MAX) for a whole-surface repaint; scaling that
+  ;; was what made pixman log `Invalid rectangle passed` every frame of a nautilus
+  ;; session (D79).  Here it is clipped to the buffer *before* anything can scale it.
+  (ok (equal '(0 0 64 48)
+             (render:surface-rect-to-buffer-rect (list 0 0 most-positive-fixnum most-positive-fixnum)
+                                                 64 48 64 48 0))
+      "a client that names more pixels than it has names the ones it has"))
+
 ;;; ---------------------------------------------------------------------------
 ;;; The GPU renderer's geometry, without a GPU
 ;;; ---------------------------------------------------------------------------

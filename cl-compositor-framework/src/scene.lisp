@@ -594,6 +594,45 @@ coordinates, before the scale can overflow."
             (if (plusp clipped-width) (scale-length clipped-width scale) 0)
             (if (plusp clipped-height) (scale-length clipped-height scale) 0)))))
 
+(defmethod render:note-buffer-damage ((buffer srv:shm-buffer) surface damage)
+  "Remember which of BUFFER's pixels DAMAGE says the client changed.
+
+A client's damage is stated in the surface's coordinates, and the renderer that keeps
+a copy of the pixels -- a GPU texture -- needs it in the buffer's.  The conversion is
+SURFACE-RECT-TO-BUFFER-RECT, which is the seam's transform table read backwards, so
+the copy and the draw cannot disagree about which pixel is which.
+
+The rectangles are unioned into one region with a generation count rather than kept as a
+list of "last time's" rectangles: two commits between two frames are one upload, and the
+region is only cleared when every renderer's copy has caught up with it -- so a copy that
+is behind, by one frame or ten, is handed everything it missed rather than a guess (D81)."
+  (multiple-value-bind (layout-width layout-height) (surface-layout-size surface)
+    (let ((region (srv:shm-buffer-damage buffer))
+          (transform (or (srv:surface-buffer-transform surface) 0)))
+      (unless region
+        (setf region (setf (srv:shm-buffer-damage buffer) (render:make-region))))
+      (dolist (rect damage)
+        (destructuring-bind (x y width height)
+            (render:surface-rect-to-buffer-rect rect layout-width layout-height
+                                                (render:buffer-pixel-width buffer)
+                                                (render:buffer-pixel-height buffer)
+                                                transform)
+          (render:region-add region x y width height)))
+      ;; A commit that named no pixels changed none of them, and saying otherwise
+      ;; would make every re-attach of an unchanged buffer an upload.
+      (when damage
+        (incf (srv:shm-buffer-damage-generation buffer)))))
+  buffer)
+
+(defmethod srv:buffer-destroyed ((buffer srv:shm-buffer))
+  "Drop the damage note and every renderer's copy of these pixels."
+  (render:release-buffer-caches buffer)
+  (let ((region (srv:shm-buffer-damage buffer)))
+    (when region
+      (render:destroy-region region)
+      (setf (srv:shm-buffer-damage buffer) nil)))
+  buffer)
+
 (defun opaque-rects-from-surface (surface surface-x surface-y scale)
   "SURFACE's committed opaque region as device rectangles; NIL when it hides nothing.
 

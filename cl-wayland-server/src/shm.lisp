@@ -126,12 +126,31 @@ never receive (phase 3 found exactly that with weston-simple-shm)."
     (setf (shm-pool-fd pool) -1))
   pool)
 
+(defgeneric buffer-destroyed (buffer)
+  (:documentation
+   "BUFFER's resource is gone: whatever a renderer made of its pixels is garbage now.
+
+A shared-memory buffer is created by this library, with a destroy function this
+library owns, so there is no other moment at which a compositor could be told.  A
+renderer that copied the pixels somewhere it trusts -- a GPU texture, in the renderer
+that has one -- would otherwise hold both the copy and the driver's page tables for a
+buffer that no longer exists.  The default does nothing, which is the truth for the
+reference renderer: it reads the mapping and keeps no copy.")
+  (:method (buffer)
+    (declare (ignore buffer))
+    nil))
+
 (defun destroy-shm-buffer (buffer)
   "Drop BUFFER's reference to the pool; unmap if it was the last one.
 
 wl_shm_pool.destroy may happen immediately after create_buffer -- the protocol
 says a buffer keeps the pool alive -- so the mapping belongs to the *buffers* in
 practice, and the last one out turns off the lights."
+  ;; First, while the buffer is still whole: a renderer's cache of these pixels is
+  ;; released by a method on BUFFER-DESTROYED, which reads the buffer's size, format
+  ;; and cache list.  The mapping is still there (it outlives every buffer in its
+  ;; pool), so even a method that looked at the pixels would be looking at live ones.
+  (buffer-destroyed buffer)
   (let ((pool (shm-buffer-pool buffer)))
     (setf (shm-pool-buffers pool)
           (remove buffer (shm-pool-buffers pool)))

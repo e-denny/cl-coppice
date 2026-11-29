@@ -302,6 +302,11 @@ here so that a missing extension is a sentence."
   (width :int) (height :int) (border :int)
   (format :unsigned-int) (type :unsigned-int) (pixels :pointer))
 
+(cffi:defcfun ("glTexSubImage2D" %gl-tex-sub-image-2d) :void
+  (target :unsigned-int) (level :int) (xoffset :int) (yoffset :int)
+  (width :int) (height :int) (format :unsigned-int) (type :unsigned-int)
+  (pixels :pointer))
+
 (cffi:defcfun ("glTexParameteri" %gl-tex-parameter-i) :void
   (target :unsigned-int) (pname :unsigned-int) (param :int))
 
@@ -664,6 +669,16 @@ void main() {
    (solid-program :initarg :solid-program :reader renderer-solid-program)
    (texture-program :initarg :texture-program :reader renderer-texture-program)
    (scratch-texture :initform 0 :accessor renderer-scratch-texture)
+   ;; (BUFFER . SHM-TEXTURE) for every client shared-memory buffer this context has
+   ;; uploaded, so that closing the context can free what is still alive and a draw
+   ;; can find the texture it already has (D81).
+   (shm-caches :initform nil :accessor renderer-shm-caches)
+   ;; How much client memory this context has read: calls and octets.  A cache is a
+   ;; claim about *not* reading, so the claim has to be countable -- the gate's
+   ;; evidence is these two numbers over a frame, and the frame log's DRAW= is the
+   ;; time they cost.
+   (upload-count :initform 0 :type integer :accessor gles2-renderer-upload-count)
+   (upload-bytes :initform 0 :type integer :accessor gles2-renderer-upload-bytes)
    ;; (BUFFER . IMPORT) for every client dma-buf this context has imported, so that
    ;; closing the context can free what a client never destroyed (D72).
    (imports :initform nil :accessor renderer-imports))
@@ -1022,10 +1037,11 @@ on, so no draw can escape its clip."
 (defun upload-scratch (renderer pointer width height)
   "Upload POINTER into the renderer's scratch texture, replacing what it held.
 
-One texture reused for every source, re-uploaded per draw: correct, and the obvious
-place for the next slice's cache -- a texture per buffer, invalidated by the buffer's
-own damage.  A frame that draws ten windows uploads ten times today, which at 4K is
-the cost the cache will remove."
+One texture reused for every *transient* source: a bitmap we built ourselves (the
+cursor image, a switcher thumbnail), which is drawn from these octets and then never
+again, so keeping the texture would only keep the pixels alive.  A client's shared
+memory used to come through here too, re-uploaded per draw; it has a texture of its own
+now, and a draw uploads only what the client damaged (D81)."
   (%gl-bind-texture +gl-texture-2d+ (renderer-scratch-texture renderer))
   (%gl-pixel-store-i +gl-unpack-alignment+ 1)
   ;; BGRA, because that is what the bytes are: a wl_shm ARGB8888 pixel is a
@@ -1036,6 +1052,133 @@ the cost the cache will remove."
   ;; greys, and a white cursor (D76).
   (%gl-tex-image-2d +gl-texture-2d+ 0 +gl-bgra+ width height 0
                     +gl-bgra+ +gl-unsigned-byte+ pointer))
+
+;;; ---------------------------------------------------------------------------
+;;; A client's shared memory: one texture, uploaded where it changed
+;;; ---------------------------------------------------------------------------
+;;
+;; The scratch texture is the wrong shape for a client's window.  The same buffer is
+;; drawn many times -- every full repaint, every repair after a missed frame, every
+;; frame of a drag where the *other* windows did not change -- and the bytes that
+;; changed between two draws are usually a fraction of the buffer.  So a wl_shm buffer
+;; gets a texture of its own that outlives the draw, and the draw uploads the damage
+;; the client named and nothing else (D81).
+;;
+;; Two facts make this safe rather than hopeful.  The damage is recorded by the
+;; compositor at commit time, in *buffer* pixels, through the same transform table the
+;; draw uses (NOTE-BUFFER-DAMAGE in cf.scene), and the uploader below reads the
+;; client's mapping only through a rectangle it was given.  The region is unioned until
+;; every context has caught up with it, so a copy that is behind -- one frame or ten --
+;; is handed everything it missed; an upload it did not need costs a copy, and an upload
+;; it skipped is a stale pixel on screen.
+
+(defstruct (shm-texture (:constructor make-shm-texture (texture width height generation)))
+  (texture 0 :type fixnum)
+  (width 0 :type fixnum)
+  (height 0 :type fixnum)
+  ;; The buffer's damage generation this texture has been brought up to.  Comparing
+  ;; two integers is the whole test for "is this texture the picture or not".
+  (generation 0 :type integer))
+
+(defun allocate-shm-texture (width height)
+  "An empty BGRA texture of WIDTH x HEIGHT, with no pixels in it yet."
+  (cffi:with-foreign-object (ids :unsigned-int 1)
+    (%gl-gen-textures 1 ids)
+    (let ((texture (cffi:mem-aref ids :unsigned-int 0)))
+      ;; Drain anything a previous call left behind: the check below has to be about
+      ;; this allocation, and GL's error flag is a latch.
+      (loop while (plusp (%gl-get-error)))
+      (%gl-bind-texture +gl-texture-2d+ texture)
+      ;; GLES2 takes no row length, so the rows of the image have to be adjacent in
+      ;; memory; where they are not, the uploader below hands over one row at a time.
+      ;; Alignment 1 keeps a narrow row's byte count from mattering.
+      (%gl-pixel-store-i +gl-unpack-alignment+ 1)
+      (%gl-tex-image-2d +gl-texture-2d+ 0 +gl-bgra+ width height 0
+                        +gl-bgra+ +gl-unsigned-byte+ (cffi:null-pointer))
+      (dolist (parameter (list (cons +gl-texture-wrap-s+ +gl-clamp-to-edge+)
+                               (cons +gl-texture-wrap-t+ +gl-clamp-to-edge+)
+                               (cons +gl-texture-min-filter+ +gl-nearest+)
+                               (cons +gl-texture-mag-filter+ +gl-nearest+)))
+        (%gl-tex-parameter-i +gl-texture-2d+ (car parameter) (cdr parameter)))
+      (when (plusp (%gl-get-error))
+        (error 'gles2-error
+               :detail (format nil "allocating a ~Dx~D texture for a client's buffer failed"
+                               width height)))
+      (make-shm-texture texture width height 0))))
+
+(defun upload-shm-rows (renderer buffer cache x y width height)
+  "Copy one rectangle of BUFFER's pixels into CACHE's texture.
+
+A row of a client's buffer is contiguous for WIDTH pixels starting at (X, Y), and the
+next row is STRIDE bytes away.  Where a whole width of the buffer is being copied out
+of a buffer whose stride is exactly its width, the rows are adjacent and the driver can
+have them in one call; otherwise the rectangle goes a row at a time.  That is not a
+slow path with a fast path bolted on -- it is the upload GLES2 offers without
+GL_UNPACK_ROW_LENGTH, and it is also the one that draws a buffer whose stride is
+padded correctly."
+  (let* ((pointer (wayland.server:shm-buffer-pointer buffer))
+         (stride (wayland.server:shm-buffer-stride buffer))
+         (tight-p (= stride (* 4 (shm-texture-width cache)))))
+    (%gl-bind-texture +gl-texture-2d+ (shm-texture-texture cache))
+    (%gl-pixel-store-i +gl-unpack-alignment+ 1)
+    (flet ((upload (offset y-offset rows)
+             (%gl-tex-sub-image-2d +gl-texture-2d+ 0 x y-offset width rows
+                                   +gl-bgra+ +gl-unsigned-byte+
+                                   (wayland.ffi:pointer+ pointer offset))
+             (incf (gles2-renderer-upload-count renderer))
+             (incf (gles2-renderer-upload-bytes renderer) (* width rows 4))))
+      (if (and (zerop x) (= width (shm-texture-width cache)) tight-p)
+          (upload (* stride y) y height)
+          (loop for row from y below (+ y height)
+                do (upload (+ (* stride row) (* 4 x)) row 1))))
+    cache))
+
+(defun shm-texture-current (buffer cache)
+  "Mark CACHE as having read BUFFER's damage, and forget it when every cache has.
+
+The region lives on the buffer, not on the cache, because that is where the damage was
+recorded; it can only be cleared once no renderer is still behind, or a second renderer
+would find nothing to upload and draw the pixels from before (D81)."
+  (setf (shm-texture-generation cache)
+        (wayland.server:shm-buffer-damage-generation buffer))
+  (let ((generation (shm-texture-generation cache)))
+    (when (every (lambda (entry)
+                   (= generation (shm-texture-generation (cdr entry))))
+                 (wayland.server:shm-buffer-caches buffer))
+      (let ((region (wayland.server:shm-buffer-damage buffer)))
+        (when region
+          (region-clear region)))))
+  cache)
+
+(defun ensure-shm-texture (renderer buffer)
+  "RENDERER's texture for BUFFER, brought up to date with what the client damaged."
+  (let ((generation (wayland.server:shm-buffer-damage-generation buffer))
+        (entry (assoc renderer (wayland.server:shm-buffer-caches buffer))))
+    (cond
+      ;; Nothing kept yet: a new texture has no pixels in it, so everything is
+      ;; damaged whatever the client said.
+      ((null entry)
+       (let ((cache (allocate-shm-texture (buffer-pixel-width buffer)
+                                         (buffer-pixel-height buffer))))
+         (upload-shm-rows renderer buffer cache 0 0
+                          (buffer-pixel-width buffer) (buffer-pixel-height buffer))
+         (push (cons renderer cache) (wayland.server:shm-buffer-caches buffer))
+         (push (cons buffer cache) (renderer-shm-caches renderer))
+         (shm-texture-current buffer cache)
+         (shm-texture-texture cache)))
+      ;; The client has said nothing changed: the texture is the picture.
+      ((= generation (shm-texture-generation (cdr entry)))
+       (shm-texture-texture (cdr entry)))
+      ;; Some pixels changed: upload exactly those.
+      (t
+       (let ((cache (cdr entry))
+             (region (wayland.server:shm-buffer-damage buffer)))
+         (when (and region (not (region-empty-p region)))
+           (dolist (rect (region-rectangles region))
+             (destructuring-bind (x y width height) rect
+               (upload-shm-rows renderer buffer cache x y width height))))
+         (shm-texture-current buffer cache)
+         (shm-texture-texture cache))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; A client's dma-buf: imported once, drawn many times
@@ -1265,32 +1408,53 @@ but the contract is the seam's and two renderers must answer it the same way."
 
 (defmethod composite-buffer ((target gles2-target) buffer
                              &key (x 0) (y 0) width height (transform 0) (filter :nearest))
-  "Draw a client's wl_shm buffer as a texture, in the rectangle the scene asks for."
-  (bind-target target)
-  (let* ((renderer (target-renderer target))
-         (buffer-width (wayland.server:shm-buffer-width buffer))
-         (buffer-height (wayland.server:shm-buffer-height buffer))
-         (display-width (or width buffer-width))
-         (display-height (or height buffer-height))
-         (opaque (eql (wayland.server:shm-buffer-format buffer) 1)))
-    (upload-scratch renderer (wayland.server:shm-buffer-pointer buffer)
-                    buffer-width buffer-height)
-    ;; wl_shm ARGB8888 is premultiplied bytes B,G,R,A, which is GL's RGBA; XRGB8888
-    ;; has an undefined fourth byte, so the shader forces its alpha to 1 (the shader
-    ;; does it because GLES2 cannot upload a 3-byte pixel from a 4-byte stride).
-    (if opaque
-        (%gl-disable +gl-blend+)
-        (progn (%gl-enable +gl-blend+)
-               (%gl-blend-func +gl-one+ +gl-one-minus-src-alpha+)))
-    (unwind-protect
-         (call-with-clip target
-                         (lambda ()
-                           (draw-texture renderer target
-                                         (renderer-scratch-texture renderer)
-                                         x y display-width display-height
-                                         buffer-width buffer-height transform filter opaque)))
-      (%gl-disable +gl-blend+)))
+  "Draw a client's wl_shm buffer from its own texture, in the rectangle the scene asks for.
+
+The texture is the buffer's, not the renderer's scratch: it survives the frame, and this
+draw uploads only what the client said it changed since the last one (D81).  A buffer
+that cannot be read right now is not drawn -- the reference renderer answers the same
+way, by answering NIL from its image."
+  (when (buffer-drawable-p buffer)
+    (bind-target target)
+    (let* ((renderer (target-renderer target))
+           (buffer-width (buffer-pixel-width buffer))
+           (buffer-height (buffer-pixel-height buffer))
+           (display-width (or width buffer-width))
+           (display-height (or height buffer-height))
+           (opaque (buffer-opaque-p buffer))
+           (texture (ensure-shm-texture renderer buffer)))
+      ;; wl_shm ARGB8888 is premultiplied bytes B,G,R,A, which is GL's RGBA; XRGB8888
+      ;; has an undefined fourth byte, so the shader forces its alpha to 1 (the shader
+      ;; does it because GLES2 cannot upload a 3-byte pixel from a 4-byte stride).
+      (if opaque
+          (%gl-disable +gl-blend+)
+          (progn (%gl-enable +gl-blend+)
+                 (%gl-blend-func +gl-one+ +gl-one-minus-src-alpha+)))
+      (unwind-protect
+           (call-with-clip target
+                           (lambda ()
+                             (draw-texture renderer target
+                                           texture
+                                           x y display-width display-height
+                                           buffer-width buffer-height transform filter opaque)))
+        (%gl-disable +gl-blend+))))
   t)
+
+(defmethod release-buffer-texture ((renderer gles2-renderer)
+                                   (buffer wayland.server:shm-buffer))
+  "Free RENDERER's texture for BUFFER and forget it on both sides of the list."
+  (let ((entry (assoc renderer (wayland.server:shm-buffer-caches buffer))))
+    (when entry
+      (let ((cache (cdr entry)))
+        (cffi:with-foreign-object (ids :unsigned-int 1)
+          (setf (cffi:mem-aref ids :unsigned-int 0) (shm-texture-texture cache))
+          (%gl-delete-textures 1 ids))
+        (setf (shm-texture-texture cache) 0
+              (wayland.server:shm-buffer-caches buffer)
+              (remove entry (wayland.server:shm-buffer-caches buffer))
+              (renderer-shm-caches renderer)
+              (remove cache (renderer-shm-caches renderer) :key #'cdr))
+        t))))
 
 (defmethod composite-bitmap ((target gles2-target) octets width height
                              &key (x 0) (y 0) dest-width dest-height)
@@ -1449,7 +1613,7 @@ machine without libEGL is a fact about the machine, not a compositor bug."
           (%egl-terminate display))))))
 
 (defun close-gles2-renderer (renderer)
-  "Release the programs, the scratch texture, the context and the display.
+  "Release the programs, the scratch texture, the client copies, the context and the display.
 
 A second call is a no-op, which is the promise a compositor restart needs."
   (let ((display (gles2-renderer-display renderer))
@@ -1461,6 +1625,11 @@ A second call is a no-op, which is the promise a compositor restart needs."
       (dolist (entry (copy-list (renderer-imports renderer)))
         (release-dmabuf-buffer-import renderer (car entry)))
       (setf (renderer-imports renderer) nil)
+      ;; A client's shared-memory textures outlive the draw, so they would outlive the
+      ;; context too: every one of them is ours to free here (D81).
+      (dolist (entry (copy-list (renderer-shm-caches renderer)))
+        (release-buffer-texture renderer (car entry)))
+      (setf (renderer-shm-caches renderer) nil)
       (%egl-make-current display (cffi:null-pointer) (cffi:null-pointer)
                          (cffi:null-pointer))
       (dolist (program (remove nil (list (renderer-solid-program renderer)

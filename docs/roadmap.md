@@ -362,7 +362,7 @@ explicitly authorized step (it maps a window on the user's desktop).
       state machine answers the XML's eight error codes, and the import is made once per
       buffer per renderer; `create` and `create_immed` both draw the client's pixels
       exactly where the reference renderer would, and `weston-simple-dmabuf-egl`'s own GBM
-      buffers are drawn too (gate clause 29, 30 checks, D78)
+      buffers are drawn too (gate clause 29, 33 checks, D78)
 - [x] a toolkit's preferred path at version 3: nautilus (GTK 4, Mesa EGL, its own GBM
       allocation) draws through a `DMABUF-BUFFER` at buffer scale 2, confirmed on VT 2 and
       reproduced headless (598,010 non-black pixels); its INT_MAX damage is clipped to the
@@ -373,11 +373,16 @@ explicitly authorized step (it maps a window on the user's desktop).
 - [ ] atomic KMS: property enumeration, test/commit, rollback
 - [ ] planes: primary, cursor, overlay (cursor plane first)
 - [x] `EGL_EXT_image_dma_buf_import(_modifiers)` advertised and format/modifier lists queried (5a)
-- [ ] `wl_shm` → texture cache with eviction (every draw uploads today; the dma-buf path
-      already imports once)
+- [x] `wl_shm` → one texture per buffer, uploaded only where the client damaged it (5e,
+      D81): a full repaint of an unchanged window reads no client memory at all, and a
+      whole-buffer read is followed by a rectangle-shaped one (13,188 octets for a run that
+      changes three rectangles, 23 calls, clause 27's eighth case -- twice, once with the
+      client's buffer turned a quarter, which is the surface-to-buffer damage mapping)
+- [ ] eviction for that cache: a texture lives until its buffer dies, so a client that
+      allocates a buffer per frame grows it per frame
 - [ ] direct scanout for fullscreen single-surface frames
-- [x] equivalence: the same scene on both renderers, compared exactly -- six cases,
-      byte-identical (gate clause 27, D70)
+- [x] equivalence: the same scene on both renderers, compared exactly -- seven cases plus
+      the upload cache, byte-identical (gate clause 27, D70, D81)
 - [x] a buffer's debt is copied from the other scanout buffer, not re-composited, so a
       repair reads no client's live buffer; `cpy=` in the frame log (D74)
 - [x] and only the part of it the frame will not paint, so an animation copies nothing

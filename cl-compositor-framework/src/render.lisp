@@ -427,6 +427,60 @@ IMPORTS is the renderer's opaque import object, made once and reused."))
        (plusp (length (dmabuf-buffer-imports buffer)))))
 
 ;;; ---------------------------------------------------------------------------
+;;; The other direction: a surface rectangle in the buffer's own pixels
+;;; ---------------------------------------------------------------------------
+;;
+;; TRANSFORM-MATRIX above maps a point of the rectangle a buffer is drawn into back
+;; onto the buffer's pixels, which is what both renderers need to *draw*.  A client's
+;; damage runs the other way: it is stated in surface-local coordinates, and the
+;; renderer that keeps a copy of the pixels needs to know which of them changed.  It
+;; is the same table, read in the same direction -- a surface point is a display
+;; point -- so the two answers cannot disagree, which is the whole reason damage may
+;; be used to update a copy (D81).
+
+(defun surface-rect-to-buffer-rect (rect layout-width layout-height
+                                    buffer-width buffer-height transform)
+  "(X Y WIDTH HEIGHT) surface-local as a rectangle in BUFFER's pixels.
+
+LAYOUT-WIDTH/HEIGHT are the surface's size in layout coordinates (its buffer's size
+with the transform applied and the buffer scale divided out), which is the space a
+client's damage is stated in.  The result is clipped to the buffer and may be empty
+(zero width) for a rectangle that falls outside it entirely.
+
+A quarter turn maps a rectangle to a rectangle, so two corners are enough.  They are
+rounded *outwards*: covering a pixel too many costs a texel of upload, and missing one
+leaves a stale pixel on screen for as long as the buffer lives."
+  (destructuring-bind (x y width height) rect
+    (let ((matrix (transform-matrix buffer-width buffer-height
+                                    layout-width layout-height transform)))
+      (destructuring-bind (a b tx c d ty &rest _) matrix
+        (declare (ignore _))
+        (flet ((source-x (dx dy) (+ (* a dx) (* b dy) tx))
+               (source-y (dx dy) (+ (* c dx) (* d dy) ty)))
+          (let* ((far-x (source-x (+ x width) (+ y height)))
+                 (far-y (source-y (+ x width) (+ y height)))
+                 (near-x (source-x x y))
+                 (near-y (source-y x y))
+                 (left (min buffer-width (max 0 (floor (min near-x far-x)))))
+                 (top (min buffer-height (max 0 (floor (min near-y far-y)))))
+                 (right (min buffer-width (ceiling (max near-x far-x))))
+                 (bottom (min buffer-height (ceiling (max near-y far-y)))))
+            (list left top (max 0 (- right left)) (max 0 (- bottom top)))))))))
+
+(defgeneric note-buffer-damage (buffer surface damage)
+  (:documentation
+   "BUFFER's pixels that DAMAGE (surface-local rectangles) says have changed.
+
+A compositor calls this when a surface commits: the damage a client reports is the
+only statement anyone makes about its pixels between two draws, and a renderer that
+has copied them somewhere it trusts has no other way to learn what to re-read.  The
+default does nothing, which is honest for a buffer kind or a renderer that keeps no
+copy -- the reference renderer reads the mapping every frame.")
+  (:method (buffer surface damage)
+    (declare (ignore buffer surface damage))
+    nil))
+
+;;; ---------------------------------------------------------------------------
 ;;; Renderers
 ;;; ---------------------------------------------------------------------------
 ;;
@@ -478,13 +532,34 @@ imported it, is a no-op.")
     (declare (ignore renderer buffer))
     nil))
 
-(defgeneric release-buffer-imports (buffer)
+(defgeneric release-buffer-texture (renderer buffer)
   (:documentation
-   "Free every renderer's import of BUFFER: what its destroy function does.")
+   "Free RENDERER's copy of BUFFER's pixels, if it keeps one; a no-op otherwise.
+
+The reference renderer keeps none -- it composites straight out of the client's
+mapping -- and a GPU renderer keeps a texture per buffer.  This is the one operation
+the renderer's side of the cache has to expose, because the buffer's side of the list
+is walked by RELEASE-BUFFER-CACHES, which lives out here.")
+  (:method ((renderer renderer) buffer)
+    (declare (ignore renderer buffer))
+    nil))
+
+(defgeneric release-buffer-caches (buffer)
+  (:documentation
+   "Free every renderer's copy of BUFFER's pixels: what its destroy function does.
+
+An import for a dma-buf (one EGLImage and one texture per renderer), a texture for a
+shared-memory buffer.  Two kinds of copy, one lifetime, and the destroy function is
+the only moment at which either can be given back.")
   (:method ((buffer dmabuf-buffer))
     (dolist (entry (copy-list (dmabuf-buffer-imports buffer)))
       (release-dmabuf-buffer-import (car entry) buffer))
     (setf (dmabuf-buffer-imports buffer) nil)
+    nil)
+  (:method ((buffer wayland.server:shm-buffer))
+    (dolist (entry (copy-list (wayland.server:shm-buffer-caches buffer)))
+      (release-buffer-texture (car entry) buffer))
+    (setf (wayland.server:shm-buffer-caches buffer) nil)
     nil)
   (:method (buffer)
     (declare (ignore buffer))

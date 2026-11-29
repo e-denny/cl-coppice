@@ -292,6 +292,21 @@ the first time it is seen."
                       (not (uiop:directory-pathname-p candidate)))
               return (namestring candidate)))))
 
+(defvar *client-commits* 0
+  "How many commits that named damage any client has made: a client's own beat.
+
+The animation check below has to catch the client *changing something*, and this is the
+only statement that says it did.  Counting commits and waiting for the count to move is
+what makes that check evidence: the earlier version photographed the next pump iteration,
+which is a millisecond later, and two captures of a client that renders at 60 Hz are the
+same picture unless a commit happened to land in between (measured: two frames of
+weston-simple-dmabuf-egl, 12305 non-black pixels each, while the cube was turning).")
+
+(defmethod wayland.server:surface-committed :after ((surface wayland.server:surface) damage)
+  (declare (ignore surface))
+  (when damage
+    (incf *client-commits*)))
+
 (defun the-third-party-case ()
   "A real client that allocates its own dma-buf with GBM, against this compositor.
 
@@ -331,15 +346,24 @@ installed: it is weston's, not ours."
                  ;; of saturated colours it does not depend on where the square happened
                  ;; to be (a colour count of the gradient at one instant was 0 red on a
                  ;; run that was otherwise fine).
-                 (let ((first *frame*))
-                   (setf *captured* nil
+                 (let ((first *frame*)
+                       (commits *client-commits*))
+                   ;; :MANUAL: PUMP does not photograph on its next iteration -- this
+                   ;; picture waits for the commit that says something changed, which is
+                   ;; what makes "the next frame differs" evidence rather than a coin
+                   ;; toss on whether the client redrew in the millisecond between two
+                   ;; captures (found by the D81 gate run: two captures, 12305 non-black
+                   ;; pixels each, of a cube that was turning).
+                   (setf *captured* :manual
                          *frame* nil)
-                   (unless (pump (lambda () *captured*) :seconds 10)
+                   (unless (pump (lambda () (> *client-commits* commits)) :seconds 10)
                      (error "weston-simple-dmabuf-egl stopped presenting"))
+                   (capture-frame)
                    (record-check (not (equalp first *frame*))
                                  "and the next frame differs: its animation is live"
-                                 (format nil "~D non-black pixels again"
-                                         (frame-nonblack *frame*))))))
+                                 (format nil "~D non-black pixels, after a commit that damaged ~D"
+                                         (frame-nonblack *frame*)
+                                         (- *client-commits* commits))))))
           (when (sb-ext:process-alive-p process)
             (sb-ext:process-kill process 15)))))))
 
@@ -363,14 +387,19 @@ installed: it is weston's, not ours."
     (record-check (plusp (frame-nonblack *frame*))
                   (format nil "~A's window is on screen" name)
                   (format nil "~D non-black pixels" (frame-nonblack *frame*)))
-    (let ((first *frame*))
-      (setf *captured* nil
+    (let ((first *frame*)
+          (commits *client-commits*))
+      ;; :MANUAL tells PUMP not to photograph on its next iteration: this picture is
+      ;; taken only once the client has said its pixels changed.
+      (setf *captured* :manual
             *frame* nil)
-      (unless (pump (lambda () *captured*) :seconds 10)
+      (unless (pump (lambda () (> *client-commits* commits)) :seconds 10)
         (error "~A stopped presenting" name))
+      (capture-frame)
       (record-check (not (equalp first *frame*))
                     (format nil "~A's next frame differs: it is animating" name)
-                    (format nil "~D non-black pixels again" (frame-nonblack *frame*))))
+                    (format nil "~D non-black pixels, after a commit that damaged ~D"
+                            (frame-nonblack *frame*) (- *client-commits* commits))))
     (unless (sb-ext:process-alive-p process)
       (error "~A exited before the gate finished with it" name))))
 

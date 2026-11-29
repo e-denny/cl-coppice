@@ -539,8 +539,9 @@ still owed.
   implementation and the existing call sites unchanged.
 - `cf.render.gles2`: an EGL context on a render node (`EGL_PLATFORM_SURFACELESS_MESA`,
   no GBM), FBO render targets, texture upload from shm, damage-scissored redraw, and the
-  two shader programs a frame needs.  **The context is 5a, the drawing is 5b**; a
-  per-buffer texture cache, a target over a dma-buf, and the effects shaders are next.
+  two shader programs a frame needs.  **The context is 5a, the drawing is 5b**, and the
+  upload path is 5e (D81); a target over a dma-buf landed in 5c, and the effects shaders
+  are next.
 - `cf.backend.drm` gains the atomic path: property enumeration, `ATOMIC` commits with
   `ALLOW_MODESET`/`NONBLOCK`, plane assignment (primary, cursor, overlay), test commits
   for mode changes, rollback on failure.
@@ -653,6 +654,22 @@ client, measured: nautilus on VT 2 draws through a `DMABUF-BUFFER` at buffer sca
 `DMABUF-BUFFER` swapchain images under RADV (D80) -- the Vulkan path that never asks for
 EGL.  Clause 29 runs both of those clients itself, skipped when they are not installed, and
 clips a client's INT_MAX damage to its surface before scaling.
+
+**5e** landed as D81: the GPU renderer's upload path.  Every draw used to re-upload a
+client's whole `wl_shm` mapping into one shared scratch texture; a buffer now keeps a
+texture of its own per renderer, and a draw uploads only the damage the client named — in
+buffer pixels, through the same transform table the draw uses, unioned with a generation
+count so that a second context cannot be handed an empty damage list.  Rows go one at a
+time unless they are adjacent, which is what GLES2 allows without `GL_UNPACK_ROW_LENGTH`
+and also what makes a padded stride read correctly (untested: no client here pads).  The
+renderer counts what it reads (`upload-count`, `upload-bytes`), because the claim is about
+*not* reading.  Clause 27's eighth case runs a real client that changes three small
+rectangles: **13,188 octets** for the run (12,288 whole buffer + 900 for the rectangles) in
+**23 calls**, and a forced **full repaint** of the unchanged window reads **0 calls, 0
+octets** while its frame stays byte-identical to the reference renderer's (160,000 bytes);
+the sequence runs again with the client's buffer turned a quarter, which is the
+surface-to-buffer damage conversion end to end — **24 checks**.  What it deliberately does not have yet: eviction (a texture lives until its
+buffer dies), an asynchronous upload, and a padded-stride gate.
 
 ### Phase 6 — `cl-coppice` v1: daily driver (12-17 weeks)
 

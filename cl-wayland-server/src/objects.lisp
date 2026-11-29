@@ -421,11 +421,29 @@ pool dies, which is the one place that ownership ends."))
    ;; A buffer the compositor is drawing from must not be released twice, and a
    ;; buffer still attached to a surface must not be destroyed behind our back.
    (in-use-p :initform nil :accessor shm-buffer-in-use-p)
-   (released-p :initform t :accessor shm-buffer-released-p))
+   (released-p :initform t :accessor shm-buffer-released-p)
+   ;; What the client said it changed in these pixels since a renderer last read
+   ;; them, in *buffer* pixels, and how many times that has been said.  Both are
+   ;; opaque here: the compositor's renderer plants the region it can read and
+   ;; compares the count against what it last uploaded, and the server never looks
+   ;; inside either (the same split dmabuf-buffer has, in reverse).
+   (damage :initform nil :accessor shm-buffer-damage)
+   (damage-generation :initform 0 :type integer :accessor shm-buffer-damage-generation)
+   ;; (RENDERER . CACHE), one entry per renderer that has kept something for this
+   ;; buffer -- a GPU texture, in the GPU renderer's case.  Opaque for the same
+   ;; reason: the server owns the buffer's lifetime and the renderer owns what it
+   ;; made of its pixels, so each has to be able to free the other's side.
+   (caches :initform nil :accessor shm-buffer-caches))
   (:documentation "wl_buffer backed by a subrange of a pool.
 
 The pool keeps the buffer alive: destroying the pool destroys its buffers, so a
-renderer can never be handed a pointer into an unmapped file."))
+renderer can never be handed a pointer into an unmapped file.
+
+DAMAGE, DAMAGE-GENERATION and CACHES are the renderers' side of that sentence.  A
+shared-memory buffer can change while nothing is drawing it -- the client writes into
+the pool between releases -- so a renderer that has copied the pixels somewhere trusted
+(a texture) needs two facts the server has and it does not: what changed, and whether
+anything changed at all."))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Seats and input, wl_seat version 4

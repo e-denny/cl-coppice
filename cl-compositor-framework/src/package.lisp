@@ -53,6 +53,8 @@ libpixman is this package's dependency and its only one: the seam draws nothing.
    ;; geometry both renderers must agree about
    #:buffer-display-size
    #:transform-matrix
+   #:surface-rect-to-buffer-rect
+   #:note-buffer-damage
    ;; client buffers, and the questions both renderers answer about them
    #:buffer-pixel-width
    #:buffer-pixel-height
@@ -78,7 +80,8 @@ libpixman is this package's dependency and its only one: the seam draws nothing.
    #:dmabuf-plane-modifier
    #:dmabuf-buffer-import
    #:release-dmabuf-buffer-import
-   #:release-buffer-imports
+   #:release-buffer-texture
+   #:release-buffer-caches
    #:renderer-dmabuf-p
    #:renderer-dmabuf-formats
    ;; regions: damage, clip, opaque
@@ -198,11 +201,13 @@ wl_shm buffers, which are read in place: no copy, no texture, no upload.")
                 #:dmabuf-buffer-import
                 #:dmabuf-buffer-imports
                 #:release-dmabuf-buffer-import
+                #:release-buffer-texture
                 #:renderer-dmabuf-p
                 #:renderer-dmabuf-formats
                 #:make-region
                 #:destroy-region
                 #:region-copy
+                #:region-clear
                 #:region-rectangles
                 #:region-empty-p)
   (:documentation
@@ -237,6 +242,8 @@ needs, so libgbm's allocator buys nothing here and costs an API and a dependency
    #:fourcc-string
    #:check-gles2-renderer
    #:make-target-from-dmabuf
+   #:gles2-renderer-upload-count
+   #:gles2-renderer-upload-bytes
    #:+drm-format-argb8888+
    #:+drm-format-xrgb8888+
    #:+drm-format-mod-linear+
@@ -408,7 +415,11 @@ rather than upscaled.")
 (defpackage #:cf.scene
   (:use #:cl)
   (:local-nicknames (#:render #:cf.render)
-                    (#:font #:cf.font))
+                    (#:font #:cf.font)
+                    ;; A surface's buffer as a buffer, for the damage a renderer keeps
+                    ;; a copy of (NOTE-BUFFER-DAMAGE, D81), which is stated on the
+                    ;; server's object rather than only through the imported names.
+                    (#:srv #:wayland.server))
   (:import-from #:wayland.server
                 #:surface-current-buffer
                 #:surface-current-x

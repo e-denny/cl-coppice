@@ -4,11 +4,11 @@
 ;;;; The phase-5 gate, second half (clause 27): the GPU draws the same frame pixman
 ;;;; draws (D70).
 ;;;;
-;;;; Run by scripts/render-equivalence.sh, which compiles the scale client and sets
-;;;; XDG_RUNTIME_DIR plus CL_EQUIV_CLIENT.  The shape of the check is the reason the
-;;;; renderer interface exists (D69): the same scene, the same calls, two renderers,
-;;;; and the pixels compared.  Nothing here knows which renderer it is driving --
-;;;; that is the whole claim.
+;;;; Run by scripts/render-equivalence.sh, which compiles the scale client and the
+;;;; damage client and sets XDG_RUNTIME_DIR, CL_EQUIV_CLIENT and CL_DAMAGE_CLIENT.  The
+;;;; shape of the check is the reason the renderer interface exists (D69): the same
+;;;; scene, the same calls, two renderers, and the pixels compared.  Nothing here knows
+;;;; which renderer it is driving -- that is the whole claim.
 ;;;;
 ;;;; Six cases, chosen because each one is a different way for a GPU renderer to be
 ;;;; wrong: a client's buffer at 1:1 (texture upload and premultiplied blending), the
@@ -28,6 +28,7 @@
 (in-package #:cl-user)
 
 (defparameter *client* (uiop:getenv "CL_EQUIV_CLIENT"))
+(defparameter *damage-client* (uiop:getenv "CL_DAMAGE_CLIENT"))
 (defparameter *directory* nil)
 (defparameter *compositor* nil)
 (defparameter *gl* nil)
@@ -313,6 +314,177 @@ into a subtly wrong colour rather than a visibly wrong corner."
                             (describe-difference pixman-copied gpu-copied index)
                             (format nil "~D bytes, all equal" (length pixman-copied)))))))))
 
+;;; ---------------------------------------------------------------------------
+;;; The per-buffer texture cache (D81)
+;;; ---------------------------------------------------------------------------
+;;
+;; Two claims, and each needs its own evidence.  The *pixels*: a full repaint drawn
+;; from a texture uploaded three commits ago has to equal the frame pixman draws by
+;; reading the client's mapping now.  The *reading*: a renderer that keeps the texture
+;; must not read the client's memory for pixels the client did not change, and that is
+;; countable, so the upload counters are the other half.  A gate that checked only
+;; pixels would pass with a cache that re-uploaded everything; a gate that checked only
+;; the counters would pass with a cache that uploaded the wrong pixels.
+;;
+;; The frames are the compositor's own: a commit marks the output dirty and the reactor
+;; draws a frame at the end of the cycle, so this gate pumps rather than calling
+;; RENDER-FRAME and reads the counters afterwards.  That is also the shape a real
+;; session has, which makes the numbers quoted in the evidence the numbers a session
+;; produces.
+
+(defparameter *damage-changes* 3
+  "How many rectangles CL_DAMAGE_CLIENT changes after its first frame (its own table).")
+
+(defun upload-statistics (renderer)
+  "Calls and octets RENDERER has read from client memory, for a renderer that counts."
+  (if (typep renderer 'cf.render.gles2:gles2-renderer)
+      (values (cf.render.gles2:gles2-renderer-upload-count renderer)
+              (cf.render.gles2:gles2-renderer-upload-bytes renderer))
+      (values 0 0)))
+
+(defun reset-upload-statistics (renderer)
+  (when (typep renderer 'cf.render.gles2:gles2-renderer)
+    (setf (cf.render.gles2:gles2-renderer-upload-count renderer) 0
+          (cf.render.gles2:gles2-renderer-upload-bytes renderer) 0)))
+
+(defun pump-until (predicate what &key (seconds 30))
+  "Pump the display until PREDICATE answers true; error saying WHAT never happened."
+  (let ((deadline (+ (get-internal-real-time)
+                     (* seconds internal-time-units-per-second))))
+    (loop
+      (when (funcall predicate)
+        (return t))
+      (when (> (get-internal-real-time) deadline)
+        (error "~A never happened" what))
+      (wayland.server:run-once (cf:compositor-display *compositor*) :timeout 0.01))))
+
+(defun next-client-line (process what)
+  "The next line the client has printed, pumped for; WHAT is what we are waiting for.
+
+The client prints a line and then commits, and prints the next one only after the frame
+callback for that commit has arrived -- so a line is also a statement that the previous
+frame was presented.  Waiting on the pipe rather than on a predicate about compositor
+state is what makes this gate's steps distinguishable: a commit's damage is created and
+paid inside one reactor cycle, and a predicate would never see it."
+  (pump-until (lambda () (listen (sb-ext:process-output process))) what)
+  (read-line (sb-ext:process-output process) nil nil))
+
+(defun damage-client-run (renderer width height &key (transform 0))
+  "Run the damage client on RENDERER; the frame and what reading it cost.
+
+The client paints the whole buffer, then three small rectangles, then parks -- a commit
+that changes nothing and waits for one more frame.  Every frame between is drawn by the
+compositor's own frame clock, so the counters count what a session would really read.
+The last frame is forced to be a *full repaint*: it paints every pixel of the client's
+window out of the texture the renderer kept, which is the claim, and it must read
+nothing at all.
+
+TRANSFORM turns the client's buffer, so the damage it sends is stated in surface
+coordinates that are not the buffer's -- the conversion a renderer has to make to know
+which of its copy's pixels are stale.
+
+Returns (values OCTETS TOTAL-CALLS TOTAL-BYTES FINAL-CALLS FINAL-BYTES)."
+  (unless *damage-client*
+    (error "no CL_DAMAGE_CLIENT; the driver script compiles it"))
+  (with-compositor (renderer width height)
+    (setf (cf:compositor-cursor-visible-p *compositor*) nil)
+    (reset-upload-statistics renderer)
+    (let ((process (sb-ext:run-program *damage-client*
+                                       (list "--transform" (princ-to-string transform))
+                                       :wait nil
+                                       :output :stream :error :output)))
+      (unwind-protect
+           (progn
+             (unless (wait-for-mapped-surface)
+               (error "the damage client never mapped a surface"))
+             ;; One line per painted frame, in the client's own order; the last says it
+             ;; has parked.  The count is checked, because a client that painted fewer
+             ;; frames than it was asked for would make the counters below easy to pass.
+             (let ((painted 0))
+               (loop
+                 for line = (next-client-line process "the client's next frame")
+                 do (cond
+                      ((null line)
+                       (error "the damage client stopped talking before it parked"))
+                      ((search "parked" line)
+                       (unless (= painted (1+ *damage-changes*))
+                         (error "the damage client painted ~D frames, not ~D"
+                                painted (1+ *damage-changes*)))
+                       (return t))
+                      ((search "damage-client: frame" line)
+                       (incf painted))
+                      (t
+                       (error "the damage client said ~S instead of painting a frame"
+                              line)))))
+             (multiple-value-bind (total-calls total-bytes) (upload-statistics renderer)
+               ;; The frame this forces is the one the client is waiting for: full
+               ;; repaint, nothing damaged since the texture was last brought up to date.
+               (reset-upload-statistics renderer)
+               (let ((before (cf:compositor-frame-count *compositor*)))
+                 (cf:invalidate-output *compositor*)
+                 (pump-until (lambda ()
+                               (> (cf:compositor-frame-count *compositor*) before))
+                             "the forced full repaint")
+                 ;; Read before the client goes: the disconnect removes its window, and
+                 ;; the frame after that is a picture of a screen the client has left.
+                 (multiple-value-bind (final-calls final-bytes) (upload-statistics renderer)
+                   (let ((octets (cf:frame-octets *compositor*))
+                         (status (finish-client process)))
+                     ;; The client exits 0 only after the frame callback this repaint
+                     ;; fires, so this is also the statement that the frame above was
+                     ;; presented while the client was still waiting for it.
+                     (unless (and status (zerop status))
+                       (error "the damage client did not finish (exit ~A)" status))
+                     (values octets total-calls total-bytes final-calls final-bytes))))))
+        (when (sb-ext:process-alive-p process)
+          (sb-ext:process-kill process 15))))))
+
+(defun check-damage-sequence (name transform)
+  "Run both renderers through the damage client turned by TRANSFORM, and check both claims."
+  (let ((change-bytes (+ (* 10 6 4) (* 12 7 4) (* 9 9 4)))
+        (change-calls (+ 6 7 9))
+        (whole-buffer (* 64 48 4)))
+    (multiple-value-bind (reference-octets reference-calls reference-bytes)
+        (damage-client-run nil 200 200 :transform transform)
+      (declare (ignore reference-calls reference-bytes))
+      (multiple-value-bind (gpu-octets total-calls total-bytes final-calls final-bytes)
+          (damage-client-run *gl* 200 200 :transform transform)
+        (compare-frames (format nil "~A: the final full repaint" name)
+                        reference-octets gpu-octets)
+        ;; Anti-vacuity, the same rule as the client cases: the frames being compared
+        ;; have to contain the client's pixels and the changes it made, or they are two
+        ;; pictures of an empty screen that agree with each other (D76).
+        (record-check (and (= 60 (count-word reference-octets #xFFFF00FF))
+                           (= 84 (count-word reference-octets #xFF00FFFF))
+                           (= 81 (count-word reference-octets #xFFFFFF00)))
+                      (format nil "~A: all three changed rectangles are in the frame" name)
+                      (format nil "magenta ~D px, cyan ~D px, yellow ~D px"
+                              (count-word reference-octets #xFFFF00FF)
+                              (count-word reference-octets #xFF00FFFF)
+                              (count-word reference-octets #xFFFFFF00)))
+        ;; The cache's claim, from the renderer that counts what it read.
+        (record-check (= total-bytes (+ whole-buffer change-bytes))
+                      (format nil "~A: reads the buffer once, then only what the client damaged"
+                              name)
+                      (format nil "~D octets: ~D whole buffer + ~D for the rectangles"
+                              total-bytes whole-buffer change-bytes))
+        (record-check (= total-calls (+ 1 change-calls))
+                      (format nil "~A: one call plus one per damaged row" name)
+                      (format nil "~D calls" total-calls))
+        (record-check (and (zerop final-calls) (zerop final-bytes))
+                      (format nil "~A: a full repaint of an unchanged buffer reads nothing"
+                              name)
+                      (format nil "~D call(s), ~D octets, every pixel of the window painted"
+                              final-calls final-bytes))))))
+
+(defun the-cache-case ()
+  (format t "~%8. a client's buffer: one texture, uploaded only where it damaged (D81)~%")
+  ;; Untransformed, then turned a quarter: the client's damage is stated in surface
+  ;; coordinates either way, and only the second run exercises the conversion that a
+  ;; renderer has to make before it may trust its copy.
+  (check-damage-sequence "untransformed" 0)
+  (check-damage-sequence "turned 90" 1))
+
 (defun main ()
   ;; The socket goes where the client will look for it: the driver script's
   ;; XDG_RUNTIME_DIR, which it also hands to the child.
@@ -334,7 +506,8 @@ into a subtly wrong colour rather than a visibly wrong corner."
        (handler-case
            (progn (the-client-cases)
                   (the-scene-case)
-                  (the-copy-case))
+                  (the-copy-case)
+                  (the-cache-case))
          (error (condition)
            (format t "  FAIL the comparison itself failed: ~A~%" condition)
            (incf *failures*)))

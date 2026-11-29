@@ -585,7 +585,14 @@ nothing: the frame that follows it has nothing to draw and will not draw it."
     ;; commits between frames are two damages, and the frame owes both.
     (when damage
       (setf (surface-content-damage surface)
-            (append damage (surface-content-damage surface))))
+            (append damage (surface-content-damage surface)))
+      ;; The same rectangles, in the buffer's own pixels, for a renderer that keeps a
+      ;; copy of them (D81).  Said here rather than at draw time because this is the
+      ;; only moment the client's statement exists: the frame that follows may paint
+      ;; the whole output, and the pixels that changed are still these.
+      (let ((buffer (srv:surface-current-buffer surface)))
+        (when buffer
+          (render:note-buffer-damage buffer surface damage))))
     (mark-dirty compositor)
     surface))
 
