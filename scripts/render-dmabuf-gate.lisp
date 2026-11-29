@@ -343,6 +343,63 @@ installed: it is weston's, not ours."
           (when (sb-ext:process-alive-p process)
             (sb-ext:process-kill process 15)))))))
 
+(defun third-party-frame-checks (name process &key expected-buffer-type)
+  "The checks every real client's frame has to pass, whatever allocated its buffer."
+  (unless (pump (lambda () *captured*) :seconds 30)
+    (error "~A never put a frame on screen" name))
+  (let* ((surface (find-if (lambda (surface)
+                             (and (wayland.server:surface-mapped-p surface)
+                                  (wayland.server:surface-current-buffer surface)))
+                           (cf:compositor-surfaces *compositor*)))
+         (buffer (and surface (wayland.server:surface-current-buffer surface))))
+    (record-check (typep buffer expected-buffer-type)
+                  (format nil "~A's buffer is ~A, not ~A"
+                          name
+                          (if (eq expected-buffer-type 'cf.render:dmabuf-buffer)
+                              "a dma-buf" "a client buffer")
+                          (if (eq expected-buffer-type 'cf.render:dmabuf-buffer)
+                              "shm" "something else"))
+                  (format nil "~A" (and buffer (type-of buffer))))
+    (record-check (plusp (frame-nonblack *frame*))
+                  (format nil "~A's window is on screen" name)
+                  (format nil "~D non-black pixels" (frame-nonblack *frame*)))
+    (let ((first *frame*))
+      (setf *captured* nil
+            *frame* nil)
+      (unless (pump (lambda () *captured*) :seconds 10)
+        (error "~A stopped presenting" name))
+      (record-check (not (equalp first *frame*))
+                    (format nil "~A's next frame differs: it is animating" name)
+                    (format nil "~D non-black pixels again" (frame-nonblack *frame*))))
+    (unless (sb-ext:process-alive-p process)
+      (error "~A exited before the gate finished with it" name))))
+
+(defun the-vulkan-case ()
+  "A Vulkan client's swapchain, which is the half of the exit gate a toolkit does not test.
+
+Mesa's Wayland WSI can present through `wl_shm`, so a Vulkan client that draws is not by
+itself evidence of the linux-dmabuf path -- the buffer's type is.  vkcube is started with
+its Wayland WSI named explicitly because the XCB one is its default when X is around, and
+it is skipped, not failed, when the binary is not installed (it is the Vulkan SDK's, not
+ours).  The cube spins for as long as the gate needs it and is killed afterwards."
+  (format t "~%6. a Vulkan client: vkcube --wsi wayland~%")
+  (let ((binary (or (find-executable "vkcube")
+                    (find-executable "vkcube-wayland"))))
+    (unless binary
+      (format t "  skip  vkcube is not installed\n")
+      (return-from the-vulkan-case nil))
+    (with-compositor
+      (let ((process (sb-ext:run-program binary
+                                         (list "--wsi" "wayland" "--c" "100000")
+                                         :wait nil
+                                         :output *standard-output*
+                                         :error *standard-output*)))
+        (unwind-protect
+             (third-party-frame-checks "vkcube" process
+                                       :expected-buffer-type 'cf.render:dmabuf-buffer)
+          (when (sb-ext:process-alive-p process)
+            (sb-ext:process-kill process 15)))))))
+
 (defun the-error-cases ()
   (format t "~%3. the XML's error codes, which are the validation checklist~%")
   (expect-protocol-error
@@ -450,7 +507,8 @@ installed: it is weston's, not ours."
              (the-immediate-case)
              (the-create-case)
              (the-error-cases)
-             (the-third-party-case))
+             (the-third-party-case)
+             (the-vulkan-case))
          (error (condition)
            (format t "  FAIL the gate itself failed: ~A~%" condition)
            (incf *failures*)))

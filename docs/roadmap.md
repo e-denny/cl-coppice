@@ -384,10 +384,11 @@ explicitly authorized step (it maps a window on the user's desktop).
       (D75)
 
 **Gate:** phase 4 session on the GL renderer with measured frame/CPU/GPU times; dmabuf
-clients render and fall back correctly -- one GL and one **Vulkan** (`vkcube` or a GTK 4
-app), because the toolkits' defaults moved; direct scanout engages/disengages.  The
-protocol half is in place (D77) and answers a client of this repository; a third-party
-client, which may want feedback objects, is still the open half of this item.
+clients render and fall back correctly -- one GL (`weston-simple-dmabuf-egl`,
+nautilus/GTK 4) and one **Vulkan** (`vkcube`), because the toolkits' defaults moved; direct
+scanout engages/disengages.  The dmabuf half is met at version 3: all three third-party
+clients draw through dma-bufs, two of them in clause 29 automatically (D78-D80), and the
+feedback objects of v4+ are still unimplemented but not required by any of them.
 
 **Demo:** 4K session with the CPU near idle.
 

@@ -820,7 +820,7 @@ Phase 5's fourth piece adds the twenty-ninth:
     (pitch 256), writes four quadrants into it — red top-left, blue top-right, white
     bottom-left, green bottom-right — exports it with `drmPrimeHandleToFD`, and describes
     plane 0 through `zwp_linux_dmabuf_v1`: `create_params`, `add` (the descriptor goes as
-    `SCM_RIGHTS`), then `create_immed` or `create`.  **Thirty checks**: a pixman
+    `SCM_RIGHTS`), then `create_immed` or `create`.  **Thirty-three checks**: a pixman
     compositor offers no such global (and still offers `wl_shm`); a GPU one offers it at
     **version 3** with seven filtered formats and `XR24` + `LINEAR` among them; the
     `create_immed` frame is **identical to the reference renderer's frame, 120,000 bytes
@@ -847,7 +847,13 @@ Phase 5's fourth piece adds the twenty-ninth:
     importing every one of them, draws it (the run that found D78 measured red 874 px, blue
     854 px, 12,240 non-black pixels).  The animation check replaced a count of saturated
     colours, which was 0 on one run only because the gradient square sat where the visible
-    200x150 corner did not include it.  A machine with no card or no usable EGL answers **77** and the
+    200x150 corner did not include it.  The sixth case is a **Vulkan** client: `vkcube
+    --wsi wayland` (from `extra/vulkan-tools`, skipped when absent) must map a `vkcube`
+    toplevel whose surface buffer is a `DMABUF-BUFFER` — Mesa's Wayland WSI can also
+    present through `wl_shm`, so the buffer's type is the evidence, not the client's
+    success — with its window on screen and its next frame different.  Measured: RADV
+    RENOIR, `DMABUF-BUFFER`, 30,000 non-black pixels (the 500x500 cube filling the
+    200x150 output), animating (D80).  A machine with no card or no usable EGL answers **77** and the
     clause skips.
     The client and the compositor share one image but not one reactor: the gate pumps both
     sockets each turn and photographs the frame the first time the client's surface is
@@ -1152,13 +1158,14 @@ Preconditions the automated clauses cannot arrange for themselves:
       went 148,436 -> 162,896 kB in ~2 MB steps with one 40 MB drop at 29 min and a walk back up,
       which is the collector moving its high-water mark rather than a leak -- and is exactly what
       `consed`/`gctime` were added to settle. Eight hours remain
-- [ ] a **third-party** dma-buf client against `cl-tinywl --drm --gl`: `vkcube` (Vulkan WSI,
-      which never asks for EGL) or a GTK 4 app, then `weston-simple-dmabuf` for contrast.  The
-      protocol half is gated by clause 29 with this repository's own client (D77), and this
-      item is the one that says whether a toolkit's *preferred* path -- which wants
-      `linux-dmabuf` feedback, v4+ -- is served or falls back to `wl_shm`.  A pass is the
-      window drawn and the compositor's log showing a `dma-buf buffer` line rather than a
-      fallback
+- [x] **third-party** dma-buf clients against `cl-tinywl --drm --gl`: `weston-simple-dmabuf-egl`
+      (GL/EGL, its own GBM allocation), `nautilus` (GTK 4, Mesa EGL at buffer scale 2) and
+      `vkcube --wsi wayland` (Vulkan WSI, which never asks for EGL).  **Walked 2026-11-28**:
+      weston's client drew its moving square, nautilus opened and drew, and vkcube's cube
+      presented 600 frames with RADV RENOIR and no `VK_ERROR`.  All three are now clause 29
+      cases (skipped when the binary is absent), and both the toolkit and the Vulkan path
+      answered `DMABUF-BUFFER` -- so version 3 serves a preferred path that would take
+      feedback if offered (D77-D80)
 - [ ] client kill -9 during drag, during resize, during a popup grab
 - [ ] fill the disk / exhaust fds / fork bomb a client, then disconnect it
 

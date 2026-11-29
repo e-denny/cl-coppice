@@ -647,11 +647,12 @@ allocator's planes (consecutive, one modifier), imports every one of them, and t
 that real client itself as its fifth case (buffer is a `DMABUF-BUFFER`, its red and blue in
 the frame: 29 checks).  What it deliberately does not have yet: feedback objects (v4+), the
 sampling-device request (v6), multi-plane *fourccs* (YUV still needs the conversion shader),
-y-invert and interlaced flags, and a Vulkan client -- version 3 is enough for a toolkit's
-preferred path, measured: nautilus on VT 2 draws through a `DMABUF-BUFFER` at buffer scale
-2 (GTK 4, Mesa EGL, its own GBM allocation), and the same session's INT_MAX damage is
-clipped to the surface before scaling (D79).  `vkcube` remains the untested half, because
-it is not installed here.
+y-invert and interlaced flags.  Version 3 turned out to be enough for both kinds of GPU
+client, measured: nautilus on VT 2 draws through a `DMABUF-BUFFER` at buffer scale 2 (GTK
+4, Mesa EGL, its own GBM allocation; D79), and `vkcube --wsi wayland` presents from
+`DMABUF-BUFFER` swapchain images under RADV (D80) -- the Vulkan path that never asks for
+EGL.  Clause 29 runs both of those clients itself, skipped when they are not installed, and
+clips a client's INT_MAX damage to its surface before scaling.
 
 ### Phase 6 — `cl-coppice` v1: daily driver (12-17 weeks)
 
