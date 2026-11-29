@@ -820,7 +820,7 @@ Phase 5's fourth piece adds the twenty-ninth:
     (pitch 256), writes four quadrants into it — red top-left, blue top-right, white
     bottom-left, green bottom-right — exports it with `drmPrimeHandleToFD`, and describes
     plane 0 through `zwp_linux_dmabuf_v1`: `create_params`, `add` (the descriptor goes as
-    `SCM_RIGHTS`), then `create_immed` or `create`.  **Twenty-seven checks**: a pixman
+    `SCM_RIGHTS`), then `create_immed` or `create`.  **Twenty-nine checks**: a pixman
     compositor offers no such global (and still offers `wl_shm`); a GPU one offers it at
     **version 3** with seven filtered formats and `XR24` + `LINEAR` among them; the
     `create_immed` frame is **identical to the reference renderer's frame, 120,000 bytes
@@ -829,13 +829,23 @@ Phase 5's fourth piece adds the twenty-ninth:
     right, `#xFFFFFFFF` below it) — so a channel swap or a row flip cannot pass; `create`
     does the same on an id from the **server's** range (4278190080) delivered in the
     `created` event, with the same 120,000 bytes all equal; and the XML's checklist answers
-    itself, each from a request that must be refused: `NV12` is `INVALID_FORMAT` (4), two
-    planes for a one-plane format is `INCOMPLETE` (3), the same plane index twice is
+    itself, each from a request that must be refused: `NV12` is `INVALID_FORMAT` (4), a gap
+    in the plane indices is `INCOMPLETE` (3), the same plane index twice is
     `PLANE_SET` (2), plane index 9 is `PLANE_IDX` (1), a zero width is `INVALID_DIMENSIONS`
     (5), a stride of 4 for a 64-pixel plane is `OUT_OF_BOUNDS` (6) and a second `create` on
     one params object is `ALREADY_USED` (0) — none a crash, with the compositor serving the
     next case normally.  `INVALID_WL_BUFFER` is deliberately never sent: `create_immed`
-    answers a refused import with a failed `wl_buffer` plus a `failed` event.  A machine with no card or no usable EGL answers **77** and the clause skips.
+    answers a refused import with a failed `wl_buffer` plus a `failed` event.  The fifth
+    case is a **real third-party client**: `weston-simple-dmabuf-egl` is started as a child
+    against the same compositor, and the gate insists that the surface's current buffer is
+    a `DMABUF-BUFFER` and that the client's own red and blue are in the captured frame.  It
+    is skipped, not failed, when the binary is not installed — it is weston's, not ours —
+    and it is the case that found D78: weston adds one plane per plane GBM reports, and an
+    AMD tiled XRGB8888 buffer has two (colour and compression metadata).  Requiring the
+    fourcc's component count disconnected it; accepting the allocator's planes, and
+    importing every one of them, draws it (measured: red 874 px, blue 854 px, 12,240
+    non-black pixels).  A machine with no card or no usable EGL answers **77** and the
+    clause skips.
     The client and the compositor share one image but not one reactor: the gate pumps both
     sockets each turn and photographs the frame the first time the client's surface is
     mapped, which is the D76 rule applied to a second kind of client buffer.

@@ -193,6 +193,7 @@ wl_shm buffers, which are read in place: no copy, no texture, no upload.")
                 #:dmabuf-buffer-modifier
                 #:dmabuf-buffer-planes
                 #:dmabuf-plane-fd
+                #:dmabuf-plane-offset
                 #:dmabuf-plane-stride
                 #:dmabuf-buffer-import
                 #:dmabuf-buffer-imports

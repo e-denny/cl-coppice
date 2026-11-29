@@ -20,7 +20,7 @@
 ;;;;
 ;;;;   :immed         create_immed, the client's id (the ordinary path)
 ;;;;   :create        create, the server's id, delivered in the `created' event
-;;;;   :bad-planes      two planes for a one-plane format; INCOMPLETE (code 3)
+;;;;   :plane-gap       planes 0 and 2, so index 1 is missing; INCOMPLETE (code 3)
 ;;;;   :bad-format      NV12, which this compositor does not advertise; INVALID_FORMAT (4)
 ;;;;   :bad-plane-index plane index 9; PLANE_IDX (1)
 ;;;;   :duplicate-plane  plane 0 twice; PLANE_SET (2)
@@ -227,6 +227,14 @@ compositor that *accepts* the request is the only way past WAIT-FOR-ERROR."
              ;; Only reachable through the timeout: the compositor took the request.
              (error "the compositor accepted ~A instead of refusing it" what)))
       (cond
+        ;; A compressed buffer may have more memory planes than its fourcc has
+        ;; components, so a *second* plane is legal (D78); a *gap* is not.  Plane 2
+        ;; without plane 1 is INCOMPLETE.
+        ((eq mode :plane-gap)
+         (wc:zwp-linux-buffer-params-v1.add params fd 0 0 pitch hi lo)
+         (wc:zwp-linux-buffer-params-v1.add params fd 2 0 pitch hi lo)
+         (wc:zwp-linux-buffer-params-v1.create params width height format 0)
+         (die-unless-rejected "plane 2 without plane 1"))
         ;; PLANE_SET: the same plane index twice.
         ((eq mode :duplicate-plane)
          (wc:zwp-linux-buffer-params-v1.add params fd 0 0 pitch hi lo)
@@ -254,10 +262,6 @@ compositor that *accepts* the request is the only way past WAIT-FOR-ERROR."
          (die-unless-rejected "a second create on the same params object"))
         (t
          (wc:zwp-linux-buffer-params-v1.add params fd 0 0 pitch hi lo)
-         (when (eq mode :bad-planes)
-           ;; A one-plane format with two planes: INCOMPLETE.  The second descriptor is
-           ;; a fresh SCM_RIGHTS copy of the same dma-buf.
-           (wc:zwp-linux-buffer-params-v1.add params fd 1 0 pitch hi lo))
          (let ((buffer
                  (ecase mode
                    ((:immed :bad-format)
@@ -265,9 +269,7 @@ compositor that *accepts* the request is the only way past WAIT-FOR-ERROR."
                      params width height
                      (if (eq mode :bad-format) +format-nv12+ format)
                      0))
-                   ((:create :bad-planes)
-                    ;; BAD-PLANES keeps a format we advertised and breaks the plane
-                    ;; count, so the answer must be INCOMPLETE, not INVALID_FORMAT.
+                   (:create
                     (wc:zwp-linux-buffer-params-v1.create params width height format 0)
                     (wc:flush display)
                     (wait-for pump
@@ -276,11 +278,6 @@ compositor that *accepts* the request is the only way past WAIT-FOR-ERROR."
                                     (wc:buffer-params-failed-p params)))
                               "created or failed")
                     (wc:buffer-params-created-buffer params)))))
-           (when (eq mode :bad-planes)
-             ;; Reached only when the compositor failed to reject the second plane: the
-             ;; pump above raised the protocol error it should have sent.
-             (return-from draw-once
-               (values format modifier width height pitch buffer :not-rejected)))
            (unless buffer
              (error "the compositor answered `failed' for a linear XR24 dumb buffer"))
            (let ((surface (wc:wl-compositor.create-surface compositor))

@@ -305,30 +305,63 @@ accept the modifier.  That is not an argument error, and the answer to it is
                 format (format-name format)
                 (mapcar (lambda (entry) (format-name (car entry)))
                         (dmabuf-formats (buffer-params-owner params)))))
-      (let ((planes (buffer-params-planes params)))
-        (unless (and (= 1 (length planes))
-                     (zerop (caar planes)))
+      ;; A buffer's *memory* planes, not the format's components.  An uncompressed
+      ;; XRGB8888 buffer has one; an AMD tiled buffer keeps its compression metadata
+      ;; in a second plane at a later offset, and weston-simple-dmabuf-egl adds one
+      ;; `add` per plane GBM reports -- so requiring the fourcc's plane count would
+      ;; disconnect a correct client (D78).  What must hold is what the protocol says:
+      ;; the indices are consecutive from zero, and they all describe one modifier.
+      (let ((planes (sort (copy-list (buffer-params-planes params)) #'< :key #'car)))
+        (unless (plusp (length planes))
           (reject +zwp-linux-buffer-params-v1-error-incomplete+
-                  "format ~A needs exactly one plane, index 0; ~D plane~:P were added~@[, indices ~{~D~^, ~}~]"
-                  (format-name format) (length planes)
-                  (mapcar #'car planes))))
-      (let* ((plane (cdr (assoc 0 (buffer-params-planes params))))
-             (offset (render:dmabuf-plane-offset plane))
-             (stride (render:dmabuf-plane-stride plane))
-             (minimum (* width 4)))
-        (unless (>= stride minimum)
-          (reject +zwp-linux-buffer-params-v1-error-out-of-bounds+
-                  "stride ~D is less than ~D, the width ~D of ~A pixels"
-                  stride minimum width (format-name format)))
-        (unless (and (integerp offset) (not (minusp offset)))
-          (reject +zwp-linux-buffer-params-v1-error-out-of-bounds+
-                  "offset ~S is negative" offset))
-        (let* ((size (dmabuf-size (render:dmabuf-plane-fd plane)))
-               (end (+ offset (* stride (1- height)) minimum)))
-          (when (and size (> end size))
-            (reject +zwp-linux-buffer-params-v1-error-out-of-bounds+
-                    "the plane needs ~D octets from offset ~D, but the dma-buf is ~D"
-                    end offset size)))
+                  "format ~A needs its planes added; none were" (format-name format)))
+        (let ((indices (mapcar #'car planes)))
+          (unless (equal indices (loop for index below (length planes) collect index))
+            (reject +zwp-linux-buffer-params-v1-error-incomplete+
+                    "plane indices ~{~D~^, ~} are not 0..~D with no gap"
+                    indices (1- (length planes)))))
+        (let ((modifier (render:dmabuf-plane-modifier (cdr (first planes)))))
+          (unless (every (lambda (entry)
+                           (= modifier (render:dmabuf-plane-modifier (cdr entry))))
+                         planes)
+            (reject +zwp-linux-buffer-params-v1-error-invalid-format+
+                    "all planes of ~A must use the same modifier"
+                    (format-name format)))))
+      (let ((minimum (* width 4)))
+        (dolist (entry (sort (copy-list (buffer-params-planes params)) #'< :key #'car))
+          (let* ((plane (cdr entry))
+                 (index (car entry))
+                 (offset (render:dmabuf-plane-offset plane))
+                 (stride (render:dmabuf-plane-stride plane)))
+            ;; Plane 0 is the colour plane and must describe the pixels; a plane after
+            ;; it is the format's own business (compression metadata has a stride of a
+            ;; few bytes per block, so applying the colour rule to it would refuse a
+            ;; buffer the driver can import -- measured with weston's client, D78).
+            (when (zerop index)
+              (unless (>= stride minimum)
+                (reject +zwp-linux-buffer-params-v1-error-out-of-bounds+
+                        "stride ~D is less than ~D, the width ~D of ~A pixels"
+                        stride minimum width (format-name format))))
+            (unless (and (integerp stride) (plusp stride))
+              (reject +zwp-linux-buffer-params-v1-error-out-of-bounds+
+                      "plane ~D: stride ~S is not positive" index stride))
+            (unless (and (integerp offset) (not (minusp offset)))
+              (reject +zwp-linux-buffer-params-v1-error-out-of-bounds+
+                      "plane ~D: offset ~S is negative" index offset))
+            (let* ((size (dmabuf-size (render:dmabuf-plane-fd plane)))
+                   (end (if (zerop index)
+                            ;; The colour plane's extent: last row start plus its pixels.
+                            (+ offset (* stride (1- height)) minimum)
+                            ;; A metadata plane's extent is not derivable from the
+                            ;; fourcc (the DCC plane here is 65536 bytes: 512 across
+                            ;; 128 block rows, not 256), so the check is that its first
+                            ;; row is inside the buffer.  The driver's import is the
+                            ;; check that the layout is one it can map.
+                            (+ offset stride))))
+              (when (and size (> end size))
+                (reject +zwp-linux-buffer-params-v1-error-out-of-bounds+
+                        "plane ~D needs ~D octets from offset ~D, but its dma-buf is ~D"
+                        index end offset size)))))
         ;; From here on the answer is `this buffer cannot be made', and the caller
         ;; sends `failed'; NIL means the parameters are worth importing.
         (when (plusp flags)
@@ -339,7 +372,7 @@ accept the modifier.  That is not an argument error, and the answer to it is
         nil))))
 
 (defun populate-buffer (buffer width height format flags planes)
-  "Give BUFFER its pixels: size, format, and the plane it will import."
+  "Give BUFFER its pixels: size, format, and the planes it will import."
   (setf (render:dmabuf-buffer-width buffer) width
         (render:dmabuf-buffer-height buffer) height
         (render:dmabuf-buffer-fourcc buffer) format

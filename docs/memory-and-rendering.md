@@ -240,7 +240,11 @@ Semantics:
   buffer or the context dies.  Sampling order is the import's job rather than ours:
   `EGL_EXT_image_dma_buf_import` defines the texture's RGBA components from the DRM
   fourcc, so a BGR-ordered buffer and an RGB-ordered one sample as the same colour, which
-  is the one place this path cannot repeat D76's mistake.
+  is the one place this path cannot repeat D76's mistake.  A buffer can have more *memory*
+  planes than its fourcc has components — an AMD tiled XRGB8888 allocation keeps its DCC
+  metadata in a second plane at a later offset — and every plane goes to EGL in order; the
+  plane FD keys are `0x3272, 0x3275, 0x3278, 0x3440`, not an arithmetic sequence, and
+  getting that wrong is `EGL_BAD_PARAMETER` (D78).
 - **A target may be copied into another one** (D74).  `copy-target-region` takes a region
   of one target to the same place in another, as a copy rather than a composite: pixman
   composites with `SRC`, GL draws the source's texture with the clip set to the region and

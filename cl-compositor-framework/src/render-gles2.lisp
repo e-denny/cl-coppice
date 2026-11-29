@@ -86,6 +86,15 @@
 (defconstant +egl-dma-buf-plane0-modifier-lo-ext+ #x3443)
 (defconstant +egl-dma-buf-plane0-modifier-hi-ext+ #x3444)
 
+(defparameter +egl-plane0-fd-key+ #x3272
+  "EGL_DMA_BUF_PLANE0_FD_EXT.
+
+The plane keys are not evenly spaced: planes 0, 1 and 2 run 0x3272, 0x3275, 0x3278, and
+plane 3 is 0x3440, after the modifier keys (eglext.h).  Computing `plane0 + 2n' is the
+mistake that made a two-plane import EGL_BAD_PARAMETER while the same attributes written
+by hand were accepted (D78).")
+(defparameter +egl-plane-fd-keys+ '(#x3272 #x3275 #x3278 #x3440))
+
 ;; DRM_FORMAT_MOD_LINEAR: what a libdrm dumb buffer is, and the only modifier this
 ;; stack asks for by default.
 (defconstant +drm-format-mod-linear+ 0)
@@ -710,16 +719,23 @@ texture is created."))
   (%gl-viewport 0 0 (target-width target) (target-height target))
   target)
 
-(defun make-egl-image (renderer fd width height stride fourcc
+(defun make-egl-image (renderer planes width height fourcc
                        &optional (modifier +drm-format-mod-linear+))
-  "Import FD as an EGLImage: the one call that turns a dma-buf into something GL draws.
+  "Import PLANES -- a list of (FD OFFSET STRIDE), plane 0 first -- as an EGLImage.
 
-WIDTH, HEIGHT, STRIDE and FOURCC describe the pixels; MODIFIER says how they are laid
-out, and 0 is DRM_FORMAT_MOD_LINEAR -- which is what a libdrm dumb buffer is, and why
-a scanout buffer needs no copy to become a GL target.  A tiled client buffer passes the
-modifier its import was agreed on with (D69's format feedback is where it comes from)."
+WIDTH, HEIGHT and FOURCC describe the pixels; MODIFIER says how they are laid out, and 0
+is DRM_FORMAT_MOD_LINEAR -- which is what a libdrm dumb buffer is, and why a scanout
+buffer needs no copy to become a GL target.  A client's buffer passes the modifier its
+import was agreed on with (D69's format feedback is where it comes from).
+
+The *number* of planes is the client's, not the format's: an AMD tiled buffer carries its
+compression metadata as a second memory plane (offset 262144, stride 512 after a 256x256
+XRGB colour plane in the measurement that found this), and weston-simple-dmabuf-egl adds
+one `add` per plane GBM reports.  So the attributes are built for every plane handed over,
+and a driver that only wants the first ignores the rest (D78)."
   (let ((create-image (egl-proc "eglCreateImageKHR")))
-    (cffi:with-foreign-object (attributes :int 20)
+    ;; 3 general keys + 5 per plane, at most four planes, plus EGL_NONE.
+    (cffi:with-foreign-object (attributes :int (+ 1 (* 2 (+ 3 (* 5 4)))))
       (let ((index 0))
         (macrolet ((put (key value)
                      `(progn (setf (cffi:mem-aref attributes :int index) ,key)
@@ -729,17 +745,21 @@ modifier its import was agreed on with (D69's format feedback is where it comes 
           (put +egl-width+ width)
           (put +egl-height+ height)
           (put +egl-linux-drm-fourcc-ext+ fourcc)
-          (put +egl-dma-buf-plane0-fd-ext+ fd)
-          (put +egl-dma-buf-plane0-offset-ext+ 0)
-          (put +egl-dma-buf-plane0-pitch-ext+ stride)
-          ;; MODIFIER NIL is `implicit': a client's DRM_FORMAT_MOD_INVALID.  Leaving
-          ;; the attributes out is how that is said; sending a modifier the driver
-          ;; did not derive is a lie the import refuses.
-          (when (and modifier (gles2-renderer-dmabuf-import-modifiers-p renderer))
-            (put +egl-dma-buf-plane0-modifier-lo-ext+
-                 (ldb (byte 32 0) modifier))
-            (put +egl-dma-buf-plane0-modifier-hi-ext+
-                 (ldb (byte 32 32) modifier)))
+          (loop for plane in planes
+                for plane-index from 0 below 4
+                for base = (nth plane-index +egl-plane-fd-keys+)
+                do (destructuring-bind (fd offset stride) plane
+                     (put base fd)
+                     (put (1+ base) offset)
+                     (put (+ base 2) stride)
+                     ;; MODIFIER NIL is `implicit': a client's DRM_FORMAT_MOD_INVALID.
+                     ;; Leaving the attributes out is how that is said; sending a
+                     ;; modifier the driver did not derive is a lie the import refuses.
+                     (when (and modifier (gles2-renderer-dmabuf-import-modifiers-p renderer))
+                       (put (+ +egl-dma-buf-plane0-modifier-lo-ext+ (* 2 plane-index))
+                            (ldb (byte 32 0) modifier))
+                       (put (+ +egl-dma-buf-plane0-modifier-hi-ext+ (* 2 plane-index))
+                            (ldb (byte 32 32) modifier)))))
           (setf (cffi:mem-aref attributes :int index) +egl-none+)
           (incf index)
           (let ((image (cffi:foreign-funcall-pointer create-image ()
@@ -751,8 +771,8 @@ modifier its import was agreed on with (D69's format feedback is where it comes 
                          :pointer)))
             (when (cffi:null-pointer-p image)
               (error 'gles2-error
-                     :detail (format nil "eglCreateImageKHR(dma-buf ~Dx~D ~A stride ~D modifier ~A) failed: ~A"
-                                     width height (fourcc-string fourcc) stride
+                     :detail (format nil "eglCreateImageKHR(dma-buf ~Dx~D ~A, ~D plane~:P, modifier ~A) failed: ~A"
+                                     width height (fourcc-string fourcc) (length planes)
                                      (if modifier (format nil "#x~X" modifier) "implicit")
                                      (egl-error-string (%egl-get-error)))))
             image))))))
@@ -829,7 +849,8 @@ copied: the dma-buf becomes a texture through an EGLImage, and the framebuffer o
 points at it.  The caller keeps FD open and the memory alive for the target's life;
 closing the descriptor after import is safe, because EGL holds its own reference.
   "
-  (let ((image (make-egl-image renderer fd width height stride fourcc modifier)))
+  (let ((image (make-egl-image renderer (list (list fd 0 stride))
+                                width height fourcc modifier)))
     (allocate-target renderer width height :image image)))
 
 (defmethod destroy-target ((target gles2-target))
@@ -1060,13 +1081,19 @@ Signals GLES2-ERROR when the driver refuses: the caller (cf.dmabuf) turns that i
 linux-dmabuf's own `failed' answer rather than a crash, because a client that asks for
 a modifier this driver cannot import has not done anything wrong."
   (or (cdr (assoc renderer (dmabuf-buffer-imports buffer)))
-      (let* ((plane (first (dmabuf-buffer-planes buffer)))
-             (modifier (dmabuf-buffer-modifier buffer))
+      (let* ((modifier (dmabuf-buffer-modifier buffer))
+             ;; Every plane the client described, in order.  A compressed buffer's
+             ;; metadata plane is not optional: with plane 0 alone the import is
+             ;; EGL_BAD_MATCH on this driver, and with both planes and the modifier it
+             ;; succeeds (measured, D78).
              (image (make-egl-image renderer
-                                    (dmabuf-plane-fd plane)
+                                    (mapcar (lambda (plane)
+                                              (list (dmabuf-plane-fd plane)
+                                                    (dmabuf-plane-offset plane)
+                                                    (dmabuf-plane-stride plane)))
+                                            (dmabuf-buffer-planes buffer))
                                     (buffer-pixel-width buffer)
                                     (buffer-pixel-height buffer)
-                                    (dmabuf-plane-stride plane)
                                     (dmabuf-buffer-fourcc buffer)
                                     (if (= modifier +drm-format-mod-invalid+)
                                         nil

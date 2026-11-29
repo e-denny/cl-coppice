@@ -361,7 +361,8 @@ explicitly authorized step (it maps a window on the user's desktop).
       the renderer can import, the format/modifier list is the driver's own, the params
       state machine answers the XML's eight error codes, and the import is made once per
       buffer per renderer; `create` and `create_immed` both draw the client's pixels
-      exactly where the reference renderer would (gate clause 29, 27 checks)
+      exactly where the reference renderer would, and `weston-simple-dmabuf-egl`'s own GBM
+      buffers are drawn too (gate clause 29, 29 checks, D78)
 - [ ] `linux-dmabuf` feedback objects (v4+): `main_device`, tranches and the fd-bearing
       `format_table`, plus the v6 sampling-device request — a slice of its own, because
       raising the advertised version deprecates the two events that carry the list today

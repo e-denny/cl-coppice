@@ -637,11 +637,19 @@ buffer per renderer and cached on the buffer; the scene no longer names `wl_shm`
 asking `buffer-pixel-width`, `buffer-opaque-p` and `buffer-drawable-p` instead.  Clause 29
 draws a real dumb buffer's dma-buf through both creation paths and finds the frame identical
 to the reference renderer's (120,000 bytes), with every quadrant's colour counted and read
-where the client put it; `NV12` and a two-plane params object are the two error cases, both
-answered without a crash.  What it deliberately does not have yet: feedback objects (v4+),
-the sampling-device request (v6), multi-plane/YUV import, y-invert and interlaced flags, and
-a third-party client in front of it -- `vkcube` or a GTK 4 app is the next thing that would
-tell us whether version 3 is enough for the toolkits' preferred path.
+where the client put it, and the XML's error cases (a gap in the plane indices, a duplicate
+plane, a bad index, a zero width, a short stride, a second create, an unadvertised format)
+answered without a crash.  The slice's first third-party test then found D78 within minutes
+on VT 2: `weston-simple-dmabuf-egl` adds one plane per plane GBM reports, and an AMD tiled
+XRGB8888 buffer has two -- colour and compression metadata -- so "a one-plane format" is not
+a statement about how many planes a client sends.  The state machine now accepts the
+allocator's planes (consecutive, one modifier), imports every one of them, and the gate runs
+that real client itself as its fifth case (buffer is a `DMABUF-BUFFER`, its red and blue in
+the frame: 29 checks).  What it deliberately does not have yet: feedback objects (v4+), the
+sampling-device request (v6), multi-plane *fourccs* (YUV still needs the conversion shader),
+y-invert and interlaced flags, and a Vulkan or GTK client in front of it -- `vkcube` or a
+GTK 4 app is the next thing that would tell us whether version 3 is enough for the
+toolkits' preferred path.
 
 ### Phase 6 — `cl-coppice` v1: daily driver (12-17 weeks)
 

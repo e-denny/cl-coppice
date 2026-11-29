@@ -99,7 +99,10 @@ the first time it is seen."
       (when (> (get-internal-real-time) deadline)
         (return nil))
       (wayland.server:run-once display :timeout 0)
-      (wc:dispatch *client* :timeout 0)
+      ;; The third-party case has no in-process client: it is a child process, and the
+      ;; compositor's own socket is what it talks to.
+      (when *client*
+        (wc:dispatch *client* :timeout 0))
       (when (and (not *captured*) (surface-mapped))
         (capture-frame))
       (sleep 0.001))))
@@ -267,6 +270,66 @@ the first time it is seen."
                   name
                   (format nil "error code ~A (expected ~D)" seen code))))
 
+(defun find-executable (name)
+  "NAME on PATH, as a namestring, or NIL.  The gate may not run it."
+  (let ((path (uiop:getenv "PATH")))
+    (when path
+      (loop for directory in (uiop:split-string path :separator '(#\:))
+            for candidate = (merge-pathnames name
+                                             (uiop:ensure-directory-pathname directory))
+            when (and (probe-file candidate)
+                      (not (uiop:directory-pathname-p candidate)))
+              return (namestring candidate)))))
+
+(defun the-third-party-case ()
+  "A real client that allocates its own dma-buf with GBM, against this compositor.
+
+The gate's own client is in this repository and allocates with a dumb buffer, so it
+would not notice a client that describes an *allocator's* buffer: weston's client adds
+one plane per plane GBM reports, and on this driver an AMD tiled buffer has two (colour
+and compression metadata).  Requiring two planes for a one-plane format disconnected it
+-- the defect this case exists for (D78).  Skipped, not failed, when the client is not
+installed: it is weston's, not ours."
+  (format t "~%5. a real client: weston-simple-dmabuf-egl~%")
+  (let ((binary (find-executable "weston-simple-dmabuf-egl")))
+    (unless binary
+      (format t "  skip  weston-simple-dmabuf-egl is not installed~%")
+      (return-from the-third-party-case nil))
+    (with-compositor
+      (let ((process (sb-ext:run-program binary nil :wait nil
+                                         :output *standard-output*
+                                         :error *standard-output*)))
+        (unwind-protect
+             (progn
+               (unless (pump (lambda () *captured*) :seconds 30)
+                 (error "weston-simple-dmabuf-egl never put a frame on screen"))
+               (let* ((surface (find-if (lambda (surface)
+                                          (and (wayland.server:surface-mapped-p surface)
+                                               (wayland.server:surface-current-buffer surface)))
+                                        (cf:compositor-surfaces *compositor*)))
+                      (buffer (and surface (wayland.server:surface-current-buffer surface))))
+                 (record-check (typep buffer 'cf.render:dmabuf-buffer)
+                               "weston-simple-dmabuf-egl's buffer is a dma-buf, not shm"
+                               (format nil "~A" (and buffer (type-of buffer))))
+                 (let ((red 0) (blue 0) (nonblack 0))
+                   (loop for index below (length *frame*) by 4
+                         for word = (logior (aref *frame* index)
+                                            (ash (aref *frame* (1+ index)) 8)
+                                            (ash (aref *frame* (+ index 2)) 16)
+                                            (ash (aref *frame* (+ index 3)) 24))
+                         for r = (ldb (byte 8 16) word)
+                         for g = (ldb (byte 8 8) word)
+                         for b = (ldb (byte 8 0) word)
+                         do (when (and (> r 150) (< g 80) (< b 80)) (incf red))
+                            (when (and (> b 150) (< r 80) (< g 80)) (incf blue))
+                            (when (or (> r 40) (> g 40) (> b 40)) (incf nonblack)))
+                   (record-check (and (plusp red) (plusp blue))
+                                 "and its own colours are on screen (red and blue)"
+                                 (format nil "red ~D, blue ~D, non-black ~D"
+                                         red blue nonblack)))))
+          (when (sb-ext:process-alive-p process)
+            (sb-ext:process-kill process 15)))))))
+
 (defun the-error-cases ()
   (format t "~%3. the XML's error codes, which are the validation checklist~%")
   (expect-protocol-error
@@ -274,8 +337,8 @@ the first time it is seen."
    :bad-format
    linux-dmabuf-v1:+zwp-linux-buffer-params-v1-error-invalid-format+)
   (expect-protocol-error
-   "two planes for a one-plane format is INCOMPLETE, not a crash"
-   :bad-planes
+   "a gap in the plane indices is INCOMPLETE, not a crash"
+   :plane-gap
    linux-dmabuf-v1:+zwp-linux-buffer-params-v1-error-incomplete+)
   (expect-protocol-error
    "the same plane index twice is PLANE_SET"
@@ -373,7 +436,8 @@ the first time it is seen."
              (the-global-case)
              (the-immediate-case)
              (the-create-case)
-             (the-error-cases))
+             (the-error-cases)
+             (the-third-party-case))
          (error (condition)
            (format t "  FAIL the gate itself failed: ~A~%" condition)
            (incf *failures*)))
