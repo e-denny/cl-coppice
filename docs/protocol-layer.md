@@ -243,7 +243,7 @@ shared code (`wayland.object`, D19), and the difference is the direction.
 ### 4.4 ASDF component
 
 ```lisp
-(defsystem "cl-coppice"
+(defsystem "coppice"
   :defsystem-depends-on ("cl-wayland-asdf")
   :depends-on ("cl-wayland-core")
   :components ((:module "protocols"

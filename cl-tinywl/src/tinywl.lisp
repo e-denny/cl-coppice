@@ -402,13 +402,13 @@ and exits by itself."
 ;;; A screenshot, because a pixel difference needs both sides to have one
 ;;; ---------------------------------------------------------------------------
 ;;
-;; cl-coppice has no screencopy protocol and no IPC (D14), but the frame the CRTC is
+;; coppice has no screencopy protocol and no IPC (D14), but the frame the CRTC is
 ;; showing is in this process: a VT session's render target *is* the scanout buffer
 ;; (D71).  So Print writes it out, and the file is what a person compares against
 ;; another compositor's screenshot instead of describing a colour in prose.
 
 (defvar *screenshot-directory* nil
-  "Where screenshots go; NIL means the XDG cache directory under cl-coppice/.
+  "Where screenshots go; NIL means the XDG cache directory under coppice/.
 
 A special rather than an argument because the binding that calls WRITE-SCREENSHOT has
 no arguments to give it, and a test that writes into somebody's cache leaves rubbish
@@ -417,7 +417,7 @@ behind for a person to find later.")
 (defun screenshot-directory ()
   "Where screenshots go, made if it is missing: *SCREENSHOT-DIRECTORY*, or the cache."
   (let ((directory (or *screenshot-directory*
-                       (merge-pathnames "cl-coppice/" (uiop:xdg-cache-home)))))
+                       (merge-pathnames "coppice/" (uiop:xdg-cache-home)))))
     (ensure-directories-exist directory)
     directory))
 

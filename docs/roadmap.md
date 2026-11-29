@@ -15,7 +15,7 @@ revise after each phase, not a promise.
 2. **Gate before next phase.** A phase is done when its gate passes on a clean checkout,
    not when the interesting part is written.
 3. **One demo per phase**, recorded, because motivation is a resource.
-4. **Every bug fixed at the layer that owns it.** No protocol workarounds in `cl-coppice`.
+4. **Every bug fixed at the layer that owns it.** No protocol workarounds in `coppice`.
 5. **No speculative abstraction.** The framework grows because a compositor needed a
    module, not because wlroots has one.
 
@@ -415,7 +415,7 @@ feedback objects of v4+ are still unimplemented but not required by any of them.
 
 ---
 
-## Phase 6 — `cl-coppice` v1 (14-20 weeks)
+## Phase 6 — `coppice` v1 (14-20 weeks)
 
 Core
 - [ ] compositor object, backend/output/seat wiring, crash-safe shutdown, state file
@@ -464,7 +464,7 @@ Session
 
 **Gate:** the daily-driver checklist in PLAN §5, phase 6 — a full week of real use.
 
-**Demo:** the author's desktop for a week, with `cl-coppice` in the process list.
+**Demo:** the author's desktop for a week, with `coppice` in the process list.
 
 ---
 

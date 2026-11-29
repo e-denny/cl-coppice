@@ -354,8 +354,8 @@ the configure is acknowledged and its size ignored (see the header)."
          (toplevel (wc:xdg-surface.get-toplevel shell)))
     (setf (nested-xdg-surface backend) shell
           (nested-toplevel backend) toplevel)
-    (wc:xdg-toplevel.set-title toplevel "cl-coppice nested")
-    (wc:xdg-toplevel.set-app-id toplevel "cl-coppice")
+    (wc:xdg-toplevel.set-title toplevel "coppice nested")
+    (wc:xdg-toplevel.set-app-id toplevel "coppice")
     (push (lambda (event &rest arguments)
             (declare (ignore arguments))
             (when (eq event :close)
@@ -405,9 +405,10 @@ in *this* image (the gate); it is NIL by default, which is right when the parent
 another process, because then our own socket read is the only thing that has to
 wait.
 
-COMPOSITOR-CLASS is passed through to MAKE-HEADLESS-COMPOSITOR: a nested session
-is a session of *this* compositor, so its policy (cl-tinywl's, cl-coppice's) applies
-when the input device is a parent pointer instead of a test's injection."
+COMPOSITOR-CLASS is passed through to MAKE-HEADLESS-COMPOSITOR: a nested
+session is a session of *this* compositor, so its policy (cl-tinywl's,
+coppice's) applies when the input device is a parent pointer instead of a
+test's injection."
   (let ((display nil)
         (compositor nil)
         (backend nil))

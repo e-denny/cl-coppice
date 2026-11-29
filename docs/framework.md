@@ -370,7 +370,7 @@ Contracts:
 - The DRM backend must survive: no connected outputs, a connector with no modes, a CRTC
   already in use, a page-flip `EINVAL`, and a VT switch at any point.
 
-Autocreation for `cl-tinywl`/`cl-coppice` follows wlroots' spirit: `WAYLAND_DISPLAY` set and
+Autocreation for `cl-tinywl`/`coppice` follows wlroots' spirit: `WAYLAND_DISPLAY` set and
 `--nested` requested → nested; a DRM device openable → DRM; otherwise headless. Explicit is
 better than magic, so the default is a flag, and autocreate is a convenience wrapper.
 
@@ -534,7 +534,7 @@ space, a visibility flag and a parent.
   be a second truth about the same pixels (D10).
 
 `cl-tinywl` uses every node type: a buffer, the rectangles of the switcher's panel, outline and
-bar, one snapshot per row, one title per row, and the cursor's image. `cl-coppice` adds
+bar, one snapshot per row, one title per row, and the cursor's image. `coppice` adds
 per-workspace subtrees and animated transforms (phase 7).
 
 ## 5. Seat, focus and grabs
@@ -618,7 +618,7 @@ focus stack, cursor shapes and touch are still ahead.*
   focus it); the default Alt+Tab deliberately keeps the invisible cycle, because an overlay is a
   compositor's statement about its own screen (D51). cl-tinywl binds six: Alt+Esc, Alt+Tab
   (`start-switcher`), Alt+Shift+Tab (`start-switcher :step -1`), Alt+F1, Alt+Shift+Return, and
-  bare **Print**, which writes the frame to a PNG under `$XDG_CACHE_HOME/cl-coppice/` (D76) --
+  bare **Print**, which writes the frame to a PNG under `$XDG_CACHE_HOME/coppice/` (D76) --
   a screenshot without a screencopy protocol, because the frame the CRTC is showing is in this
   process's own memory, and comparing two compositors' pixels needs both sides to have a file.
 - **Capabilities** are recomputed from actual devices and re-advertised on change. Today the
@@ -808,7 +808,7 @@ And a session — a display of its own, in memory or as a window in another comp
 (tinywl:main '("--nested" "--size" "1024x768"))
 ```
 
-`cl-coppice` adds layouts, workspaces, rules, config and control on top of the same surface
+`coppice` adds layouts, workspaces, rules, config and control on top of the same surface
 area; it does not reimplement protocol plumbing.
 
 ## 10. Extensibility model

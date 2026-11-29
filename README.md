@@ -1,8 +1,8 @@
-# cl-coppice
+# coppice
 
 A Wayland stack written in Common Lisp, from the socket up.
 
-The repository is named for where the stack is going: `cl-coppice`, a daily-driver compositor.
+The repository is named for where the stack is going: `coppice`, a daily-driver compositor.
 Everything that makes it possible is here too — the protocol implementation, the server, the
 compositor framework, and a tinywl port — as the six systems below.
 
@@ -131,7 +131,7 @@ Six systems, built in order, each useful on its own:
 | `cl-wayland-server` | Display, globals, resources, clients, serials, error policy | libwayland-server | 1 |
 | `cl-compositor-framework` | Backends, renderers, scene graph, seat/input, output, shell protocol state machines | **wlroots** | 2-5 |
 | `cl-tinywl` | The tutorial compositor: one file of policy over the framework, and a launcher | tinywl | 3 |
-| `cl-coppice` | A compositor for daily use | Umbriel / niri / sway | 6-7 |
+| `coppice` | A compositor for daily use | Umbriel / niri / sway | 6-7 |
 
 Two build-time systems sit beside those six: `cl-wayland-asdf` (the
 `:wayland-protocol` component type) and `cl-wayland-protocols` (its generated output).
@@ -144,7 +144,7 @@ cl-wayland-core
    └── cl-wayland-server
           └── cl-compositor-framework   (also depends on cl-wayland-client: nested)
                  ├── cl-tinywl
-                 └── cl-coppice
+                 └── coppice
 ```
 
 ## What this is not

@@ -5446,3 +5446,55 @@ the screen stale until something modesets. Those need a VT-switch walk, not a so
 the next slice. What phase 4 has now is: items 1, 3 and 5 walked on 2026-11-27, item 2 true for a
 compositor that is *drawing* (D84-D86) but with those two exceptions open, and item 4 measured
 here.
+
+## D89 — The system, the directory and the remote are called `coppice`
+
+**Date:** 2026-11-29
+**Status:** accepted and applied: ASDF system and directory `coppice/`, GitHub repository
+`e-denny/coppice`. Suite green, `loaded coppice`, purity clean.
+**Slice:** naming, not behaviour -- no code path changed
+
+The sixth system was called `cl-coppice`, and the `cl-` named the *language* on a repository
+where every system is Common Lisp. It distinguished nothing: `cl-wayland-core` and
+`cl-tinywl` are equally Lisp. What it did was put a prefix between the name and everything that
+already used the short form -- package `coppice` (phase 0), `~/.config/coppice/init.lisp` (D11),
+`(coppice:reload-config)`, `coppice-cmd`, `coppice.layout`. The name people type was right the
+first time; the system name was the outlier.
+
+**What moved.**
+
+| | before | after |
+|---|---|---|
+| ASDF system, `.asd` file | `cl-coppice`, `cl-coppice/cl-coppice.asd` | `coppice`, `coppice/coppice.asd` |
+| directory | `cl-coppice/` | `coppice/` (both files a `git mv`, so history follows) |
+| GitHub remote | `e-denny/cl-coppice` | `e-denny/coppice` (`gh repo rename`, `origin` updated) |
+| descriptive strings | `"cl-coppice"` make, `"cl-coppice nested"` title, `"cl-coppice"` app-id | `"coppice"`, `"coppice nested"`, `"coppice"` |
+| screenshot directory (D76) | `$XDG_CACHE_HOME/cl-coppice/` | `$XDG_CACHE_HOME/coppice/` |
+
+Sixteen files (seventeen with this entry), and three of them are the ones a gate reads: `scripts/check-loads.sh` loads the
+system by name, `scripts/nested-gate.lisp` asserts the title and app-id the nested backend sends
+(`cl-compositor-framework/src/nested.lisp`), so both sides of that assertion moved in one commit
+and the gate still describes what it checks. The rest is prose in `README.md`, `PLAN.md` and
+`docs/`, plus the box-drawing in `PLAN.md` §3.1 and the file tree in `docs/architecture.md`,
+re-padded rather than left short.
+
+**Evidence.** 20 suites, **557 tests, 0 failed, 0 skipped**. `scripts/check-loads.sh` loads all
+six systems from a clean image and prints `loaded coppice`; the purity clause still reports
+`purity: no libwayland or libwlroots in the image`. `grep -rIn cl-coppice` outside `DECISIONS.md`
+returns nothing.
+
+**What this does not do.** It does not rewrite history. Entries D1-D88 keep the old string where
+it names what was run at the time -- `loaded cl-coppice` is a line of output from that day's
+`check-loads.sh`, and editing it would make the record claim a command that was never run. This
+entry is the pointer for a reader who greps for the old name. Nor does it rename the checkout:
+the working directory stays `~/Projects/cl-wayland-project`, which was never the compositor's
+name. GitHub keeps a redirect from the old repository URL, so an existing clone keeps fetching
+without a `git remote set-url`; a *new* clone must use the new URL. And the one screenshot written before
+today is still in `~/.cache/cl-coppice/` (33 MB, 2026-11-28), where nothing will look for it
+again -- kept, not copied, not moved.
+
+**The lesson.** A placeholder name is cheap to choose and expensive to keep: `cl-coppice` sat in
+the plan, the docs, a gate's expected title and a cache path for six phases because renaming
+touched seventeen files. The prefix was never load-bearing -- the package inside the system was
+already `coppice` -- which is the sign of a name chosen before the project could tell you what it
+was. Name the thing people type.

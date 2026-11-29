@@ -53,7 +53,7 @@ cl-wayland-project/
 ├── cl-wayland-asdf/              the :wayland-protocol ASDF component (build time)
 ├── cl-wayland-protocols/         generated metadata, one component per XML file
 ├── cl-tinywl/       tinywl.lisp  main.lisp
-├── cl-coppice/      compositor.lisp  layouts/  workspaces.lisp  rules.lisp
+├── coppice/         compositor.lisp  layouts/  workspaces.lisp  rules.lisp
 │                    config/  control/  session.lisp
 ├── tests/           cl-wayland-tests.asd  runner.lisp  unit/  fuzz/  interop/
 │                    golden/  perf/  scripts/
@@ -147,7 +147,7 @@ compositor's because libinput holds the keyboard. Of phase 4's exit gate, items 
 the screen back while keeping the card, and a replug programs it again -- several cycles on
 2026-11-27), suspend/resume is walked (D63: the sleep is read from the two clocks, the
 frame after it is full, and the CRTC is reprogrammed if the kernel did not keep it -- several
-suspends on 2026-11-27, fully redrawn each return), and the soak was the last item, measured at 4 h 27 min (D88). `cl-coppice` and a nested window on a foreign compositor are still
+suspends on 2026-11-27, fully redrawn each return), and the soak was the last item, measured at 4 h 27 min (D88). `coppice` and a nested window on a foreign compositor are still
 their plan.
 
 ## 2. Packages

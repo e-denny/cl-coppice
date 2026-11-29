@@ -1,8 +1,8 @@
-# Configuration and control (`cl-coppice`)
+# Configuration and control (`coppice`)
 
 Two subjects: how the compositor is **configured** (declarative, s-expression, reloadable —
 D11) and how it is **controlled at runtime** (D14). The second is where Lisp changes the
-architecture of a compositor, so it comes first: **`cl-coppice` has no IPC message layer.**
+architecture of a compositor, so it comes first: **`coppice` has no IPC message layer.**
 
 ---
 
@@ -24,7 +24,7 @@ open a socket:
 (coppice:dispatch :spawn "kitty")
 ```
 
-That is the message layer, and it is already in the language. Consequently `cl-coppice` does
+That is the message layer, and it is already in the language. Consequently `coppice` does
 **not** build:
 
 | Not built | Because |

@@ -161,10 +161,10 @@ output is the evidence for the input assertions."
                         (wayland.server:xdg-toplevel-app-id toplevel)
                         (wayland.server:xdg-toplevel-configure-states toplevel))
                 (unless (equal (wayland.server:xdg-toplevel-title toplevel)
-                               "cl-coppice nested")
+                               "coppice nested")
                   (fail "the parent did not receive our title"))
                 (unless (equal (wayland.server:xdg-toplevel-app-id toplevel)
-                               "cl-coppice")
+                               "coppice")
                   (fail "the parent did not receive our app-id"))
                 (unless (member wayland.server:+xdg-toplevel-state-activated+
                                 (wayland.server:xdg-toplevel-configure-states toplevel))
