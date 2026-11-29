@@ -54,6 +54,80 @@
     (dotimes (index length octets)
       (setf (aref octets index) (cffi:mem-aref pointer :unsigned-char index)))))
 
+(defun check-texture-channels (reference gpu reference-target gpu-target)
+  "Draw one client-shaped bitmap through both renderers and check the channels.
+
+A client's pixels are a premultiplied ARGB bitmap, and this is the path a *client*
+takes: a texture, sampled and written.  Every other comparison in this gate draws
+solids, which go to a uniform and cannot be swapped -- which is how the GPU drew red and
+blue exchanged for four slices while every clause here passed (D76).  The bitmap is red
+in the first of its four quadrants and blue in the second, so the mapping says whether
+the CRTC reads red where the client put red."
+  (let* ((bitmap (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0))
+         (pitch (cf.backend.drm:dumb-buffer-pitch gpu)))
+    (setf (aref bitmap 0) #x00 (aref bitmap 1) #x00
+          (aref bitmap 2) #xFF (aref bitmap 3) #xFF)   ; #xFFFF0000, red
+    (setf (aref bitmap 4) #xFF (aref bitmap 5) #x00
+          (aref bitmap 6) #x00 (aref bitmap 7) #xFF)   ; #xFF0000FF, blue
+    (cf.render:composite-bitmap reference-target bitmap 2 2
+                                :x 0 :y 0 :dest-width 64 :dest-height 64)
+    (cf.render:composite-bitmap gpu-target bitmap 2 2
+                                :x 0 :y 0 :dest-width 64 :dest-height 64)
+    (cf.render:flush-target gpu-target)
+    (let* ((reference-octets (frame-octets reference))
+           (gpu-octets (frame-octets gpu))
+           (width-bytes (* 64 4))
+           (difference
+             (loop for row below 64
+                   thereis (loop for column below width-bytes
+                                 unless (or (= 3 (mod column 4))
+                                            (= (aref gpu-octets
+                                                     (+ (* row width-bytes) column))
+                                               (aref reference-octets
+                                                     (+ (* row width-bytes) column))))
+                                   return (list row column)))))
+      (check (null difference)
+             "a client bitmap in a scanout buffer matches pixman's"
+             (if difference
+                 (format nil "first differs at row ~D byte ~D"
+                         (first difference) (second difference))
+                 (format nil "~D bytes over 64x64, all equal" (* 64 width-bytes))))
+      (flet ((rgb (x y)
+               (logand #xFFFFFF (word-at gpu-octets (+ (* y pitch) (* x 4))))))
+        (check (= #xFF0000 (rgb 4 4))
+               "and the client's red is red where the CRTC reads it"
+               (format nil "#x~6,'0X" (rgb 4 4)))
+        (check (= #x0000FF (rgb 40 4))
+               "and its blue is blue"
+               (format nil "#x~6,'0X" (rgb 40 4)))))))
+
+(defun check-readback-is-the-mapping (gpu gpu-target)
+  "A readback of an imported target must be its mapping, row for row.
+
+A screenshot has no screencopy protocol to go through (D76), so this is how one is
+taken -- and a dma-buf target is already top-down in memory, so a readback that turns
+it over is a screenshot upside down, in a file, where nothing else here would see it."
+  (let* ((readback (cf.render:target-octets-copy gpu-target))
+         (mapping (frame-octets gpu))
+         (pitch (cf.backend.drm:dumb-buffer-pitch gpu))
+         (row-bytes (* 120 4))
+         (difference
+           (loop for row below 90
+                 thereis (loop for column below row-bytes
+                               ;; The fourth byte is the XRGB padding: the CRTC
+                               ;; ignores it and a readback reports the alpha GL
+                               ;; invents for a format that has none (D71).
+                               unless (or (= 3 (mod column 4))
+                                          (= (aref readback (+ (* row row-bytes) column))
+                                             (aref mapping (+ (* row pitch) column))))
+                                 return (list row column)))))
+    (check (null difference)
+           "and a readback of the target is the mapping, row for row"
+           (if difference
+               (format nil "first differs at row ~D byte ~D"
+                       (first difference) (second difference))
+               (format nil "~D bytes, all equal" (* 90 row-bytes))))))
+
 (defun main ()
   (format t "render-scanout-gate: the GPU drawing into a scanout buffer (phase 5, D71)~%")
   (let ((device nil) (gl nil) (reference nil) (gpu nil))
@@ -136,6 +210,8 @@
                              (format nil "#x~8,'0X"
                                      (word-at b (+ (* 12 (cf.backend.drm:dumb-buffer-pitch gpu))
                                                    (* 12 4)))))))
+                      (check-texture-channels reference gpu reference-target gpu-target)
+                      (check-readback-is-the-mapping gpu gpu-target)
                (cf.render:destroy-target gpu-target)
                (cf.render:destroy-target reference-target))
            ;; The repair D74 is made of: one scanout target copied into another.  This is

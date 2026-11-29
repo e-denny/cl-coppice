@@ -334,6 +334,8 @@ explicitly authorized step (it maps a window on the user's desktop).
 `cf.backend.libinput`, `cf.input` (xkbcommon)
 - [x] libinput context: udev (assign seat, hotplug) and path (add by name) (D56)
 - [x] keyboard and pointer decoding; per-device settings (tap-to-click, natural scrolling) (D56)
+- [x] natural scrolling only on devices with gestures, so a wheel keeps libinput's
+      direction; `Print` writes a PNG of the frame (D76)
 - [ ] touch, tablet, pad, switch and gesture decoding
 - [x] xkb keymap compile, state, mods, keysyms, repeat (D57)
 - [x] keymap memfd to clients: the rules-compiled map, parsed back and by a real client (D57)

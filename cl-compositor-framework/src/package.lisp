@@ -181,6 +181,7 @@ needs, so libgbm's allocator buys nothing here and costs an API and a dependency
    #:gles2-renderer-egl-version
    #:gles2-renderer-egl-extensions
    #:gles2-renderer-gl-version
+   #:renderer-bgra-p
    #:gles2-renderer-gl-renderer
    #:gles2-renderer-dmabuf-import-p
    #:gles2-renderer-dmabuf-import-modifiers-p

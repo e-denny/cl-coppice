@@ -28,6 +28,7 @@ compositor, and how a session starts and stops.")
    #:tinywl-compositor
    #:make-tinywl
    #:focus-toplevel
+   #:write-screenshot
    #:desktop-toplevel-at
    #:begin-interactive
    #:edges-at

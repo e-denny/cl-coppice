@@ -279,19 +279,62 @@ connection would make this a gate rather than a test."
   (with-tinywl (tinywl)
     (let* ((table (cf:compositor-keybindings tinywl))
            (bindings (kb:keybinding-table-bindings table)))
-      (ok (= 5 (length bindings)) "exactly five bindings")
-      (ok (equal '("cycle windows" "quit" "switcher" "switcher backwards" "terminal")
+      (ok (= 6 (length bindings)) "exactly six bindings")
+      (ok (equal '("cycle windows" "quit" "screenshot" "switcher" "switcher backwards"
+                   "terminal")
                  (sort (mapcar #'kb:keybinding-description bindings) #'string<))
           "with tinywl's descriptions")
-      (ok (every #'identity
-                 (mapcar (lambda (binding)
-                           (= input:+modifier-mod1+
-                              (logand input:+modifier-mod1+
-                                      (kb:keybinding-modifiers binding))))
-                         bindings))
-          "all of them on Alt")
+      ;; Five on Alt; the screenshot is the bare Print key, because it is not a window
+      ;; operation and a modifier would make it hard to reach for in the middle of
+      ;; looking at one -- and because no client wants Print (D76).
+      (let ((on-alt (remove-if-not
+                     (lambda (binding)
+                       (= input:+modifier-mod1+
+                          (logand input:+modifier-mod1+
+                                  (kb:keybinding-modifiers binding))))
+                     bindings)))
+        (ok (= 5 (length on-alt)) "five of them on Alt")
+        (ok (equal "screenshot"
+                   (kb:keybinding-description
+                    (find-if-not
+                     (lambda (binding)
+                       (= input:+modifier-mod1+
+                          (logand input:+modifier-mod1+
+                                  (kb:keybinding-modifiers binding))))
+                     bindings)))
+            "and the sixth is the screenshot, unmodified"))
       (ok (= 0 (tinywl:close-toplevels tinywl))
           "and closing a session with no windows asks nobody"))))
+
+(deftest print-writes-the-frame-to-a-png
+  ;; A screenshot with no screencopy protocol and no IPC: the binding asks the
+  ;; compositor for the target it last drew into and writes it, which is why a
+  ;; pixel comparison with another compositor is possible at all (D76).
+  (with-tinywl (tinywl :width 40 :height 30)
+    (let ((directory (make-test-directory)))
+      (unwind-protect
+           (progn
+             (scene:scene-add-node (cf:compositor-scene tinywl)
+                                   (scene:make-rect-node 10 10 #xFF00FF00) :x 5 :y 5)
+             (setf (cf:compositor-cursor-visible-p tinywl) nil)
+             (cf:render-frame tinywl)
+             (let* ((tinywl::*screenshot-directory* (pathname directory))
+                    (path (tinywl:write-screenshot tinywl)))
+               (ok (and path (probe-file path) t)
+                   (format nil "the frame was written to ~A" path))
+               (ok (and path (search "screenshot-" (file-namestring path)))
+                   "under a name that says what it is and when it was taken")
+               (when (and path (probe-file path))
+                 (with-open-file (stream path :element-type '(unsigned-byte 8))
+                   (let ((head (make-array 8 :element-type '(unsigned-byte 8))))
+                     (read-sequence head stream)
+                     (ok (equalp #(137 80 78 71 13 10 26 10) head)
+                         "and it is a PNG, not our bytes under a .png name"))))
+               ;; The frame is there before the picture: a screenshot of nothing would
+               ;; be a file that exists and lies.
+               (ok (= (length (cf:frame-octets tinywl)) (* 40 30 4))
+                   "the target it read is the output's size")))
+        (ignore-errors (uiop:delete-directory-tree (pathname directory) :validate t))))))
 
 (deftest alt-escape-stops-the-compositor
   (with-tinywl (tinywl)

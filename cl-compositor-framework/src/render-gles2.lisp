@@ -188,6 +188,12 @@ here so that a missing extension is a sentence."
 (defconstant +gl-linear+ #x2601)
 (defconstant +gl-rgb+ #x1907)
 (defconstant +gl-rgba+ #x1908)
+;; The format a *client's* pixel is already in.  A wl_shm ARGB8888 or XRGB8888 pixel is
+;; a little-endian 0xAARRGGBB word, so its first byte in memory is blue; a GL_RGBA
+;; upload puts that blue in the red channel and the screen has red and blue exchanged
+;; (D76).  GL_BGRA is GLES3 core and GL_EXT_texture_format_BGRA8888 in GLES2.
+(defconstant +gl-bgra+ #x80E1)
+(defconstant +gl-extensions+ #x1F03)
 (defconstant +gl-unsigned-byte+ #x1401)
 (defconstant +gl-float+ #x1406)
 (defconstant +gl-framebuffer+ #x8D40)
@@ -427,13 +433,21 @@ answer pixman gives for an empty clip region, and the scene depends on it."
 ;; rows are reversed and the R and B bytes are swapped, so the result has the same
 ;; meaning as TARGET-OCTETS-COPY on the other renderer.
 
-(defun rgba-bytes-to-argb (pointer width height)
-  "Read WIDTH x HEIGHT RGBA bytes at POINTER as premultiplied ARGB words, top-down."
+(defun rgba-bytes-to-argb (pointer width height &key (bottom-up-p t))
+  "Read WIDTH x HEIGHT RGBA bytes at POINTER as premultiplied ARGB words, top-down.
+
+BOTTOM-UP-P says the bytes arrive with the frame's last row first, which is what
+glReadPixels returns: GL's row 0 is the bottom of the window, so a target the renderer
+reads back (TARGET-FLIP-Y true, frame row 0 at the top of the framebuffer) comes out
+reversed and must be turned over.  A target over a dma-buf is the other way round --
+the CRTC reads memory top-down and the renderer draws into it accordingly -- and a
+readback of *that* is already top-down: turning it over is a screenshot upside down.
+Getting this wrong is invisible where every other check lives, because the readback is
+only used for screenshots and tests (D76)."
   (let* ((stride (* width 4))
          (octets (make-array (* stride height) :element-type '(unsigned-byte 8))))
     (dotimes (row height)
-      ;; GL's row 0 is the bottom; the compositor's row 0 is the top.
-      (let ((source-row (- height 1 row))
+      (let ((source-row (if bottom-up-p (- height 1 row) row))
             (destination (* row stride)))
         (dotimes (column width)
           (let ((source (+ (* source-row stride) (* column 4)))
@@ -625,6 +639,11 @@ void main() {
    (egl-extensions :initarg :egl-extensions :reader gles2-renderer-egl-extensions)
    (gl-version :initarg :gl-version :reader gles2-renderer-gl-version)
    (gl-renderer :initarg :gl-renderer :reader gles2-renderer-gl-renderer)
+   ;; True when this driver can take a client's pixels in the order they are in
+   ;; (GL_EXT_texture_format_BGRA8888, or GLES3, where GL_BGRA is core).  The renderer
+   ;; refuses to be made without it: a texture uploaded the other way round draws the
+   ;; right shapes in the wrong colours, and nothing in a frame would say so (D76).
+   (bgra-p :initarg :bgra-p :reader renderer-bgra-p)
    (dmabuf-formats :initarg :dmabuf-formats :reader gles2-renderer-dmabuf-formats)
    (solid-program :initarg :solid-program :reader renderer-solid-program)
    (texture-program :initarg :texture-program :reader renderer-texture-program)
@@ -844,7 +863,7 @@ exactly wrong for a frame: the render path never calls this."
     (%gl-pixel-store-i +gl-pack-alignment+ 1)
     (cffi:with-foreign-object (pixels :unsigned-char (* width height 4))
       (%gl-read-pixels 0 0 width height +gl-rgba+ +gl-unsigned-byte+ pixels)
-      (rgba-bytes-to-argb pixels width height))))
+      (rgba-bytes-to-argb pixels width height :bottom-up-p (target-flip-y target)))))
 
 (defmethod target-pixel ((target gles2-target) x y)
   "One pixel, read back from the framebuffer: correct, and not a render path."
@@ -973,8 +992,14 @@ own damage.  A frame that draws ten windows uploads ten times today, which at 4K
 the cost the cache will remove."
   (%gl-bind-texture +gl-texture-2d+ (renderer-scratch-texture renderer))
   (%gl-pixel-store-i +gl-unpack-alignment+ 1)
-  (%gl-tex-image-2d +gl-texture-2d+ 0 +gl-rgba+ width height 0
-                    +gl-rgba+ +gl-unsigned-byte+ pointer))
+  ;; BGRA, because that is what the bytes are: a wl_shm ARGB8888 pixel is a
+  ;; little-endian 0xAARRGGBB word, so its first byte in memory is blue.  Uploading it
+  ;; as RGBA puts that blue in the red channel, and the frame that reaches the screen has
+  ;; red and blue exchanged -- which is not a colour-space nicety, it is the wrong
+  ;; picture, and it survived four slices because every fixture compared shapes,
+  ;; greys, and a white cursor (D76).
+  (%gl-tex-image-2d +gl-texture-2d+ 0 +gl-bgra+ width height 0
+                    +gl-bgra+ +gl-unsigned-byte+ pointer))
 
 (defmethod copy-target-region ((source gles2-target) (target gles2-target) region)
   "Copy REGION of SOURCE into TARGET by drawing SOURCE's texture at 1:1.
@@ -1164,6 +1189,19 @@ compositor this project is building."
         ""
         (cffi:foreign-string-to-lisp pointer))))
 
+(defun gl-bgra-available-p ()
+  "True when this context can upload bytes in the order a client already has them.
+
+GL_BGRA is core in GLES3 and an extension in GLES2, and every driver that can run this
+renderer has one or the other.  A driver with neither would draw every client's frame
+with red and blue exchanged, so it is asked once, here, and refused rather than silently
+mis-drawn (D76)."
+  (or (not (null (search "GL_EXT_texture_format_BGRA8888"
+                         (gl-string +gl-extensions+) :test #'char-equal)))
+      (let ((version (gl-string +gl-version+)))
+        (and (>= (length version) 11)
+             (string= "OpenGL ES 3" version :end1 11 :end2 11)))))
+
 (defun make-gles2-renderer (&key (client-version 2))
   "Open the GPU, make a GLES2 (or CLIENT-VERSION) context current, and compile the
 two programs a frame draws with.
@@ -1221,11 +1259,15 @@ machine without libEGL is a fact about the machine, not a compositor bug."
                                   (split-extensions (%egl-query-string display +egl-extensions+))
                                   :gl-version (gl-string +gl-version+)
                                   :gl-renderer (gl-string +gl-renderer+)
+                                  :bgra-p (gl-bgra-available-p)
                                   :dmabuf-formats (query-dmabuf-formats display)
                                   :solid-program (make-program *solid-fragment-shader*
                                                                "solid" :textured nil)
                                   :texture-program (make-program *texture-fragment-shader*
                                                                  "texture" :textured t)))
+             (unless (renderer-bgra-p renderer)
+               (error 'gles2-error
+                      :detail "this driver has neither GL_EXT_texture_format_BGRA8888 nor GLES3, so a client's pixels cannot be uploaded in their own byte order"))
              ;; One texture reused as the source of every draw; the first one is
              ;; allocated here so that a frame never pays for it.
              (cffi:with-foreign-object (ids :unsigned-int 1)

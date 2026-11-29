@@ -398,6 +398,49 @@ and exits by itself."
           (incf count))))
     count))
 
+;;; ---------------------------------------------------------------------------
+;;; A screenshot, because a pixel difference needs both sides to have one
+;;; ---------------------------------------------------------------------------
+;;
+;; cl-coppice has no screencopy protocol and no IPC (D14), but the frame the CRTC is
+;; showing is in this process: a VT session's render target *is* the scanout buffer
+;; (D71).  So Print writes it out, and the file is what a person compares against
+;; another compositor's screenshot instead of describing a colour in prose.
+
+(defvar *screenshot-directory* nil
+  "Where screenshots go; NIL means the XDG cache directory under cl-coppice/.
+
+A special rather than an argument because the binding that calls WRITE-SCREENSHOT has
+no arguments to give it, and a test that writes into somebody's cache leaves rubbish
+behind for a person to find later.")
+
+(defun screenshot-directory ()
+  "Where screenshots go, made if it is missing: *SCREENSHOT-DIRECTORY*, or the cache."
+  (let ((directory (or *screenshot-directory*
+                       (merge-pathnames "cl-coppice/" (uiop:xdg-cache-home)))))
+    (ensure-directories-exist directory)
+    directory))
+
+(defun write-screenshot (tinywl)
+  "Write the frame on the screen to a PNG under the cache directory; the path.
+
+The name carries the frame number as well as the time, because two presses in the
+same second would otherwise overwrite one another -- and the second one is usually
+the one that shows the problem."
+  (let ((target (headless:compositor-target tinywl)))
+    (unless target
+      (format t "~&screenshot: nothing has been drawn yet~%")
+      (return-from write-screenshot nil))
+    (let ((path (merge-pathnames
+                 (format nil "screenshot-~D-~D.png"
+                         (get-universal-time) (cf:compositor-frame-count tinywl))
+                 (screenshot-directory))))
+      (cf:write-frame-png tinywl path)
+      (format t "~&screenshot: ~A (~Dx~D)~%"
+              (namestring path) (cf:compositor-device-width tinywl)
+              (cf:compositor-device-height tinywl))
+      path)))
+
 (defun install-keybindings (tinywl)
   "tinywl's bindings: Alt+Esc quits, Alt+Tab opens the switcher, Alt+F1 cycles the
 windows, Alt+Shift+Return starts a terminal.
@@ -441,6 +484,11 @@ make the parity script meaningless."
                      (lambda () (launch tinywl))
                      :modifiers (logior input:+modifier-mod1+ input:+modifier-shift+)
                      :description "terminal")
+  ;; A screenshot with no protocol and no IPC: this compositor *is* the process that
+  ;; holds the pixels, so asking it is a keybinding rather than a socket (D14, D76).
+  (cf:add-keybinding tinywl "Print"
+                     (lambda () (write-screenshot tinywl))
+                     :description "screenshot")
   tinywl)
 
 ;;; ---------------------------------------------------------------------------

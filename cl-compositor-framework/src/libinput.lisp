@@ -89,6 +89,11 @@
 (defconstant +cap-keyboard+ 0)
 (defconstant +cap-pointer+ 1)
 (defconstant +cap-touch+ 2)
+;; A touchpad is the device libinput calls a *gesture* device: pointer plus gestures.  A
+;; mouse does not have it, which is the test the natural-scrolling default below turns on
+;; -- natural scrolling means "the content moves with the fingers", and a wheel has no
+;; fingers.  libinput's enum, not a bit field.
+(defconstant +cap-gesture+ 3)
 
 (defconstant +key-released+ 0)
 (defconstant +key-pressed+ 1)
@@ -474,6 +479,9 @@ and the event that carried this one is destroyed as soon as the handler returns.
     (when (plusp (%device-has-capability device +cap-keyboard+)) (push :keyboard caps))
     (when (plusp (%device-has-capability device +cap-pointer+)) (push :pointer caps))
     (when (plusp (%device-has-capability device +cap-touch+)) (push :touch caps))
+    ;; Recorded because it is the distinction the natural-scrolling default turns on, and
+    ;; a device's capabilities are the only place that answer can be read afterwards.
+    (when (plusp (%device-has-capability device +cap-gesture+)) (push :gesture caps))
     (list :name (if (cffi:null-pointer-p name) "" (cffi:foreign-string-to-lisp name))
           :sysname (if (cffi:null-pointer-p sysname) "" (cffi:foreign-string-to-lisp sysname))
           :vendor (%device-get-id-vendor device)
@@ -481,20 +489,28 @@ and the event that carried this one is destroyed as soon as the handler returns.
           :caps (nreverse caps))))
 
 (defun configure-device (driver device)
-  "Apply the framework's defaults to DEVICE: tap-to-click and natural scrolling.
+  "Apply the framework's defaults to DEVICE: tap-to-click, and natural scrolling on touchpads.
 
-Both are `enabled when the device can', which is libinput's own default for taps
-on touchpads and the opposite of its default for natural scrolling.  The finger count
-is asked first: libinput documents it as the only honest way to know whether a
-device supports tapping at all, and calling the setter on a device that does not is
-a call with no effect rather than an error.
+Taps are `enabled when the device can', which is libinput's own default for touchpads
+and the only sensible one.  Natural scrolling is the opposite call: libinput defaults it
+off, and the framework turns it on **only for devices that have gestures** -- a touchpad,
+where the finger is on the surface and the content moving with it is what people expect.
 
-The device pointer is only valid while the DEVICE_ADDED event that carried it is
-alive, which is why this runs from the event loop and not later."
+A mouse wheel keeps libinput's default, because natural scrolling inverts a wheel's
+direction too: with this enabled on a mouse, rolling the wheel away from you scrolls the
+wrong way against every other compositor on the machine.  That was a bug report -- Emacs
+scrolling backwards under `cl-tinywl` and forwards under Umbriel -- and the fix is to ask
+which device it is rather than to flip the framework's opinion for everybody (D76).
+
+libinput documents the finger count as the only honest way to know whether a device
+supports tapping at all, and calling a setter on a device that does not is a call with no
+effect rather than an error.  The device pointer is only valid while the DEVICE_ADDED
+event that carried it is alive, which is why this runs from the event loop and not later."
   (incf (input-driver-config-applied-count driver))
   (when (plusp (%device-tap-get-finger-count device))
     (%device-tap-set-enabled device +tap-enabled+))
-  (when (plusp (%device-has-natural-scroll device))
+  (when (and (plusp (%device-has-capability device +cap-gesture+))
+             (plusp (%device-has-natural-scroll device)))
     (%device-set-natural-scroll device 1)))
 
 (defun note-device (driver plist)

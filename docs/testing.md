@@ -61,7 +61,7 @@ The scripts go through `wayland.test.runner`, which names the nineteen suites in
 Rove find them from the system. Rove's lookup maps each fasl back to its source, which only
 holds when the fasl is in ASDF's user cache; a build with a different output translation (a
 cold-cache check, a packager) would otherwise run zero suites and report success. The runner
-also fails when a named suite is missing or empty, so "green" always means 520 tests ran.
+also fails when a named suite is missing or empty, so "green" always means 521 tests ran.
 
 `wayland.test.data-device` is the newest suite and the reason it exists is worth a sentence:
 GDK binds `wl_seat` only after it has seen `wl_compositor` **and** `wl_data_device_manager`
@@ -584,7 +584,7 @@ Phase 4's third slice adds the twenty-third:
     `TakeControl`, and the no-op fallback turns that into `ENOSYS`, which is why the clause
     names both.) *The devices*: every `/dev/input/event*` is handed to a libinput path context,
     dispatched, and checked -- each opened device announced exactly once, named by the kernel,
-    given the framework's defaults (tap-to-click, natural scrolling), at least one of them a
+    given the framework's defaults (tap-to-click, and natural scrolling where it has gestures), at least one of them a
     keyboard, and the process's descriptor count identical afterwards. libinput refuses devices
     it has nothing to do with, so "opened 9 of 18 nodes" is the expected shape and each refusal
     is reported rather than counted as a defect. *The chain*: raw events -- what a device would
@@ -747,8 +747,11 @@ Phase 5's first slice adds the twenty-sixth:
     `libwayland-client` — which is printed as the fact D69 states, not as a failure.
     **Measured here on 2026-11-28**: EGL 1.5, `OpenGL ES 3.2 Mesa 26.3.1-arch1.3` on
     `AMD Radeon Graphics (radeonsi, renoir)`, **71 formats**, 10 modifiers each for
-    `XR24` and `AR24`, 12 checks, 0 failed. A machine with no libEGL, no GPU or no
-    usable driver answers **77** and the clause skips: a GPU is what phase 5 adds, and
+    `XR24` and `AR24`, and — since D76 — the driver's ability to take a client's bytes
+    in their own order (`GL_BGRA` through `GL_EXT_texture_format_BGRA8888` or GLES3),
+    without which the renderer refuses to be created: 13 checks, 0 failed.  A machine
+    with no libEGL, no GPU or no usable driver answers **77** and the clause skips: a GPU
+    is what phase 5 adds, and
     the framework requires only the reference renderer — libEGL is loaded on demand,
     which is why `check-loads.sh` still reports the image pure.
 
@@ -767,8 +770,15 @@ Phase 5's second slice adds the twenty-seventh:
     the clip, and the bitmap path — 43,200 bytes), and a buffer repaired by **copying the
     other one** against the same frame painted whole (D74: two buffers, one copy and a
     translucent veil over the copied pixels, 43,200 bytes each).  **Measured here on
-    2026-11-28**: 9 checks, 0 failed, every frame identical.  When a case fails the gate prints the first
-    differing byte, that pixel's two words and the surrounding bytes on both sides, because
+    2026-11-28**: 14 checks, 0 failed, every frame identical.  Every client case first
+    checks that **the client's own red and blue are in the frame** (512 px at 1:1, 2048
+    magnified): until D76 the client was run to completion and the frame drawn afterwards,
+    so all five cases compared a frame with no client in it — 40,000 pixels of black
+    against 40,000 pixels of black — and passed while the GPU was drawing red and blue the
+    wrong way round.  With the client kept alive and that guard in place, restoring the old
+    upload fails all five (`first at byte 0: pixman #xFFFF0000, gl #xFF0000FF`).  When a
+    case fails the gate prints the first differing byte, that pixel's two words and the
+    surrounding bytes on both sides, because
     `differs by one LSB on a blended edge` should be argued from evidence rather than
     granted as a tolerance in advance.  A machine with no usable EGL answers **77** and the
     clause skips, as clause 26 does.  Four unit tests in `wayland.test.render` pin the
@@ -784,7 +794,7 @@ Phase 5's third piece adds the twenty-eighth:
     libdrm dumb buffer — the buffer this stack already flips — is exported as a dma-buf,
     imported as a GL target, drawn through `cf.render`, and the buffer's **own mapping**
     is compared against what the reference renderer puts in an identical buffer.  No
-    master and no mode, so it runs on a machine in use.  Eight checks: two 120x90 dumb
+    master and no mode, so it runs on a machine in use.  Twelve checks: two 120x90 dumb
     buffers exist and are mapped; the buffer exports as a descriptor (`fd 9` here) and
     exporting it twice returns the same descriptor rather than leaking one; the
     descriptor imports as a `gles2-target`; the GPU's frame is the reference frame —
@@ -792,7 +802,10 @@ Phase 5's third piece adds the twenty-eighth:
     buffer's alpha is padding that the CRTC ignores; a pixel the scene painted reads
     back green through the mapping; one imported scanout target **copies into another**
     (the repair D74 is made of, and the orientation check that matters for it); and the
-    copied buffer holds the same frame, **11520 pixels all equal** again.  The y
+    copied buffer holds the same frame, **11520 pixels all equal** again; and a **readback**
+    of the imported target is the mapping row for row (43,200 bytes equal, the fourth byte
+    masked), which is what makes a screenshot of a scanout session show the frame the right
+    way up (D76).  The y
     orientation this found is D71's point 3: a dma-buf target is read by the CRTC, not by
     a readback, so it is the other way up from a target the renderer reads itself.  A
     machine with no card or no usable EGL answers **77** and the clause skips.

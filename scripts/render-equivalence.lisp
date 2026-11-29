@@ -71,21 +71,38 @@
     (loop until (> (get-internal-real-time) deadline)
           do (wayland.server:run-once display :timeout 0.01))))
 
-(defun run-client (&rest arguments)
-  "Run the scale client to completion inside the current compositor."
-  (let* ((process (sb-ext:run-program *client* arguments :wait nil :output t :error t))
-         (status nil)
-         (deadline (+ (get-internal-real-time) (* 30 internal-time-units-per-second))))
+(defun wait-for-mapped-surface (&key (seconds 20))
+  "Pump until a client's buffer is committed and mapped, or give up.  Returns true.
+
+The frame has to be rendered *while the client is on screen*.  The first version of this
+gate ran the client to completion and then rendered, so every one of the five client
+cases compared a frame with no client in it -- 40,000 pixels of background against
+40,000 pixels of background -- and passed for four slices while the GPU drew red and
+blue the wrong way round (D76)."
+  (let ((deadline (+ (get-internal-real-time)
+                     (* seconds internal-time-units-per-second)))
+        (display (cf:compositor-display *compositor*)))
+    (loop
+      (when (some (lambda (surface)
+                    (and (wayland.server:surface-mapped-p surface)
+                         (wayland.server:surface-current-buffer surface)))
+                  (cf:compositor-surfaces *compositor*))
+        (return t))
+      (when (> (get-internal-real-time) deadline)
+        (return nil))
+      (wayland.server:run-once display :timeout 0.01))))
+
+(defun finish-client (process &key (status nil))
+  "Let PROCESS exit after the frame it was waiting for, then insist that it did."
+  (let ((deadline (+ (get-internal-real-time)
+                     (* 10 internal-time-units-per-second))))
     (loop
       (unless (sb-ext:process-alive-p process)
-        (setf status (sb-ext:process-exit-code process))
-        (return))
+        (return (or status (sb-ext:process-exit-code process))))
       (when (> (get-internal-real-time) deadline)
         (sb-ext:process-kill process 15)
-        (return))
-      (wayland.server:run-once (cf:compositor-display *compositor*) :timeout 0.01))
-    (pump-for 0.2)
-    (and status (zerop status))))
+        (return nil))
+      (wayland.server:run-once (cf:compositor-display *compositor*) :timeout 0.01))))
 
 (defun frame-from (renderer width height body &key (scale 1))
   "Run BODY against a compositor with RENDERER, and return the frame's pixels."
@@ -94,6 +111,30 @@
     (cf:invalidate-output *compositor*)
     (cf:render-frame *compositor*)
     (cf:frame-octets *compositor*)))
+
+(defun client-frame-from (renderer width height arguments &key (scale 1))
+  "The frame RENDERER draws while the scale client's buffer is on screen.
+
+The client is left running until the frame is drawn: it commits one buffer and waits for
+its frame callback, which the render sends, and only then exits -- so the pixels this
+returns are the client's, and a case that quietly photographed an empty screen cannot
+pass as a comparison."
+  (with-compositor (renderer width height :scale scale)
+    (setf (cf:compositor-cursor-visible-p *compositor*) nil)
+    (let ((process (sb-ext:run-program *client* arguments :wait nil :output t :error t)))
+      (unwind-protect
+           (progn
+             (unless (wait-for-mapped-surface)
+               (error "the scale client never mapped a surface"))
+             (cf:invalidate-output *compositor*)
+             (cf:render-frame *compositor*)
+             (let ((octets (cf:frame-octets *compositor*))
+                   (status (finish-client process)))
+               (unless (and status (zerop status))
+                 (error "the scale client did not present a frame (exit ~A)" status))
+               octets))
+        (when (sb-ext:process-alive-p process)
+          (sb-ext:process-kill process 15))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Comparing two frames
@@ -123,29 +164,49 @@
             (subseq a (max 0 (- pixel-start 4)) (min (length a) (+ pixel-start 16)))
             (subseq b (max 0 (- pixel-start 4)) (min (length b) (+ pixel-start 16))))))
 
+(defun compare-frames (name reference gpu)
+  "Compare two frames of the same size, byte for byte."
+  (let ((index (first-difference reference gpu)))
+    (record-check (and (null index) (= (length reference) (length gpu)))
+                  (format nil "~A: the GPU's frame equals pixman's" name)
+                  (if index
+                      (describe-difference reference gpu index)
+                      (format nil "~D bytes, all equal" (length reference))))))
+
 (defun compare (name width height body &key (scale 1))
   "Draw the same thing on both renderers and compare the frames, byte for byte."
-  (let* ((reference (frame-from nil width height body :scale scale))
-         (gpu (frame-from *gl* width height body :scale scale))
-         (index (first-difference reference gpu)))
-    (record-check (and (null index) (= (length reference) (length gpu)))
-            (format nil "~A: the GPU's frame equals pixman's" name)
-            (if index
-                (describe-difference reference gpu index)
-                (format nil "~D bytes, all equal" (length reference))))))
+  (compare-frames name
+                  (frame-from nil width height body :scale scale)
+                  (frame-from *gl* width height body :scale scale)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; The cases
 ;;; ---------------------------------------------------------------------------
 
+(defun count-word (octets word)
+  "How many pixels of OCTETS hold WORD (a premultiplied 0xAARRGGBB)."
+  (loop for index below (length octets) by 4
+        count (= word (logior (aref octets index)
+                              (ash (aref octets (1+ index)) 8)
+                              (ash (aref octets (+ index 2)) 16)
+                              (ash (aref octets (+ index 3)) 24)))))
+
 (defun client-case (name width height &key (scale 1) arguments)
-  "The scale client's buffer, drawn by both renderers, compared."
-  (compare name width height
-           (lambda ()
-             (setf (cf:compositor-cursor-visible-p *compositor*) nil)
-             (unless (apply #'run-client arguments)
-               (error "the scale client did not present a frame")))
-           :scale scale))
+  "The scale client's buffer, drawn by both renderers, compared -- and shown to be there.
+
+The client's own quadrants are red and blue, so a frame that contains neither is a frame
+without the client in it, and a comparison of two such frames proves nothing.  That is
+checked first, every time, because it is exactly how this gate passed while the colours
+were wrong (D76)."
+  (let ((reference (client-frame-from nil width height arguments :scale scale)))
+    (record-check (and (plusp (count-word reference #xFFFF0000))
+                       (plusp (count-word reference #xFF0000FF)))
+                  (format nil "~A: the client's red and blue are in the frame" name)
+                  (format nil "red ~D px, blue ~D px"
+                          (count-word reference #xFFFF0000)
+                          (count-word reference #xFF0000FF)))
+    (compare-frames name reference
+                    (client-frame-from *gl* width height arguments :scale scale))))
 
 (defun the-client-cases ()
   (format t "~%1. a client buffer at 1:1 (texture upload, premultiplied blending)~%")

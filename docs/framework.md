@@ -610,8 +610,11 @@ focus stack, cursor shapes and touch are still ahead.*
   (there is no device to suppress it from). The framework's defaults are Alt+Esc (stop the loop),
   Alt+Tab (cycle the focus stack) and Alt+F1 (the bottom window in draw order to the top, and
   focus it); the default Alt+Tab deliberately keeps the invisible cycle, because an overlay is a
-  compositor's statement about its own screen (D51). cl-tinywl binds five: Alt+Esc, Alt+Tab
-  (`start-switcher`), Alt+Shift+Tab (`start-switcher :step -1`), Alt+F1 and Alt+Shift+Return.
+  compositor's statement about its own screen (D51). cl-tinywl binds six: Alt+Esc, Alt+Tab
+  (`start-switcher`), Alt+Shift+Tab (`start-switcher :step -1`), Alt+F1, Alt+Shift+Return, and
+  bare **Print**, which writes the frame to a PNG under `$XDG_CACHE_HOME/cl-coppice/` (D76) --
+  a screenshot without a screencopy protocol, because the frame the CRTC is showing is in this
+  process's own memory, and comparing two compositors' pixels needs both sides to have a file.
 - **Capabilities** are recomputed from actual devices and re-advertised on change. Today the
   headless backend advertises `pointer|keyboard`; touch is not advertised and `get_touch` is
   refused with `missing_capability`, which is what the protocol asks for.

@@ -80,6 +80,16 @@
              (check (search "OpenGL ES" (cf.render.gles2:gles2-renderer-gl-version renderer))
                     "the context is GLES, not desktop GL"
                     (cf.render.gles2:gles2-renderer-gl-version renderer))
+             ;; A client's pixel is a little-endian 0xAARRGGBB word, so its first byte
+             ;; in memory is blue.  Without a way to upload it as BGRA every frame would
+             ;; reach the screen with red and blue exchanged -- the renderer refuses to
+             ;; be created without it, so this check is also the answer to "could it be
+             ;; created at all" (D76).
+             (check (cf.render.gles2:renderer-bgra-p renderer)
+                    "the driver takes a client's pixel order (GL_BGRA, or GLES3)"
+                    (if (cf.render.gles2:renderer-bgra-p renderer)
+                        "GL_EXT_texture_format_BGRA8888 or a GLES3 context"
+                        "neither: the GPU renderer would swap red and blue"))
              (check (cf.render.gles2:gles2-renderer-dmabuf-import-p renderer)
                     "EGL_EXT_image_dma_buf_import is offered")
              (check (cf.render.gles2:gles2-renderer-dmabuf-import-modifiers-p renderer)

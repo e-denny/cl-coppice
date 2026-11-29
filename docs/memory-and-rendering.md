@@ -207,8 +207,12 @@ Semantics:
   is why golden-image tests compare against it rather than against a checked-in PNG.
 - **Two implementations, one picture** (D70).  `cf.render.pixman` reads a buffer in place;
   `cf.render.gles2` uploads it as a texture into a framebuffer object and draws a quad
-  through the same transform matrix.  What differs is where the y axis points (GL is
-  bottom-up), what a readback returns (rows bottom-up, bytes R,G,B,A), and that a clip
+  through the same transform matrix.  The upload is `GL_BGRA`, because that is what a
+  client's pixel already is: a wl_shm pixel is a little-endian `0xAARRGGBB` word, so its
+  first byte in memory is blue, and uploading it as `GL_RGBA` puts blue in the red channel
+  (D76 — the screen had red and blue exchanged for four slices, and the gate that was
+  meant to catch it was comparing empty frames).  What differs is where the y axis points
+  (GL is bottom-up), what a readback returns (rows bottom-up, bytes R,G,B,A), and that a clip
   region becomes one scissor rectangle per rectangle rather than one pixman clip.  Each of
   those is a place a mirror image ships silently, so each is a test, and the frames are
   compared byte for byte: `scripts/render-equivalence.sh` (gate clause 27) draws a client's
