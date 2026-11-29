@@ -101,6 +101,12 @@
    ;; frames at all, and `sequence - flips' in the statistics line is the same signal a
    ;; page-flip stall makes.
    (lost-frames :initform 0 :accessor vt-output-lost-frames)
+   ;; Disables where the seat had already closed the card's descriptor, so the
+   ;; teardown had nothing left to put back (D90).  On this hardware it should equal
+   ;; DISABLES: the seat closes the devices before the hook runs (D86).  A counter
+   ;; rather than a log line for the same reason the two above are one -- the walk's
+   ;; question is whether the EBADF path was the ordinary path or the rare one.
+   (seat-closed :initform 0 :accessor vt-output-seat-closed-count)
    ;; The machine's two clocks as they were at the last iteration, so a gap between
    ;; them -- the time the machine was suspended -- can be noticed at all (D63).
    (last-boottime :initform nil :accessor vt-output-last-boottime)
@@ -357,7 +363,13 @@ two are one function and why the device is closed even if the restore signalled.
       (forget-vt-frame-history output)
       (unwind-protect
            (when scanout
-             (drm:drm-close-scanout scanout))
+             (drm:drm-close-scanout scanout)
+             ;; The seat closes the devices it handed out before this hook runs, so
+             ;; the card's descriptor is usually already gone when the teardown
+             ;; starts (D86).  Counted, because "the teardown had nothing to do" is
+             ;; the healthy answer on this path and a walk log should say so (D90).
+             (when (drm:drm-scanout-descriptor-closed scanout)
+               (incf (vt-output-seat-closed-count output))))
         (close-vt-device output))))
   (values))
 

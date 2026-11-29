@@ -777,6 +777,21 @@ others, and a half event must not be parsed as a whole one."))
   (let ((fd (drm-device-fd device)))
     (and fd (not (minusp fd)))))
 
+(defgeneric drm-descriptor-open-p (device)
+  (:documentation
+   "Whether DEVICE's descriptor is still a descriptor this process can use.
+
+Not the same question as DRM-DEVICE-OPEN-P, which is this object's own bookkeeping.
+The seat closes a device's descriptor itself at a VT switch, before this compositor's
+disable hook runs (D86), and nothing tells the DRM object: it still holds the number.
+A teardown that asks the bookkeeping takes a closed number to the kernel and gets EBADF
+back; one that asks the descriptor learns the truth.  A generic function because it is
+a kernel fact and a recording device has to be able to answer it (D85)."))
+
+(defmethod drm-descriptor-open-p ((device drm-device))
+  (let ((fd (drm-device-fd device)))
+    (and (integerp fd) (not (minusp fd)) (ffi:fd-open-p fd))))
+
 (defun close-drm-device (device)
   "Close DEVICE's descriptor.  Idempotent, like every Close in this project."
   (when (drm-device-open-p device)
@@ -2104,6 +2119,11 @@ assignment (the rest of the masks, and what happens when nothing is idle) is pha
    ;; Refusals collected while closing a scanout whose card was gone: everything the
    ;; teardown could not do, kept rather than signalled (D84).
    (release-refusals :initform nil :accessor drm-scanout-release-refusals)
+   ;; The teardown found the descriptor gone before it could ask the card anything:
+   ;; the seat closed it at a VT switch (D86), so there is nothing left to put back
+   ;; and nothing to fail about.  T means "this teardown did no ioctl at all", which
+   ;; is a fact about the screen and the answer to "was the descriptor closed twice".
+   (descriptor-closed :initform nil :accessor drm-scanout-descriptor-closed)
    (last-event :initform nil :accessor drm-scanout-last-event)
    (open-p :initform t :accessor drm-scanout-open-p))
   (:documentation
@@ -2509,20 +2529,42 @@ Idempotent: a second call does nothing."
     (setf (drm-scanout-open-p scanout) nil)
     (let ((device (drm-scanout-device scanout))
           (failures '()))
+      ;; D90: the seat closes the devices it handed out before it runs this
+      ;; compositor's disable hook (D86), so at a VT switch the descriptor this
+      ;; scanout holds may already be closed.  Asking the descriptor once is what
+      ;; turns a teardown that would answer EBADF four times into one that knows
+      ;; there is nothing to put back: the kernel freed what the descriptor held
+      ;; when it closed, and the screen belongs to the console now.
+      (unless (drm-descriptor-open-p device)
+        ;; Nothing to put back and no ioctl that could say so: the kernel freed what
+        ;; the descriptor held when the seat closed it, and master went with it.  The
+        ;; bookkeeping is corrected here because the teardown is the last thing that
+        ;; knows this scanout existed; the descriptor itself is CLOSE-VT-DEVICE's to
+        ;; drop, by hand, and it does (D86).
+        (setf (drm-scanout-descriptor-closed scanout) t
+              (drm-scanout-master-p scanout) nil
+              (drm-device-master-p device) nil))
       (flet ((attempt (thunk)
-               (handler-case (funcall thunk)
-                 (error (condition)
-                   ;; A refusal that means "this descriptor is not the master any more'
-                   ;; is a VT switch having taken the card back, and there is nothing
-                   ;; this teardown could put back: the screen is already somebody
-                   ;; else's, and the console programs it for itself.  Recorded, not
-                   ;; signalled -- and recorded rather than skipped, because a restore
-                   ;; that did not happen is a fact about the screen (D84).
-                   (if (and (drm-scanout-master-p scanout)
-                            (null (drm-scanout-master-loss scanout))
-                            (drm-error-not-master-p condition))
-                       (setf (drm-scanout-master-loss scanout) condition)
-                       (push condition failures))))))
+               (unless (drm-scanout-descriptor-closed scanout)
+                 (handler-case (funcall thunk)
+                   (error (condition)
+                     ;; A refusal that means "this descriptor is not the master any
+                     ;; more' is a VT switch having taken the card back, and there is
+                     ;; nothing this teardown could put back: the screen is already
+                     ;; somebody else's, and the console programs it for itself.
+                     ;; Recorded, not signalled -- and recorded rather than skipped,
+                     ;; because a restore that did not happen is a fact about the
+                     ;; screen (D84).
+                     (cond
+                       ((and (drm-scanout-master-p scanout)
+                             (null (drm-scanout-master-loss scanout))
+                             (drm-error-not-master-p condition))
+                        (setf (drm-scanout-master-loss scanout) condition))
+                       ;; A descriptor that went away between the question above and
+                       ;; this call is the same fact arriving late (D90).
+                       ((eql (drm-error-errno condition) ffi:+ebadf+)
+                        (setf (drm-scanout-descriptor-closed scanout) t))
+                       (t (push condition failures))))))))
         ;; Attempted even when the scanout is not master: if the CRTC was
         ;; programmed, the state has to go back, and a refusal is reported rather
         ;; than skipped.  Master itself is dropped only when it was taken.
@@ -2532,9 +2574,11 @@ Idempotent: a second call does nothing."
                                        :connector-ids
                                        (drm-scanout-saved-connectors scanout))))
           ;; Recorded here, before the master bit is dropped and before any console can
-          ;; take the screen back: this is what *our* restore left (D83).
-          (setf (drm-scanout-restored-state scanout)
-                (ignore-errors (drm-crtc-state device (drm-scanout-crtc-id scanout)))))
+          ;; take the screen back: this is what *our* restore left (D83).  There is
+          ;; nothing to read when the descriptor was already closed (D90).
+          (unless (drm-scanout-descriptor-closed scanout)
+            (setf (drm-scanout-restored-state scanout)
+                  (ignore-errors (drm-crtc-state device (drm-scanout-crtc-id scanout))))))
         ;; The cursor buffer before the frames it is composited over: it is the
         ;; newest resource and the one a plane may still be showing (D83).
         (when (drm-scanout-cursor-buffer scanout)

@@ -645,6 +645,7 @@ project keeps rather than works around.")
    #:open-drm-device-from-fd
    #:close-drm-device
    #:drm-device-open-p
+   #:drm-descriptor-open-p
    #:drm-device-path
    #:drm-device-fd
    #:drm-device-driver-name
@@ -795,6 +796,7 @@ project keeps rather than works around.")
    #:drm-scanout-frames
    #:drm-scanout-master-p
    #:drm-scanout-restored-state
+   #:drm-scanout-descriptor-closed
    #:drm-scanout-master-loss
    #:drm-scanout-release-refusals
    #:drm-scanout-last-event
@@ -1219,6 +1221,7 @@ the compositor's (D58's DRM-SCANOUT-RENDER is what draws into the buffer).")
    #:vt-output-hotplug-count
    #:vt-output-cursor-errors
    #:vt-output-lost-frames
+   #:vt-output-seat-closed-count
    #:vt-output-present
    ;; hotplug, as a question rather than an event (D62)
    #:pump-vt-hotplug

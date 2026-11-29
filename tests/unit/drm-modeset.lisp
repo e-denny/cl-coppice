@@ -111,6 +111,15 @@ name one of them: an id that is not there is memory a dead process freed (D83)."
    (property-reads :initform 0 :accessor recording-property-reads)
    (fail-add-on :initarg :fail-add-on :initform nil :accessor recording-fail-add-on)
    (program-error :initarg :program-error :initform nil :accessor recording-program-error)
+   ;; The errno a refused programming call carries: EACCES is a card that is not ours
+   ;; any more, EBADF is a descriptor the seat already closed (D86, D90).
+   (program-error-errno :initarg :program-error-errno :initform 13
+                        :accessor recording-program-error-errno)
+   ;; Whether the descriptor is still open.  The seat closes the devices it handed
+   ;; out before the compositor's disable hook runs, so a teardown at a VT switch
+   ;; starts against a closed descriptor and nothing tells the DRM object (D90).
+   (descriptor-open :initarg :descriptor-open :initform t
+                    :accessor recording-descriptor-open)
    (add-count :initform 0 :accessor recording-add-count)
    (framebuffer :initform 0 :accessor recording-framebuffer)
    (handle :initform 0 :accessor recording-handle))
@@ -135,6 +144,9 @@ the recorded ones."
 (defun recorded (device)
   "The calls DEVICE recorded, oldest first."
   (reverse (recording-calls device)))
+
+(defmethod drm:drm-descriptor-open-p ((device recording-screen-device))
+  (recording-descriptor-open device))
 
 (defmethod drm:drm-query-master ((device recording-screen-device))
   (recording-master device))
@@ -169,7 +181,8 @@ the recorded ones."
               (and mode (drm:drm-mode-name mode)))
         (recording-calls device))
   (when (recording-program-error device)
-    (error 'drm:drm-error :operation :program-crtc :errno ffi:+eacces+
+    (error 'drm:drm-error :operation :program-crtc
+                          :errno (recording-program-error-errno device)
                           :path (drm:drm-device-path device)))
   (values))
 
@@ -2078,6 +2091,70 @@ check that a frame drawn into one buffer was not flipped over another."
     (ok (typep (drm:drm-scanout-master-loss scanout) 'drm:drm-error)
         "and what took the card is recorded on the scanout, as evidence")
     (ok (not (drm:drm-device-master-p device)) "master is still given up")))
+
+(deftest a-teardown-whose-descriptor-the-seat-closed-does-nothing-at-all
+  ;; D86 put the close(2) in the seat's disable path, and NULL-SEAT-DISABLED runs that
+  ;; path *before* this compositor's disable hook -- so at a VT switch the scanout is
+  ;; torn down against a descriptor that is already closed, and every ioctl it would
+  ;; make answers EBADF, which D84's not-master tolerance does not cover.  D90 asks the
+  ;; descriptor first: nothing left to put back, nothing to fail about.
+  (let* ((device (new-screen-device))
+         (scanout (drm:drm-open-scanout device)))
+    (ok (drm:drm-scanout-master-p scanout) "the scanout took the card")
+    (let ((programs (length (find-calls device :set-crtc)))
+          (dumbs (length (find-calls device :destroy-dumb))))
+      (setf (recording-descriptor-open device) nil)  ; the seat, before the hook
+      (drm:drm-close-scanout scanout)                ; must not signal
+      (ok (drm:drm-scanout-descriptor-closed scanout)
+          "the teardown recorded that the descriptor was already gone")
+      (ok (= programs (length (find-calls device :set-crtc)))
+          "and did not try to restore a screen through a closed descriptor")
+      (ok (= dumbs (length (find-calls device :destroy-dumb)))
+          "nor to destroy buffers with it")
+      (ok (null (drm:drm-scanout-release-refusals scanout))
+          "nothing was refused, because nothing was asked")
+      (ok (not (drm:drm-scanout-master-p scanout))
+          "the scanout no longer claims a card it cannot address")
+      (ok (not (drm:drm-device-master-p device))
+          "and neither does the device"))))
+
+(deftest a-disable-that-finds-the-descriptor-closed-is-counted
+  ;; The ordinary path at a VT switch, end to end: D86's close(2) runs before the
+  ;; hook, so the output's own teardown meets a closed descriptor every time (D90).
+  ;; A walk log whose SEATCLOSED trails its SWITCHES is a walk where that was not so,
+  ;; which is worth knowing before the frame numbers are read.
+  (let* ((session (make-seat))
+         (output (vt:open-vt-output session :path "/dev/dri/card0"))
+         (device (vt:vt-output-device output)))
+    (unwind-protect
+         (progn
+           (setf (recording-descriptor-open device) nil)   ; the seat, at the switch
+           (vt:disable-vt-output output)                   ; must not signal
+           (ok (= 1 (vt:vt-output-seat-closed-count output))
+               "the teardown that found its descriptor closed is counted")
+           (ok (= 1 (vt:vt-output-disable-count output))
+               "and it is still a disable, counted like any other")
+           (ok (null (vt:vt-output-scanout output))
+               "the screen is given back all the same"))
+      (vt:close-vt-output output))))
+
+(deftest a-descriptor-that-vanishes-mid-teardown-is-recorded-not-signalled
+  ;; The same fact arriving late: the descriptor was still open when the teardown
+  ;; asked, and closed by the seat before the restore reached the kernel.  One EBADF
+  ;; is not a reason to abandon a screen that still has a CRTC to put back, and it is
+  ;; not a failure either -- it is the switch, seen through a second window (D90).
+  (let* ((device (new-screen-device))
+         (scanout (drm:drm-open-scanout device)))
+    (ok (drm:drm-scanout-master-p scanout) "the scanout took the card")
+    (setf (recording-program-error device) t
+          (recording-program-error-errno device) ffi:+ebadf+)
+    (drm:drm-close-scanout scanout)                  ; must not signal
+    (ok (drm:drm-scanout-descriptor-closed scanout)
+        "EBADF is the descriptor being gone, recorded on the scanout")
+    (ok (null (drm:drm-scanout-master-loss scanout))
+        "and it is not confused with a card another master took (D84)")
+    (ok (null (drm:drm-scanout-release-refusals scanout))
+        "nothing was refused in a way this teardown could not explain")))
 
 (deftest a-restore-refused-on-a-card-this-session-never-held-is-still-reported
   ;; D55's rule stands: master is best effort (wlroots carries on), so a restore
