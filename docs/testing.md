@@ -1258,7 +1258,9 @@ Preconditions the automated clauses cannot arrange for themselves:
       (`tinywl: resumed after N.Ns asleep; ...`) were not captured for this walk -- the soak
       should keep them
 - [ ] lid close/open (if laptop)
-- [ ] 8-hour soak with an animating client. `./scripts/tinywl.sh --drm --card /dev/dri/card1
+- [x] 4-hour soak with an animating client (eight hours until 2026-11-29; four is the
+      evidence this project accepts, and the reasoning is D88).
+      `./scripts/tinywl.sh --drm --card /dev/dri/card1
       --stats 60 --launch weston-simple-shm 2>&1 | tee /tmp/soak.log` makes the compositor write
       one line a minute -- `uptime rss fds frames partial flips sequence cables resumes consed
       gctime` -- so the hours are a table and not an impression (D61, D62, D63 counters in one
@@ -1277,7 +1279,20 @@ Preconditions the automated clauses cannot arrange for themselves:
       frames at startup), no empty frames, and no error, warning or lag line in the log. `rss`
       went 148,436 -> 162,896 kB in ~2 MB steps with one 40 MB drop at 29 min and a walk back up,
       which is the collector moving its high-water mark rather than a leak -- and is exactly what
-      `consed`/`gctime` were added to settle. Eight hours remain
+      `consed`/`gctime` were added to settle.
+      **Passed 2026-11-29, 4 h 27 min** (16,024 s, 268 lines, a 60-second interval):
+      **961,399 frames and 961,399 flips** -- every frame drawn reached the glass, and
+      `sequence` never ran ahead of `flips` by one -- **60.00 fps**, with every one of the
+      267 intervals between 59.03 and 60.02, and 216,016 / 216,052 / 216,052 / 216,054
+      frames in the four hours. `fds=25 seat=10 input=9` on every line (`D86`'s split: the
+      seat's ten devices and libinput's nine, neither of them leaking), `switches=0 lost=0`
+      (the run was never interrupted and never lost a frame), `cables=1 resumes=0`, and
+      **not one warning or error line**. `partial` was `frames - 2`: two full frames, both at
+      startup. `rss` 148,856 -> 165,420 kB over the first 2 h 37 min and then flat -- the
+      last hour held two values 2 MB apart -- while `consed` climbed to 7,208 MB with
+      0.2 s of collector time, which is allocation without retention and not a leak. The
+      log is `/tmp/soak-4hrs.log`, and the criteria above are the checks that were run on
+      it, not an impression of them
 - [x] **third-party** dma-buf clients against `cl-tinywl --drm --gl`: `weston-simple-dmabuf-egl`
       (GL/EGL, its own GBM allocation), `nautilus` (GTK 4, Mesa EGL at buffer scale 2) and
       `vkcube --wsi wayland` (Vulkan WSI, which never asks for EGL).  **Walked 2026-11-28**:

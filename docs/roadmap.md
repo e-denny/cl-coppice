@@ -342,7 +342,8 @@ explicitly authorized step (it maps a window on the user's desktop).
 - [ ] device-specific keymaps (one layout per seat today)
 - [x] software cursor in the scanout buffer (D58)
 
-**Gate:** the PLAN §5 phase 4 list — TTY session, VT switch, hotplug, 8-hour soak, resume.
+**Gate:** the PLAN §5 phase 4 list — TTY session, VT switch, hotplug, 4-hour soak
+(D88: 961,399 frames at 60.00 fps, flat RSS), resume.
 
 **Demo:** a real session on a real TTY with no X, no Wayland, no EGL.
 

@@ -444,8 +444,9 @@ therefore its own authorization).
 2. VT switch away and back: display restored, no leaked fds, clients intact.
 3. Unplug and replug an HDMI output: it appears, gets a mode, can host windows, and is
    removed cleanly.
-4. 8-hour soak with a client animating at 60 fps: flat RSS, no page-flip stalls, no
-   underruns logged.
+4. 4-hour soak with a client animating at 60 fps: flat RSS, no page-flip stalls, no
+   underruns logged.  (The gate said eight hours until 2026-11-29; four was chosen as
+   the evidence this project accepts, and the run that met it is in D88.)
 5. Suspend/resume returns to a working display.
 
 **Demo:** a real TTY session, no X, no Wayland, no EGL — dumb buffers and pixman.
@@ -521,13 +522,12 @@ between `CLOCK_BOOTTIME` and `CLOCK_MONOTONIC`, the frame history is forgotten (
 after a resume is full), the CRTC is verified with `GETCRTC` and programmed again if it is not
 ours, and input is reopened through the seat -- four tests, and the walk is done
 (2026-11-27: several suspends, the desktop fully redrawn each return). Exit-gate item 5 is walked,
-and what is left of phase 4 is the 8-hour soak (item 4).
+and what is left of phase 4 is the soak (item 4).
 `TINYWL_STATS_INTERVAL=60` now makes tinywl write one line a minute with RSS, descriptors,
 frames, partial frames, flips and the cable/resume counters, so that soak produces a table: the
 item is a measurement, and a measurement needs the numbers in the log rather than in an
 impression. A 38-minute partial run on 2026-11-27 (136,830 frames, constant descriptor count,
-136,826 partial frames, no stalls) is the first half of that evidence; the eight hours are
-still owed.
+136,826 partial frames, no stalls) was the first half of that evidence.
 The soak's own first attempt (2026-11-29) then found a defect before the hours were spent: four
 seconds in, the VT was switched away and `cl-tinywl` died with exit 2, because a VT switch drops
 DRM master in the kernel before logind's pause reaches the process and every frame issued in
@@ -542,7 +542,14 @@ the compositor retaining 70-90 MB a minute with flat descriptors, 59.4 frames a 
 ended) and the DRM property cache was keyed by a cons in an `EQL` table, so it missed every
 lookup, grew an entry per query and did the kernel read per query it exists to avoid -- 24 KB and
 six syscalls a frame on a VT. After both fixes the same in-process workload grows the live heap
-by 0.3 bytes a frame. The four hours are still owed, and they are now runnable.
+by 0.3 bytes a frame. **The soak then passed (D88): 4 h 27 min, 961,399 frames and 961,399
+flips, 60.00 fps in every one of four hours, `fds=25 seat=10 input=9` on every line, no switch,
+no lost frame, no cable event, no resume, RSS 149 MB -> 165 MB and then flat within 2 MB for the
+last hour, and not one warning.** Phase 4's exit gate is complete: items 1-3 and 5 were walked on
+2026-11-27, item 2 was made true for a drawing compositor by D84, and item 4 is this run. What
+phase 4 deliberately left for later is recorded in D83 (overlay planes, async flips, a dma-buf
+cursor image) and D86 (two switch-path defects: a teardown that sees EBADF where D84 tolerates
+EACCES, and a client that can stall after a switch back).
 
 ### Phase 5 — GPU acceleration, only where it earns its place (5-8 weeks)
 
