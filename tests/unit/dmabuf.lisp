@@ -41,6 +41,14 @@
   ()
   (:documentation "A renderer with no import path at all -- the pixman situation."))
 
+(defclass importing-renderer (test-renderer)
+  ()
+  (:documentation "A renderer whose import succeeds and takes nothing away."))
+
+(defmethod render:dmabuf-buffer-import ((renderer importing-renderer) buffer)
+  (declare (ignore renderer))
+  (list :fake-import buffer))
+
 (defun make-buffer (&key (width 64) (height 48) (fourcc #x34325258)
                          (planes '((0 . nil))) (opaque-p t))
   "A dmabuf-buffer resource that was never imported."
@@ -129,6 +137,32 @@
       "the default answer is no")
   (ok (null (dmabuf:add-dmabuf-global nil (make-instance 'lame-renderer)))
       "so there is no global to register (D72's first rule)"))
+
+(deftest a-buffer-that-was-imported-keeps-the-descriptor-a-plane-needs
+  ;; D119: closing the descriptor once EGL had imported it left the scanout path with
+  ;; `drmPrimeFDToHandle: Bad file descriptor', which ended the session the first time a
+  ;; dma-buf client covered the output.  The descriptors belong to the buffer.
+  (let* ((path "/dev/null")
+         (fd (sb-posix:open path (logior sb-posix:o-rdonly)))
+         (dmabuf (make-instance 'dmabuf:dmabuf :client nil :id 9 :interface nil))
+         (params (make-instance 'dmabuf:buffer-params :client nil :id 10 :interface nil))
+         (plane (render:make-dmabuf-plane fd 0 256 0))
+         (buffer (make-buffer :planes '((0 . nil)))))
+    (unwind-protect
+         (progn
+           (setf (dmabuf::dmabuf-renderer dmabuf) (make-instance 'importing-renderer)
+                 (dmabuf::buffer-params-owner params) dmabuf
+                 (render:dmabuf-buffer-planes buffer) (list plane))
+           (ok (dmabuf::import-buffer params buffer) "the renderer imported the buffer")
+           (ok (= fd (render:dmabuf-plane-fd plane))
+               "and the descriptor the plane will import is still open")
+           (ok (handler-case (progn (sb-posix:fstat fd) t)
+                 (error () nil))
+               "genuinely open, not just a number")
+           (dmabuf::destroy-dmabuf-buffer buffer)
+           (ok (minusp (render:dmabuf-plane-fd plane))
+               "the buffer closes it at its death, and only then"))
+      (ignore-errors (sb-posix:close fd)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Drawability

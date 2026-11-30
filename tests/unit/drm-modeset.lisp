@@ -1181,7 +1181,11 @@ always pads, so a target built from width x 4 would shear (D58)."))
     path))
 
 (defmacro with-vt-frames ((output compositor &key (width 200) (height 150)
-                                          (background #xFF000000))
+                                          (background #xFF000000)
+                                          ;; A form quoted once more than it looks: a
+                                          ;; macro's &key default is *evaluated*, so this
+                                          ;; yields the form (quote CLASS) either way.
+                                          (device-class ''pixel-screen-device))
                           &body body)
   "A seat-enabled VT output on padded real memory, and a compositor wired to it.
 
@@ -1193,7 +1197,7 @@ descriptor back."
     `(let ((,directory (make-frame-directory))
            (srv:*log-level* :warn))
        (unwind-protect
-            (let* ((,session (make-seat :card-class 'pixel-screen-device))
+            (let* ((,session (make-seat :card-class ,device-class))
                    (,output (vt:open-vt-output ,session :path "/dev/dri/card0"))
                    (,compositor (cf:make-headless-compositor
                                  :width ,width :height ,height
@@ -2467,6 +2471,40 @@ plane is drawing (D83), which is the state a fullscreen client leaves the deskto
         (setf (cf.scene:scene-cursor-drawn-elsewhere-p scene) nil)
         (ok (null (funcall candidate))
             "and a pointer the scene has to paint is a reason to composite")))))
+
+(defclass refusing-import-screen-device (pixel-screen-device)
+  ()
+  (:documentation "A card that will not name a client's memory, and says so."))
+
+(defmethod drm:drm-import-dmabuf ((device refusing-import-screen-device) descriptor)
+  (declare (ignore descriptor))
+  (error 'drm:drm-error :operation :import-dmabuf :errno ffi:+ebadf+
+                        :path (drm:drm-device-path device)))
+
+(deftest a-plane-that-refuses-the-import-composites-instead-of-dying
+  ;; D119: the first covering dma-buf client ended the session with
+  ;; `drmPrimeFDToHandle: Bad file descriptor' raised out of the presenter.  A card that
+  ;; will not name a client's memory is a composited frame and one logged reason.
+  (with-vt-frames (output compositor :width 200 :height 150
+                                   :device-class 'refusing-import-screen-device)
+    (let* ((scene (direct-scanout-scene output compositor))
+           (surface (dmabuf-client-surface compositor 200 150))
+           (log (make-string-output-stream))
+           (srv:*log-level* :info)
+           (srv:*log-stream* log))
+      (declare (ignore surface scene))
+      (multiple-value-bind (event direct-p)
+          (vt:vt-output-present-frame output compositor)
+        (declare (ignore event))
+        (ok (not direct-p) "the frame composited rather than ending the session"))
+      (ok (eq :import (vt:vt-output-direct-refusal output))
+          "and the refusal is the card's, not the decision's")
+      (ok (search "import-dmabuf"
+                  (or (vt:vt-output-direct-import-note output) "")
+                  :test #'char-equal)
+          "the card's own words are kept for the log")
+      (ok (search "(import)" (get-output-stream-string log))
+          "and said once, as a kind"))))
 
 (deftest the-scannable-format-table-is-the-plane-s-own
   ;; D118: the dmabuf global offers the intersection of this table with what the renderer

@@ -135,6 +135,11 @@
    ;; readable, because a refusal nobody can count is a refusal nobody can fix.
    (direct-refusal :initform nil :accessor vt-output-direct-refusal)
    (direct-refusals :initform 0 :accessor vt-output-direct-refusals)
+   ;; Why the last attempt to name a client's buffer to the plane failed, in the card's
+   ;; own words, or NIL.  A buffer the plane's table accepted can still be refused when
+   ;; it is named (D119), and that has to be a composited frame, not the end of the
+   ;; session; the presenter turns this into one logged refusal.
+   (direct-import-note :initform nil :accessor vt-output-direct-import-note)
    ;; The machine's two clocks as they were at the last iteration, so a gap between
    ;; them -- the time the machine was suspended -- can be noticed at all (D63).
    (last-boottime :initform nil :accessor vt-output-last-boottime)
@@ -883,7 +888,8 @@ to paint the pointer), `:items' (not exactly one thing is drawn), `:not-a-buffer
 (a shared-memory buffer nothing can scan), `:not-drawable', `:transparent' (a buffer with
 alpha needs what is behind it), `:offset' (the window is not at the origin), `:covering'
 (an edge is left bare) and `:layout' (the plane's table does not list this format and
-modifier)."
+modifier).  One more is the presenter's own, after this function said yes: `:import' -- the
+card refused to name the buffer to the plane, and its own words are the detail (D119)."
   (let ((scanout (vt-output-scanout output)))
     (cond
       ((null scanout)
@@ -980,28 +986,38 @@ buffer."
              (plane (first (render:dmabuf-buffer-planes buffer))))
         (when plane
           (release-vt-direct-framebuffer output)
-          (let* ((handle (drm:drm-import-dmabuf device (render:dmabuf-plane-fd plane)))
-                 (framebuffer
-                   (handler-case
-                       (drm:drm-add-framebuffer2
-                        device
-                        :width (render:dmabuf-buffer-width buffer)
-                        :height (render:dmabuf-buffer-height buffer)
-                        :fourcc (render:dmabuf-buffer-fourcc buffer)
-                        :handle handle
-                        :pitch (render:dmabuf-plane-stride plane)
-                        :offset (render:dmabuf-plane-offset plane)
-                        :modifier (render:dmabuf-buffer-modifier buffer))
-                     (error (condition)
-                       ;; The plane said this layout was scanable (D97 asked), so a
-                       ;; refusal here is the driver disagreeing with its own table:
-                       ;; the import goes back and the frame composites.
-                       (drm:drm-release-dmabuf-import device handle)
-                       (error condition)))))
-            (setf (vt-output-direct-buffer output) buffer
-                  (vt-output-direct-framebuffer output) framebuffer
-                  (vt-output-direct-import output) handle)
-            framebuffer)))))
+          ;; A refusal here is a composited frame, never a dead compositor: the card can
+          ;; disagree with its own table, and a client's descriptor can be one this
+          ;; process cannot name.  The first covering dma-buf client proved it the hard
+          ;; way -- `drmPrimeFDToHandle: Bad file descriptor' out of the presenter ended
+          ;; the session (D119).  The reason is kept for the presenter to log once.
+          (handler-case
+              (let* ((handle (drm:drm-import-dmabuf device (render:dmabuf-plane-fd plane)))
+                     (framebuffer
+                       (handler-case
+                           (drm:drm-add-framebuffer2
+                            device
+                            :width (render:dmabuf-buffer-width buffer)
+                            :height (render:dmabuf-buffer-height buffer)
+                            :fourcc (render:dmabuf-buffer-fourcc buffer)
+                            :handle handle
+                            :pitch (render:dmabuf-plane-stride plane)
+                            :offset (render:dmabuf-plane-offset plane)
+                            :modifier (render:dmabuf-buffer-modifier buffer))
+                         (error (condition)
+                           ;; The plane said this layout was scanable (D97 asked), so a
+                           ;; refusal here is the driver disagreeing with its own table:
+                           ;; the import goes back and the frame composites.
+                           (drm:drm-release-dmabuf-import device handle)
+                           (error condition)))))
+                (setf (vt-output-direct-buffer output) buffer
+                      (vt-output-direct-framebuffer output) framebuffer
+                      (vt-output-direct-import output) handle
+                      (vt-output-direct-import-note output) nil)
+                framebuffer)
+            (drm:drm-error (condition)
+              (setf (vt-output-direct-import-note output) (princ-to-string condition))
+              nil))))))
 
 (defun release-vt-direct-framebuffer (output)
   "Give back the framebuffer and the import that named a client's buffer.  Idempotent."
@@ -1073,8 +1089,13 @@ hide in it."
       (buffer
        (let ((framebuffer (ensure-vt-direct-framebuffer output buffer)))
          (if (null framebuffer)
-             ;; No plane to name it to (a buffer with no plane list): composite.
-             (progn (when (vt-output-direct-p output)
+             ;; No framebuffer: either a buffer with no plane list, or the card refused
+             ;; to name it (ENSURE-VT-DIRECT-FRAMEBUFFER keeps the reason).  Either way
+             ;; the frame composites, and the reason is said once (D119).
+             (progn (when (vt-output-direct-import-note output)
+                      (vt-note-direct-refusal output :import
+                                              (vt-output-direct-import-note output)))
+                    (when (vt-output-direct-p output)
                       (setf (vt-output-direct-p output) nil)
                       (release-vt-direct-framebuffer output)
                       (forget-vt-screen-contents output))

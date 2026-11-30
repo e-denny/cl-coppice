@@ -266,9 +266,16 @@ will accept."
 (defun close-plane-fds (planes)
   "Close every descriptor in PLANES that is still open, and mark it closed.
 
-The fd arrives with the add request and is ours from then on.  Every failure path has
-to close it, because the kernel's copy is nobody else's to close -- and the success
-path closes it too: EGL holds its own reference after the import."
+The fd arrives with the add request and is ours from then on, so every *failure* path has
+to close it, because the kernel's copy is nobody else's to close.
+
+The success path does **not** call this: a buffer that was imported keeps its descriptors
+for its whole life, because there are two consumers of that memory -- the renderer, and
+the plane that may scan it straight to the screen -- and DRM-IMPORT-DMABUF names it with
+the original descriptor (DESTROY-DMABUF-BUFFER closes it).  EGL does not need the
+descriptor after the import; the scanout does, and closing it here is what turned the
+first covering dma-buf client into `drmPrimeFDToHandle: Bad file descriptor' and a dead
+compositor (D119)."
   (dolist (plane planes)
     (when (and plane (>= (render:dmabuf-plane-fd plane) 0))
       (wayland.ffi:close-fd (render:dmabuf-plane-fd plane))
@@ -281,13 +288,12 @@ path closes it too: EGL holds its own reference after the import."
   (setf (buffer-params-planes params) nil))
 
 (defun destroy-dmabuf-buffer (buffer)
-  "Free the renderer imports and close any descriptor the import did not take.
+  "Free the renderer imports, then close the descriptors the buffer held.
 
-BOTH, in this order: an import that succeeded has handed the descriptor to EGL, which
-keeps its own reference and is released by the import's teardown, so closing ours is
-safe; an import that failed never took it, and this is the only place that closes.
-The buffer does not own the memory -- the client does, for the wl_buffer's whole
-lifetime, as the protocol promises (D72)."
+The descriptors live as long as the wl_buffer, which is what makes the scanout path
+possible (D119); the memory itself is the client's, for the wl_buffer's whole lifetime,
+as the protocol promises (D72).  The imports go first: a cached EGL image over memory
+whose descriptor is gone is a dangling reference, not a leak."
   (render:release-buffer-caches buffer)
   (close-plane-fds (render:dmabuf-buffer-planes buffer))
   (setf (render:dmabuf-buffer-planes buffer) nil))
@@ -441,10 +447,11 @@ a chance to read it."
     (handler-case
         (let ((import (render:dmabuf-buffer-import renderer buffer)))
           (if import
-              (progn
-                ;; EGL holds its own reference now; ours goes back.
-                (close-plane-fds (render:dmabuf-buffer-planes buffer))
-                t)
+              ;; The descriptors stay open until the buffer dies (D119): EGL is done with
+              ;; them -- its import holds the memory through the driver's own object --
+              ;; and the scanout path is not, because naming this memory to a plane is
+              ;; DRM-IMPORT-DMABUF on the same descriptor.
+              t
               (progn
                 (srv:log-message :debug "client ~D: a dma-buf import was refused"
                                  (srv:client-id (srv:resource-client params)))

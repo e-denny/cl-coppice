@@ -1237,7 +1237,8 @@ Preconditions the automated clauses cannot arrange for themselves:
       GPU client**: `--launch weston-simple-vulkan -f -o`, which allocates a dma-buf.  Since
       D118 the dmabuf feedback is the plane's own table, so read `direct=` and `direct=t`:
       climbing means the walk is done; still zero, read the first
-      `vt: no direct scanout (kind)` line and nothing else
+      `vt: no direct scanout (kind)` line and nothing else.  `(import)` is the card refusing
+      to name the client's buffer, and its own words follow (D119)
 - [x] the VT keys with a compositor holding the keyboard: `Ctrl+Alt+F1` away from
       `cl-tinywl`, `Ctrl+Alt+F2` back to it, window still open. **Walked 2026-11-27** (it
       did not work at first -- libinput grabs the keyboard, so the compositor has to bind
