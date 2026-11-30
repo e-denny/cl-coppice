@@ -520,7 +520,8 @@ connection would make this a gate rather than a test."
                                     :partial 690 :callbacks 1400
                                     :flips 700 :sequence 700
                                     :hotplugs 1 :resumes 2 :switches 1 :lost 0
-                                    :seatclosed 1 :seat 19 :input 18
+                                    :seatclosed 1 :cursor-errors 0 :cursor-moves 700
+                                    :seat 19 :input 18
                                     :consed 4096 :gc 3.25)))
     (ok (search "uptime=60s" line) "uptime in seconds")
     (ok (search "rss=12345kB" line) "RSS in kilobytes")
@@ -534,7 +535,9 @@ connection would make this a gate rather than a test."
     (ok (search "seatclosed=1" line)
         "and the teardown that found its descriptor already closed, counted (D90)")
     (ok (search "cursorerr=0" line)
-        "and the cursor-plane refusals, zero when the pointer went to the plane (D102)")
+        "and the cursor-plane refusals, zero when the plane accepted every commit (D102)")
+    (ok (search "cursorplane=700" line)
+        "with the plane's own moves beside them, because a painted pointer also answers cursorerr=0 (D113)")
     (ok (search "seat=19 input=18" line)
         "and the descriptors split by owner, because FDS alone cannot say who leaked (D86)")
     (ok (and (search "consed=4096MB" line) (search "gctime=" line))
