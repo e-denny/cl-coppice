@@ -2810,23 +2810,72 @@ rather than for the pair itself -- so a refused bare probe clears nothing."
     (format nil "vt: cursor bisection on plane ~D, framebuffer ~D: CRTC_ID+FB_ID alone ~A; with the rectangles ~A -- ~A"
             plane-id framebuffer (answer bare) (answer full) (verdict))))
 
+(defun drm-probe-atomic-plane (device &key plane-id crtc-id framebuffer
+                                       x y width height src-width src-height)
+  "Show FRAMEBUFFER on PLANE at (X, Y) as one TEST_ONLY commit; answer its errno.
+
+The same request a cursor commit makes, with every number a caller's choice rather than
+the pointer's, so a refusal can be attributed to one of them (D107).  NIL means the
+kernel's checks accepted it."
+  (with-atomic-request (request device)
+    (atomic-set-plane device request plane-id "CRTC_ID" crtc-id)
+    (atomic-set-plane device request plane-id "FB_ID" framebuffer)
+    (atomic-set-plane-rect device request plane-id
+                           :src-x 0 :src-y 0
+                           :src-width src-width :src-height src-height
+                           :crtc-x x :crtc-y y
+                           :crtc-width width :crtc-height height)
+    (drm-test-commit device request)))
+
+(defun format-cursor-sweep (plane-id whole-errno primary-errno)
+  "Which of the three things that differ from the working commit is refused (D107).
+
+WHOLE-ERRNO is the refused request's framebuffer shown *whole* on the cursor plane, and
+PRIMARY-ERRNO is that same framebuffer on the primary plane -- a commit this run is
+known to accept.  Three candidates separate between them: the framebuffer (a plane that
+works refuses it too), the plane (only the cursor plane refuses it), or the crop (the
+cursor plane takes the picture whole, so only the subrectangle was refused)."
+  (flet ((answer (errno)
+           (cond ((eq errno :unknown) "not asked")
+                 (errno (format nil "errno ~D~@[ (~A)~]" errno
+                                (ignore-errors (ffi:strerror errno))))
+                 (t "accepted"))))
+    (format nil "vt: cursor sweep on plane ~D: the framebuffer whole ~A; the same framebuffer on the primary plane ~A -- ~A"
+            plane-id (answer whole-errno) (answer primary-errno)
+            (cond ((or (eq whole-errno :unknown) (eq primary-errno :unknown))
+                   "the sweep could not ask both questions, so nothing is cleared")
+                  ((null whole-errno)
+                   "the crop is the trigger: the plane takes the picture whole")
+                  ((null primary-errno)
+                   "the plane refuses this framebuffer; the framebuffer itself is accepted")
+                  (t
+                   "the framebuffer itself: format, layout or size")))))
+
 (defun drm-scanout-probe-cursor-commit (scanout framebuffer x y width height
-                                                          src-width src-height)
-  "Ask the card which half of a refused cursor commit it objects to (D105).
+                                                          src-width src-height
+                                                          &key
+                                                            (framebuffer-width src-width)
+                                                            (framebuffer-height src-height))
+  "Ask the card what it objects to in a refused cursor commit (D105, D107).
 
 Called only after a refusal, and once per scanout (the caller sets
 DRM-SCANOUT-CURSOR-PROBED-P first), because the refusal repeats per frame and the
-answer cannot.  Two TEST_ONLY commits, the shapes the refused request decomposes into:
+answer cannot.  Four TEST_ONLY commits, nothing programmed:
 
-  bare   CRTC_ID and FB_ID, no rectangles
-  full   the same, plus both rectangles -- the request that was refused
+  bare    CRTC_ID and FB_ID, no rectangles
+  full    the same, plus both rectangles -- the request that was refused
+  whole   FRAMEBUFFER-WIDTH x FRAMEBUFFER-HEIGHT of it on the cursor plane, uncropped
+  primary the same whole framebuffer on the primary plane, which this run accepts
 
-Nothing programs the screen; the answer is one line naming each errno, because which
-number to change next depends on which half the driver rejects.  Signals DRM-ERROR only
-when the plane lacks a property to ask with, which the caller ignores: a probe that
-cannot ask must not cost the frame it was asked about."
+The first two split the request; the last two split the three things the refused
+request differs from a working commit in at once -- the plane, the crop and the
+framebuffer (D107).  Signals DRM-ERROR only when an object lacks a property to ask
+with, which the caller ignores: a probe that cannot ask must not cost the frame it was
+asked about."
   (let* ((device (drm-scanout-device scanout))
-         (plane-id (drm-plane-id (drm-scanout-cursor-plane scanout)))
+         (cursor-plane (drm-scanout-cursor-plane scanout))
+         (plane-id (drm-plane-id cursor-plane))
+         (primary-plane (drm-scanout-plane scanout))
          (crtc-id (drm-scanout-crtc-id scanout)))
     (flet ((probe (rectangles-p)
              (with-atomic-request (request device)
@@ -2838,11 +2887,29 @@ cannot ask must not cost the frame it was asked about."
                                         :src-width src-width :src-height src-height
                                         :crtc-x x :crtc-y y
                                         :crtc-width width :crtc-height height))
-               (drm-test-commit device request))))
+               (drm-test-commit device request)))
+           (show-whole (plane)
+             (if (null plane)
+                 :unknown
+                 (handler-case
+                     (drm-probe-atomic-plane device
+                                             :plane-id (drm-plane-id plane)
+                                             :crtc-id crtc-id
+                                             :framebuffer framebuffer
+                                             :x 0 :y 0
+                                             :width framebuffer-width
+                                             :height framebuffer-height
+                                             :src-width framebuffer-width
+                                             :src-height framebuffer-height)
+                   (drm-error () :unknown)))))
       (let ((bare (probe nil))
             (full (probe t)))
         (wayland.server:log-message :warn "~A"
                                     (format-cursor-bisection plane-id framebuffer bare full))
+        (wayland.server:log-message :warn "~A"
+                                    (format-cursor-sweep plane-id
+                                                         (show-whole cursor-plane)
+                                                         (show-whole primary-plane)))
         (values bare full)))))
 
 (defun drm-scanout-commit-cursor (scanout x y width height)
@@ -2884,7 +2951,9 @@ nonblocking hide straight after a nonblocking show is EBUSY, and a blocking one 
             (setf (drm-scanout-cursor-probed-p scanout) t)
             (ignore-errors
               (drm-scanout-probe-cursor-commit scanout (dumb-buffer-framebuffer-id buffer)
-                                               x y width height width height)))
+                                               x y width height width height
+                                               :framebuffer-width (dumb-buffer-width buffer)
+                                               :framebuffer-height (dumb-buffer-height buffer))))
           (error condition))))
     (incf (drm-scanout-cursor-moves scanout))
     (setf (drm-scanout-cursor-shown-p scanout) t)))
@@ -2919,7 +2988,9 @@ that shape of traffic (D83)."
             (setf (drm-scanout-cursor-probed-p scanout) t)
             (ignore-errors
               (drm-scanout-probe-cursor-commit scanout framebuffer x y width height
-                                               src-width src-height)))
+                                               src-width src-height
+                                               :framebuffer-width src-width
+                                               :framebuffer-height src-height)))
           (error condition))))
     (incf (drm-scanout-cursor-moves scanout))
     (setf (drm-scanout-cursor-shown-p scanout) t)))

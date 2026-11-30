@@ -886,6 +886,7 @@ project keeps rather than works around.")
    #:drm-scanout-cursor-shown-p
    #:drm-scanout-cursor-probed-p
    #:format-cursor-bisection
+   #:format-cursor-sweep
    #:drm-cursor-plane-rect
    #:drm-cursor-buffer-fits-p
    #:drm-scanout-upload-cursor

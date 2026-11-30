@@ -2679,6 +2679,29 @@ scene's cursor.  No toplevel, because a cursor image is not a window."
     (ok (search "the bare pair is refused for the size it omits" bare-only)
         "a refused bare pair is its own case, not evidence against the rectangles")))
 
+(deftest a-cursor-refusal-is-narrowed-to-plane-crop-or-framebuffer
+  ;; The refused request differs from a commit this run accepts in three ways at once:
+  ;; the plane, the crop and the framebuffer.  Two more TEST_ONLY probes separate
+  ;; them, and the line has to name which one the sweep cleared (D107).
+  (let ((cropped (cf.backend.drm:format-cursor-sweep 103 nil 22)))
+    (ok (search "the framebuffer whole accepted" cropped)
+        (format nil "a whole picture the plane takes is called accepted: ~A" cropped))
+    (ok (search "the crop is the trigger" cropped)
+        "and then the crop is what is left to blame"))
+  (let ((framebuffer (cf.backend.drm:format-cursor-sweep 103 22 nil)))
+    (ok (search "the framebuffer itself is accepted" framebuffer)
+        (format nil "a plane that works taking the same framebuffer moves the blame: ~A"
+                framebuffer))
+    (ok (search "the plane refuses this framebuffer" framebuffer)
+        "onto the plane"))
+  (let ((both (cf.backend.drm:format-cursor-sweep 103 22 22)))
+    (ok (search "the framebuffer itself: format, layout or size" both)
+        (format nil "two refusals blame the framebuffer: ~A" both))
+    (ok (null (search "the crop is the trigger" both)) "and not the crop"))
+  (let ((unasked (cf.backend.drm:format-cursor-sweep 103 :unknown nil)))
+    (ok (search "nothing is cleared" unasked)
+        (format nil "a probe that could not ask must not read as an answer: ~A" unasked))))
+
 (deftest in-formats-is-read-through-its-offsets
   ;; The blob's one awkward idea: a modifier's format mask is 64 bits wide but the
   ;; table may be longer, so each entry says where into the table its mask starts.
