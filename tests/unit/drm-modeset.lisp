@@ -1443,6 +1443,29 @@ descriptor back."
     (ok (zerop (vt:vt-output-disable-count output))
         "a pulled cable is not a disable: the output gave the screen back, not the card")))
 
+(deftest a-reprogram-on-a-live-screen-tears-the-old-scanout-down
+  ;; On the card, every switch back logs one cable change and reprograms the screen:
+  ;; the kernel re-probes the connector after our own modeset, so the key the poll
+  ;; compares against is not the one it stored (D92's walk: cables= +1 per switch).
+  ;; That makes "enable an output that already has a screen" the ordinary path at a
+  ;; switch back, and a scanout replaced without being closed is a CRTC's saved state
+  ;; and a set of framebuffers nobody will ever destroy.
+  (let* ((session (make-seat))
+         (output (vt:open-vt-output session :path "/dev/dri/card0"))
+         (device (vt:vt-output-device output))
+         (first-scanout (vt:vt-output-scanout output))
+         (smaller (make-mode :name "1280x720" :clock 74250
+                             :width 1280 :height 720 :htotal 1650 :vtotal 750)))
+    (setf (recording-inventory device)
+          (make-inventory :connector (make-connector :modes (list smaller))))
+    (ok (eq :reprogrammed (vt:pump-vt-hotplug output)))
+    (ok (not (eq first-scanout (vt:vt-output-scanout output)))
+        "the screen is programmed again, into a new scanout")
+    (ok (not (drm:drm-scanout-open-p first-scanout))
+        "and the scanout it replaced was closed")
+    (ok (find :remove-framebuffer (call-kinds device))
+        "whose framebuffers were given back to the card")))
+
 (deftest a-different-monitor-on-the-same-cable-is-a-new-mode
   (let* ((session (make-seat))
          (output (vt:open-vt-output session :path "/dev/dri/card0"))
@@ -2159,6 +2182,50 @@ check that a frame drawn into one buffer was not flipped over another."
            (ok (null (vt:vt-output-scanout output))
                "the screen is given back all the same"))
       (vt:close-vt-output output))))
+
+(deftest a-switch-back-presents-what-a-client-committed-while-the-screen-was-away
+  ;; D86's open defect, as close as a fake card can come to it: the screen is taken
+  ;; away with a client's frame callback pending, the client commits during the
+  ;; window, and the switch back has to present what it committed.  A compositor that
+  ;; prepares frames with nothing to show while the screen holds an older frame is
+  ;; the stall -- and nothing in the accounting distinguishes it from an idle desktop
+  ;; unless the callbacks are counted (D91).
+  (with-vt-frames (output compositor :width 200 :height 150)
+    (let* ((grey #xFF202020)
+           (hot #xFF00FF00)
+           (buffer-a (make-client-buffer 100 50 grey))
+           (buffer-b (make-client-buffer 100 50 grey))
+           (surface (client-surface compositor buffer-a :x 20 :y 20))
+           (session (vt:vt-output-session output))
+           (callbacks (cf:compositor-presented-count compositor)))
+      ;; Two frames, so both scanout buffers hold the window.
+      (cf:render-frame compositor)
+      (cf:render-frame compositor)
+      (session:note-seat-disabled session)
+      (ok (null (cf:render-frame compositor))
+          "with the screen away there is nothing to draw into")
+      ;; The client redraws while the VT is away: new pixels, a commit, and the frame
+      ;; callback it has been waiting for since the last frame before the switch.
+      (fill-client-buffer buffer-b hot 0 0 100 50)
+      (setf (srv:surface-current-buffer surface) buffer-b
+            (srv:surface-damage-since-frame surface) '((0 0 100 50)))
+      (cf:request-frame compositor)
+      (session:note-seat-enabled session)
+      (ok (vt:vt-output-enabled-p output) "the screen is back")
+      (dotimes (i 3) (cf:render-frame compositor))
+      (let* ((scanout (vt:vt-output-scanout output))
+             (front (drm:drm-scanout-front scanout))
+             (shown (aref (drm::drm-scanout-buffers scanout) front)))
+        ;; Two flips, not three: the first frame after the switch back paints whole
+        ;; into a fresh buffer, the second repairs the other fresh buffer by copying
+        ;; it, and the third has nothing left to show -- which is the case the
+        ;; statistics line cannot tell from a stall unless the callbacks are counted.
+        (ok (= 2 (drm:drm-scanout-frames scanout))
+            "the frames that carried the client's commit were presented")
+        (ok (>= (cf:compositor-presented-count compositor) (+ callbacks 3))
+            "and a callback went out with every frame, presented or not")
+        (ok (= hot (drm:dumb-buffer-pixel shown 60 40))
+            "and what the client committed while away is what the screen shows")))))
 
 (deftest a-descriptor-that-vanishes-mid-teardown-is-recorded-not-signalled
   ;; The same fact arriving late: the descriptor was still open when the teardown
