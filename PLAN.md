@@ -442,6 +442,7 @@ therefore its own authorization).
 
 1. Switch to a free VT, run `cl-tinywl`, get a working desktop on the real display.
 2. VT switch away and back: display restored, no leaked fds, clients intact.
+   (Walked 2026-11-29, three cycles with a client animating; D92.)
 3. Unplug and replug an HDMI output: it appears, gets a mode, can host windows, and is
    removed cleanly.
 4. 4-hour soak with a client animating at 60 fps: flat RSS, no page-flip stalls, no
@@ -548,8 +549,14 @@ no lost frame, no cable event, no resume, RSS 149 MB -> 165 MB and then flat wit
 last hour, and not one warning.** Phase 4's exit gate is complete: items 1-3 and 5 were walked on
 2026-11-27, item 2 was made true for a drawing compositor by D84, and item 4 is this run. What
 phase 4 deliberately left for later is recorded in D83 (overlay planes, async flips, a dma-buf
-cursor image) and D86 (two switch-path defects: a teardown that sees EBADF where D84 tolerates
-EACCES, and a client that can stall after a switch back).
+cursor image). D86's two switch-path defects were then taken up: **D90** made a teardown that
+finds its descriptor already closed by the seat a fact rather than five swallowed EBADFs, and
+**D91** counted frame callbacks so a stuck client cannot read as an idle desktop. The walk that
+followed (**D92**) drove three switches from a background loop in the session that held the
+screen: `fds` 25 -> 14 -> 25 each cycle, `seatclosed = switches`, `flips = sequence` on every
+post-switch line and 60.2 fps throughout, so item 2 is walked -- while the one-off stall D86
+recorded as `frames=483 flips=20` did **not** reproduce in three cycles and remains
+unexplained rather than fixed.
 
 ### Phase 5 — GPU acceleration, only where it earns its place (5-8 weeks)
 

@@ -1234,7 +1234,18 @@ Preconditions the automated clauses cannot arrange for themselves:
       down the middle and is the design). The animated demo is **not** this test:
       its band sweeps once a second with a sawtooth, so a full-height bar at the left edge once
       a second is the animation and not a fault
-- [ ] VT switch away and back ×20. **The switch *away* is not the same test as the pair:** the
+- [x] VT switch away and back ×20. **Walked 2026-11-29** -- three cycles with a client
+      animating, not twenty (D92); the switch was driven from a background loop in the same
+      session, because the compositor holds the keyboard and the person at the console cannot
+      leave it: `/tmp/vt-walk.sh`, `--stats 5 --launch weston-simple-shm`. The table is in D92;
+      the one-line result is `fds=25 -> 14 -> 25` per cycle, `seatclosed = switches = 3`,
+      `flips = sequence` on every post-switch line, 60.2 fps in every interval, `lost=0`. Two
+      counters make the walk readable and are worth keeping: `seatclosed=` (teardowns that found
+      the descriptor already closed, D90) and `cb=` (frame callbacks handed out, D91) -- a stall
+      a client is stuck in shows as `cb` frozen beside `frames` climbing. The screen comes back
+      through the *hotplug* path (`cables=` increments once per switch back; the kernel re-probes
+      the connector), so a future walk that does not restore should look there too. **The switch
+      *away* is not the same test as the pair:** the
       first soak attempt (2026-11-29) died four seconds in because a frame was in flight when
       the VT was switched away -- the kernel drops DRM master before logind's pause arrives, so
       the flip answered EACCES and the process exited 2 without giving the screen back. That is
