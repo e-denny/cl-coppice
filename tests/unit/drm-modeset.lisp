@@ -2708,16 +2708,17 @@ scene's cursor.  No toplevel, because a cursor image is not a window."
   ;; the plane takes -- and a size the card would not be asked must not read as one it
   ;; refused (D109).
   (let ((line (cf.backend.drm:format-cursor-size-sweep
-               103 '((16 16 . 22) (32 32 . 22) (64 64) (128 128) (256 256)))))
+               103 '((16 16 22) (32 32 22) (64 64 nil) (128 128 nil) (256 256 nil)))))
     (ok (search "16x16 refused(22)" line)
         (format nil "a refused size carries the kernel's number: ~A" line))
     (ok (search "64x64 accepted" line) "an accepted size says so")
     (ok (search "the smallest whole picture this plane takes is 64x64" line)
         "and the smallest accepted one is named"))
-  (let ((nothing (cf.backend.drm:format-cursor-size-sweep 103 '((16 16 . 22)))))
+  (let ((nothing (cf.backend.drm:format-cursor-size-sweep 103 '((16 16 22)))))
     (ok (search "takes no whole picture at any size swept" nothing)
         (format nil "a table with no acceptance says that, not a size: ~A" nothing)))
-  (let ((unasked (cf.backend.drm:format-cursor-size-sweep 103 '((30 30 . :unknown) (64 64)))))
+  (let ((unasked (cf.backend.drm:format-cursor-size-sweep
+                  103 '((30 30 :unknown) (64 64 nil)))))
     (ok (search "30x30 not asked" unasked)
         (format nil "a buffer the card would not make is not a refusal: ~A" unasked))
     (ok (search "smallest whole picture this plane takes is 64x64" unasked)

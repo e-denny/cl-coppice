@@ -2854,16 +2854,17 @@ cursor plane takes the picture whole, so only the subrectangle was refused)."
 (defun format-cursor-size-sweep (plane-id results)
   "Which whole-picture sizes PLANE accepts, and the smallest of them (D109).
 
-RESULTS is a list of (WIDTH HEIGHT . ERRNO) in the order asked; ERRNO is NIL for accepted
-and :UNKNOWN when the card would not be asked -- a buffer it would not create and a
-picture it would not show are two different facts."
-  (let* ((accepted (remove-if-not (lambda (entry) (null (cddr entry))) results))
+RESULTS is a list of (WIDTH HEIGHT ERRNO) in the order asked, three elements rather than
+a dotted pair because the third one *is* a value and not a rest: ERRNO is NIL for accepted
+and :UNKNOWN when the card would not be asked -- a buffer it would not create and a picture
+it would not show are two different facts."
+  (let* ((accepted (remove-if-not (lambda (entry) (null (third entry))) results))
          (smallest (first (sort (copy-list accepted) #'<
-                               :key (lambda (entry) (* (car entry) (cadr entry)))))))
+                               :key (lambda (entry) (* (first entry) (second entry)))))))
     (format nil "vt: cursor whole-picture sizes on plane ~D: ~{~A~^, ~} -- ~A"
             plane-id
             (mapcar (lambda (entry)
-                      (destructuring-bind (width height . errno) entry
+                      (destructuring-bind (width height errno) entry
                         (format nil "~Dx~D ~A" width height
                                 (cond ((eq errno :unknown) "not asked")
                                       (errno (format nil "refused(~D)" errno))
@@ -2871,7 +2872,7 @@ picture it would not show are two different facts."
                     results)
             (if smallest
                 (format nil "the smallest whole picture this plane takes is ~Dx~D"
-                        (car smallest) (cadr smallest))
+                        (first smallest) (second smallest))
                 "the plane takes no whole picture at any size swept"))))
 
 (defun format-cursor-scale-probe (plane-id source-width source-height
