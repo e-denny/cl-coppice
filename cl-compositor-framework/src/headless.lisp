@@ -214,6 +214,7 @@ this one event is what makes a scale-2 output crisp instead of upscaled (D49)."
                                       (background #xFF000000)
                                       (reactor nil)
                                       (renderer nil)
+                                      (scanout-formats nil)
                                       (compositor-class 'headless-compositor))
   "A display offering wl_compositor, wl_shm, wl_output and xdg_wm_base, rendering
 into memory.
@@ -224,7 +225,12 @@ Returns the compositor; the display is `(compositor-display ...)`, and
 COMPOSITOR-CLASS is the class of the object returned: a compositor (cl-tinywl,
 coppice) subclasses HEADLESS-COMPOSITOR and passes its own class, which is how
 policy -- placement, what a pointer press means, what a key does -- is added
-to the framework without a hook table (D7: classes, not vtables)."
+to the framework without a hook table (D7: classes, not vtables).
+
+SCANOUT-FORMATS is the primary plane's (FOURCC . MODIFIERS) table when the caller has a
+screen.  It narrows what a client is told it may allocate to what that plane will scan
+(D118), so `scan directly, or composite' is decided by the client's choice rather than
+discovered afterwards."
   (let* ((display (srv:make-display :display-name display-name
                                                :runtime-dir runtime-dir
                                                :reactor (or reactor
@@ -271,7 +277,11 @@ to the framework without a hook table (D7: classes, not vtables)."
     ;; The dma-buf path (phase 5d, D72).  A global is a promise: a pixman session
     ;; cannot import a dma-buf, so it must not offer the interface at all, and
     ;; ADD-DMABUF-GLOBAL answers NIL rather than registering one.
-    (dmabuf:add-dmabuf-global display renderer)
+    ;; SCANOUT-FORMATS, when the caller has a screen, narrows what a client is told it
+    ;; may allocate to what that screen's primary plane will scan (D118): a client
+    ;; chooses from this list, so a layout it cannot pick is a buffer that can only
+    ;; ever be composited.
+    (dmabuf:add-dmabuf-global display renderer :scanout-formats scanout-formats)
     (srv:add-global display
                                :interface "wl_output"
                                :version 4

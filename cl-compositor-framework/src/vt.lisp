@@ -1033,6 +1033,27 @@ arriving, a popup -- is logged when it changes, which is when it is news."
     (srv:log-message :info "vt: no direct scanout (~(~A~)): ~A" reason detail)
     t))
 
+(defun vt-output-scannable-formats (output)
+  "The primary plane's (FOURCC . MODIFIERS) table, in the shape DMABUF's feedback takes.
+
+NIL means nobody described a plane -- the legacy path, or an output that is not enabled.  An
+empty list would mean a plane that scans nothing, which is a different statement, and the
+dmabuf global treats the two differently: NIL advertises everything the renderer imports.
+
+This is what makes the buffer a client allocates one the plane can show (D118): the client
+chooses from this list, so a layout it picks here is a layout `drm-format-supported-p' will
+accept when the frame is presented."
+  (let ((scanout (vt-output-scanout output)))
+    (when (and scanout (drm:drm-scanout-plane scanout))
+      (let ((formats (drm:drm-scanout-in-formats scanout))
+            (modifiers (drm:drm-scanout-modifiers scanout)))
+        (when formats
+          (loop for fourcc in formats
+                collect (cons fourcc
+                              (loop for (modifier . fourccs) in modifiers
+                                    when (member fourcc fourccs)
+                                      collect modifier))))))))
+
 (defun vt-output-present-frame (output compositor)
   "Present this frame: a client's buffer straight to the plane when allowed, else ours.
 

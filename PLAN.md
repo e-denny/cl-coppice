@@ -584,8 +584,9 @@ unexplained rather than fixed.
   composited pointer, and a motion the plane handles costs no frame); direct scanout for
   fullscreen buffers when the format/modifier allows (**`set_fullscreen` landed as 5g/D115**:
   a client asking for fullscreen is configured at the output's layout size and moved to its
-  origin, so D97's first clause is now reachable; the card-side walk that shows `direct=`
-  climbing is the next hardware run).
+  origin; **the dmabuf feedback is now the primary plane's scannable set (D118)**, so a client
+  allocates a layout the plane can show rather than one it merely can import.  What is left is
+  the card accepting the framebuffer and the plane commit, which is the next hardware run).
 - `wl_shm` gains the remaining formats and `wl_shm.release`.
 
 **Exit gate**

@@ -166,8 +166,12 @@ the compositor places it at the origin (D115), which makes direct scanout -- the
 5g -- reachable: one opaque dma-buf client buffer covering the screen goes straight to the
 plane, and anything else (a popup, a second window, a scaled pointer) composites.  The first
 walk on card1 showed the configure and the coverage landing and `direct=` still zero, because
-the client was a shared-memory one (D116) and the card was never asked; a dma-buf client is what
-that walk still needs, and the refusal is now one log line naming the clause it failed.
+the client was a shared-memory one (D116) and the card was never asked -- and the dma-buf client
+that replaced it allocated a modifier the plane cannot scan, because the feedback we published
+was what the *renderer* can import, not what the screen can show (D117).  The dmabuf global now
+offers the primary plane's own table, intersected with the renderer's list (D118), so a client
+chooses from layouts that can go straight to the plane.  The refusal is a log line naming the
+clause it failed, and the only claim left for the card to make is that it accepts the commit.
 
 ## 2. Packages
 

@@ -1229,14 +1229,15 @@ Preconditions the automated clauses cannot arrange for themselves:
       cover the screen.  Read: `cli=0,0,W,H` at the mode's layout size (no longer 250x250),
       `direct=` climbing in the stats line, and `direct=t` on the frames that went to the
       plane; a popup or a second window must drop back to composited frames with `direct=`
-      standing still (D97's refusal list).  **Walked 2026-11-30** (`/tmp/console12.log`,
-      `/tmp/frames12.log`): the configure lands (`client 1: surface 13 fullscreen at
-      3840x2160`), the client covers the screen (`cli=0,0,3840,2160` on 945 of 947 frames),
-      the pointer stays on its plane, and `direct=` is **still 0** -- because the client is
-      a shared-memory one in this image (D116).  So read the new line first, on the first
-      frame: `vt: no direct scanout (kind): ...`.  `(shm)` means the client is what has to
-      change, not the compositor; `(layout)` means the plane's table; a `direct=t` frame
-      means the walk is done
+      standing still (D97's refusal list).  Walked twice: `/tmp/console12.log` +
+      `/tmp/frames12.log` showed the configure and the coverage landing with `direct=` still 0
+      (D116), and `/tmp/console13.log` + `/tmp/frames13.log` named the reason -- `(shm)` for
+      `weston-simple-egl`, `(layout)` for a dma-buf client whose modifier the plane does not
+      list (D117).  `weston-simple-egl` is a shared-memory client in this image, so **use a
+      GPU client**: `--launch weston-simple-vulkan -f -o`, which allocates a dma-buf.  Since
+      D118 the dmabuf feedback is the plane's own table, so read `direct=` and `direct=t`:
+      climbing means the walk is done; still zero, read the first
+      `vt: no direct scanout (kind)` line and nothing else
 - [x] the VT keys with a compositor holding the keyboard: `Ctrl+Alt+F1` away from
       `cl-tinywl`, `Ctrl+Alt+F2` back to it, window still open. **Walked 2026-11-27** (it
       did not work at first -- libinput grabs the keyboard, so the compositor has to bind

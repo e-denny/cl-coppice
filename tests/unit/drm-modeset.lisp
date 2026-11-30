@@ -2468,6 +2468,25 @@ plane is drawing (D83), which is the state a fullscreen client leaves the deskto
         (ok (null (funcall candidate))
             "and a pointer the scene has to paint is a reason to composite")))))
 
+(deftest the-scannable-format-table-is-the-plane-s-own
+  ;; D118: the dmabuf global offers the intersection of this table with what the renderer
+  ;; can import, so what a client allocates is what the plane can show.
+  (with-vt-frames (output compositor :width 200 :height 150)
+    (let ((scene (direct-scanout-scene output compositor)))
+      (declare (ignore scene))
+      (let ((table (vt:vt-output-scannable-formats output)))
+        (ok (consp table) "a plane with a table answers with one")
+        (ok (member #x34325258 (mapcar #'car table))
+            "in the renderer's shape: XRGB8888 is there")
+        (ok (member 0 (cdr (assoc #x34325258 table)))
+            "with LINEAR, which the plane lists")
+        (ok (every (lambda (entry) (and (integerp (car entry)) (listp (cdr entry))))
+                   table)
+            "every entry is (FOURCC . MODIFIERS)"))
+      (setf (drm:drm-scanout-plane (vt:vt-output-scanout output)) nil)
+      (ok (null (vt:vt-output-scannable-formats output))
+          "no plane is NIL -- `nobody described one', not `scans nothing'"))))
+
 (deftest direct-scanout-names-the-clause-that-refused
   ;; D97's refusal list was a list with no voice: a card run with `direct=' at zero said
   ;; nothing about which clause refused, which is the state the first fullscreen run on

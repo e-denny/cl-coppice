@@ -142,13 +142,60 @@ USED-P is set by the first create or create_immed, whatever its outcome: the pro
 says a params object can create one buffer in its lifetime, and `destroy' is the only
 thing legal afterwards."))
 
-(defun add-dmabuf-global (display renderer)
+(defun dmabuf-feedback-formats (importable scanout)
+  "The (FOURCC . MODIFIERS) pairs to advertise: what can be imported and what can be shown.
+
+IMPORTABLE is SUPPORTED-FORMATS' answer (the renderer's list, filtered).  SCANOUT is the
+screen's primary plane in the same shape, or NIL when nothing described a plane -- the
+nested and headless backends, where no buffer is ever scanned and the renderer's list is
+the only true one.
+
+With a plane, the answer is the intersection, format by format and modifier by modifier.  A
+client chooses from what it is told (measured on card1: the Vulkan client picked an AMD DCC
+modifier this compositor had offered it, and the plane did not list that modifier for
+XRGB8888, so the client's buffer could never be scanned -- D117).  Advertising a layout the
+plane cannot scan is therefore not generosity, it is a promise the scanout cannot keep.
+
+An empty intersection falls back to the importable list and says so once: a client told
+nothing is a client that cannot draw, and a composited frame is a worse frame than no frame
+at all (D118)."
+  (if (null scanout)
+      importable
+      (let ((answer (loop for (fourcc . modifiers) in importable
+                          for scannable = (cdr (assoc fourcc scanout))
+                          ;; MOD_INVALID is the renderer saying `this format, whatever
+                          ;; the tiling' (SUPPORTED-FORMATS), so the plane's own
+                          ;; modifiers are the ones to name; a client never picks
+                          ;; MOD_INVALID, and dropping the format instead would take
+                          ;; away something both sides can handle.
+                          for keep = (and scannable
+                                          (if (equal modifiers
+                                                     (list +drm-format-mod-invalid+))
+                                              scannable
+                                              (intersection modifiers scannable
+                                                            :test #'=)))
+                          when keep collect (cons fourcc keep))))
+        (or answer
+            (progn
+              (srv:log-message
+               :info
+               "cf: no layout this renderer imports is scannable; offering the importable ~
+list, so direct scanout will decline (D118)")
+              importable)))))
+
+(defun add-dmabuf-global (display renderer &key scanout-formats)
   "Offer zwp_linux_dmabuf_v1 on DISPLAY, if RENDERER can import a dma-buf.
 
 Returns the global, or NIL when the renderer cannot -- which is the whole of D72's
-first rule, and why a pixman session has no such global to bind."
+first rule, and why a pixman session has no such global to bind.
+
+SCANOUT-FORMATS is the primary plane's (FOURCC . MODIFIERS) table, when there is one:
+what a client is told it may use is then the intersection of that with what the renderer
+can import (DMABUF-FEEDBACK-FORMATS), so the buffer a client allocates is one this
+screen can show straight to the plane."
   (when (render:renderer-dmabuf-p renderer)
-    (let ((formats (supported-formats renderer)))
+    (let ((formats (dmabuf-feedback-formats (supported-formats renderer)
+                                            scanout-formats)))
       (when formats
         (srv:add-global display
                         :interface "zwp_linux_dmabuf_v1"

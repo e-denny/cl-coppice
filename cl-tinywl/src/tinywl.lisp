@@ -59,7 +59,8 @@ can disagree."))
                          (display-name "wayland-0")
                          (runtime-dir (uiop:getenv "XDG_RUNTIME_DIR"))
                          (renderer nil)
-                         (reactor nil))
+                         (reactor nil)
+                         (scanout-formats nil))
   "A tinywl compositor: CF's headless compositor with tinywl's class and keys.
 
 The display is `(cf:compositor-display ...)`; clients connect to its socket as they
@@ -74,6 +75,7 @@ name."
                                              :runtime-dir runtime-dir
                                              :reactor reactor
                                              :renderer renderer
+                                             :scanout-formats scanout-formats
                                              :compositor-class 'tinywl-compositor)))
     (install-keybindings tinywl)
     tinywl))
@@ -670,6 +672,12 @@ needs a seat that is usable now, which is what dispatch inside OPEN-SESSION is f
             (setf tinywl
                   (make-tinywl :width layout-width :height layout-height
                                :scale scale :background background
+                               ;; What the screen's primary plane will scan, so the
+                               ;; dmabuf global tells a client to allocate a buffer that
+                               ;; can go straight to the plane rather than one that can
+                               ;; only ever be composited (D118).
+                               :scanout-formats
+                               (vt:vt-output-scannable-formats output)
                                ;; "tinywl-1" and not "wayland-0": on a VT the session's
                                ;; own compositor is very likely to still be alive on
                                ;; wayland-0 (Umbriel is, on this machine), and its lock

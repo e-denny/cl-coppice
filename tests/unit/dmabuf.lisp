@@ -16,6 +16,7 @@
   (:use #:cl #:rove)
   (:local-nicknames (#:render #:cf.render)
                     (#:dmabuf #:cf.dmabuf)
+                    (#:srv #:wayland.server)
                     (#:wp #:wayland.protocol))
   (:documentation "Tests for linux-dmabuf's format filtering and buffer drawability."))
 
@@ -87,6 +88,38 @@
   (ok (not (dmabuf:format-opaque-p #x34325241)) "ARGB is premultiplied, not opaque")
   (ok (equal "#x3231564E" (dmabuf:format-name #x3231564E))
       "an unknown format prints as its code, not as a crash"))
+
+(deftest the-advertised-layouts-are-what-the-plane-will-scan
+  ;; D117: the client picks from what it is told.  card1 refused a Vulkan client's
+  ;; XRGB8888-with-DCC buffer because that modifier was in our feedback (the renderer
+  ;; can import it) and not in the plane's table (the scanout cannot show it).
+  (let ((*driver-formats* (list (list #x34325258 0 #x20000044051BA01)  ; XR24: linear + DCC
+                                (list #x34324152)                    ; RA24: no modifier list
+                                (list #x34325241 0))))               ; AR24: linear only
+    (let ((importable (dmabuf:supported-formats (make-instance 'test-renderer))))
+      (ok (equal importable (dmabuf:dmabuf-feedback-formats importable nil))
+          "with no screen described, the renderer's list is the honest answer")
+      (let ((answer (dmabuf:dmabuf-feedback-formats
+                     importable (list (cons #x34325258 (list 0))))))
+        (ok (= 1 (length answer)) "a format and a modifier both sides know survives")
+        (ok (= #x34325258 (caar answer)))
+        (ok (equal (list 0) (cdar answer))
+            "and DCC -- importable but not scannable -- is not offered")
+        (ok (null (assoc #x34324152 answer))
+            "a format the plane never listed is not offered at all"))
+      (let ((answer (dmabuf:dmabuf-feedback-formats
+                     importable (list (cons #x34324152 (list 0 #x1234))))))
+        (ok (equal (list 0 #x1234) (cdr (assoc #x34324152 answer)))
+            "a format the renderer can import `whatever the tiling' gets the plane's list"))
+      (let* ((log (make-string-output-stream))
+             (srv:*log-level* :info)
+             (srv:*log-stream* log)
+             (answer (dmabuf:dmabuf-feedback-formats
+                      importable (list (cons #x3231564E (list 0))))))
+        (ok (equal importable answer)
+            "nothing in common: the importable list, because no list is no client")
+        (ok (search "direct scanout will decline" (get-output-stream-string log))
+            "and the fallback says why it is a fallback")))))
 
 (deftest a-renderer-with-no-import-path-offers-no-global
   (let ((*driver-formats* (list (list #x34325258 0))))

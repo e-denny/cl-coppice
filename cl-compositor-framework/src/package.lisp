@@ -339,6 +339,7 @@ own.")
    #:add-dmabuf-global
    #:send-dmabuf-formats
    #:supported-formats
+   #:dmabuf-feedback-formats
    #:format-name
    #:format-opaque-p
    #:+dmabuf-version+
@@ -1256,6 +1257,7 @@ the compositor's (D58's DRM-SCANOUT-RENDER is what draws into the buffer).")
    #:vt-output-lost-frames
    #:vt-direct-scanout-candidate
    #:vt-direct-scanout-decision
+   #:vt-output-scannable-formats
    #:vt-output-cursor-buffer
    #:vt-output-cursor-framebuffer
    #:vt-output-direct-buffer
