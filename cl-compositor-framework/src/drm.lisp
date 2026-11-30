@@ -1531,18 +1531,47 @@ complement in its low 32 bits, which is why this masks rather than shifts twice.
 
 A request is libdrm's, not the kernel's: it accumulates triples and marshals them
 once at commit.  Freeing it here is the only thing that can leak."
-  `(let ((,request (%drm-mode-atomic-alloc)))
+  `(let ((,request (%drm-mode-atomic-alloc))
+         (*atomic-commit-watching* t)
+         (*atomic-commit-trail* '()))
      (when (cffi:null-pointer-p ,request)
        (drm-failed 'drm-mode-atomic-alloc :errno nil :path (drm-device-path ,device)))
      (unwind-protect (progn ,@body)
        (%drm-mode-atomic-free ,request))))
+
+(defvar *atomic-commit-watching* nil
+  "Whether the commit being built keeps a record of what it names (D103).
+
+A kernel that refuses an atomic commit answers EINVAL and nothing else, naming no
+property and no value -- so the request is the only evidence there is, and a request is
+exactly its list of (OBJECT-ID TYPE NAME VALUE) triples.  Recording is off by default
+because building a frame is not a place to allocate a list nobody reads.")
+
+(defvar *atomic-commit-trail* '()
+  "The triples of the commit being built, newest first.  Meaningful only when watching.")
+
+(defun note-atomic-property (object-id object-type property-name value)
+  "Remember one property of the commit being built, when something is watching."
+  (when *atomic-commit-watching*
+    (push (list object-id object-type property-name value) *atomic-commit-trail*))
+  value)
+
+(defun format-atomic-commit-trail (trail)
+  "The request as one line: '60/plane FB_ID=163 114/crtc ACTIVE=1 ...', oldest first."
+  (format nil "~{~A ~}"
+          (loop for (id type name value) in (reverse trail)
+                collect (format nil "~D/~(~A~) ~A=~D" id type name value))))
 
 (defun atomic-set (device request object-id object-type property-name value)
   "Add (OBJECT-ID, PROPERTY-NAME) = VALUE to REQUEST, for an object of OBJECT-TYPE.
 
 Signals DRM-ERROR when the object has no such property: an atomic commit with a
 zero where a property should be is a modeset the kernel would accept and a screen
-that would not come on, and a refusal to try is the honest alternative."
+that would not come on, and a refusal to try is the honest alternative.
+
+The triple is also recorded on *ATOMIC-COMMIT-TRAIL* when something is watching, so a
+commit the kernel refuses can say what it asked for (D103)."
+  (note-atomic-property object-id object-type property-name value)
   (let ((property-id (drm-property-id device object-id property-name
                                       :object-type object-type)))
     (unless property-id
@@ -1589,6 +1618,13 @@ FLAGS is a combination of +PAGE-FLIP-EVENT+, +ATOMIC-TEST-ONLY+,
   (let ((result (%drm-mode-atomic-commit (device-fd device) request flags
                                         (cffi:make-pointer (or user-data 0)))))
     (when (minusp result)
+      ;; EINVAL names nothing.  The trail names everything the request asked for, which
+      ;; is the only evidence a refusal of this kind leaves (D103).
+      (when *atomic-commit-trail*
+        (wayland.server:log-message
+                         :warn "vt: the card refused an atomic commit (errno ~D); it named: ~A"
+                         (result-errno result)
+                         (format-atomic-commit-trail *atomic-commit-trail*)))
       (drm-failed 'drm-mode-atomic-commit
                   :errno (result-errno result) :path (drm-device-path device))))
   (values))

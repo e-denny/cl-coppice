@@ -2620,6 +2620,26 @@ scene's cursor.  No toplevel, because a cursor image is not a window."
       (ok (null (vt:vt-direct-scanout-candidate output scene))
           "shm memory is not a dma-buf and has no layout to name to a plane"))))
 
+(deftest an-atomic-refusal-can-say-what-it-asked-for
+  ;; EINVAL names no property and no value, so the request is the evidence -- and a
+  ;; request is its list of triples.  Recorded only while something is watching (D103).
+  (let ((cf.backend.drm:*atomic-commit-watching* t)
+        (cf.backend.drm:*atomic-commit-trail* '()))
+    (cf.backend.drm:note-atomic-property 60 :plane "FB_ID" 163)
+    (cf.backend.drm:note-atomic-property 114 :crtc "ACTIVE" 1)
+    (let ((line (cf.backend.drm:format-atomic-commit-trail
+                 cf.backend.drm:*atomic-commit-trail*)))
+      (ok (search "60/plane FB_ID=163" line)
+          (format nil "the plane's framebuffer is named: ~A" line))
+      (ok (search "114/crtc ACTIVE=1" line) "and the CRTC's ACTIVE")
+      (ok (< (search "60/plane" line) (search "114/crtc" line))
+          "in the order the request was built, not the reverse")))
+  (let ((cf.backend.drm:*atomic-commit-watching* nil)
+        (cf.backend.drm:*atomic-commit-trail* '()))
+    (cf.backend.drm:note-atomic-property 60 :plane "FB_ID" 1)
+    (ok (null cf.backend.drm:*atomic-commit-trail*)
+        "with nothing watching, building a request allocates no trail")))
+
 (deftest in-formats-is-read-through-its-offsets
   ;; The blob's one awkward idea: a modifier's format mask is 64 bits wide but the
   ;; table may be longer, so each entry says where into the table its mask starts.

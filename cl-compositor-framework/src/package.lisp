@@ -647,6 +647,11 @@ project keeps rather than works around.")
    #:open-drm-device-from-fd
    #:close-drm-device
    #:drm-device-open-p
+   #:atomic-set
+   #:format-atomic-commit-trail
+   #:*atomic-commit-trail*
+   #:*atomic-commit-watching*
+   #:note-atomic-property
    #:drm-descriptor-open-p
    #:drm-device-path
    #:drm-device-fd
