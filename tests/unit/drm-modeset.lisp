@@ -2579,7 +2579,7 @@ plane is drawing (D83), which is the state a fullscreen client leaves the deskto
         (ok (not direct-p) "and it was not a direct frame"))
       (ok (eq :commit (vt:vt-output-direct-refusal output))
           "the refusal is the commit's")
-      (ok (eq buffer (vt:vt-output-direct-refused output))
+      (ok (member buffer (vt:vt-output-direct-refused output))
           "and the buffer is remembered")
       (multiple-value-bind (event direct-p)
           (vt:vt-output-present-frame output compositor)
@@ -2613,6 +2613,40 @@ plane is drawing (D83), which is the state a fullscreen client leaves the deskto
           "the card's own words are kept for the log")
       (ok (search "(import)" (get-output-stream-string log))
           "and said once, as a kind"))))
+
+(deftest every-refused-buffer-is-remembered-not-just-the-last-one
+  ;; D124: a client hands us two or three buffers in rotation.  Remembering only the last
+  ;; refusal means the next frame retries the other one for ever -- measured on card1: 1982
+  ;; refusals, no composite, a frozen screen.
+  (with-vt-frames (output compositor :width 200 :height 150
+                                   :device-class 'refusing-flip-screen-device)
+    (let* ((scene (direct-scanout-scene output compositor))
+           (surface (dmabuf-client-surface compositor 200 150))
+           (first-buffer (srv:surface-current-buffer surface))
+           (second-buffer (dmabuf-buffer 200 150)))
+      (declare (ignore scene))
+      ;; Two buffers, one refusal each: the card will not take either.
+      (setf (recording-flip-error (vt:vt-output-device output)) ffi:+einval+)
+      (dotimes (attempt 2)
+        (declare (ignore attempt))
+        (setf (srv:surface-current-buffer surface)
+              (if (eq (srv:surface-current-buffer surface) first-buffer)
+                  second-buffer
+                  first-buffer))
+        (vt:vt-output-present-frame output compositor))
+      (ok (= 2 (length (vt:vt-output-direct-refused output)))
+          "both buffers are remembered")
+      ;; The third frame is the first buffer again: composite, do not retry.
+      (setf (recording-flip-error (vt:vt-output-device output)) nil
+            (srv:surface-current-buffer surface)
+            (if (eq (srv:surface-current-buffer surface) first-buffer)
+                second-buffer
+                first-buffer))
+      (multiple-value-bind (event direct-p)
+          (vt:vt-output-present-frame output compositor)
+        (declare (ignore event))
+        (ok (not direct-p)
+            "a buffer whose commit was refused is composited on its return")))))
 
 (deftest the-scannable-format-table-is-the-plane-s-own
   ;; D118: the dmabuf global offers the intersection of this table with what the renderer

@@ -7311,3 +7311,74 @@ same run), which are the same refusal seen on the plane the pointer uses.
 **The lesson.**  "Direct scanout engages" and "direct scanout is usable" are two measurements,
 and the gap between them is the flip *back*.  A gate that read `direct=1` and stopped would
 have called this a success while the screen was frozen.
+
+## D123 -- The two silent paths speak
+
+**Date:** 2026-11-30
+**Status:** measured gap, closed: `/tmp/console17.log` lost 1982 frames and said why for
+none of them.
+**Slice:** the run that followed D122
+
+D122 added a repair and a loss line, and the very next run produced neither: 1982 lost frames,
+`flips=3`, and a log of nothing but the card's per-commit refusals.  Two decisions were being
+made in silence:
+
+1. `vt-output-present` answers `:lost` for a screen taken away (EACCES) **or for a commit that
+   was accepted and never retired** (`:await-flip`, D86's stall) -- and logged nothing for
+   either.  A run where every frame is lost looked exactly like a run where every frame is
+   fine, except for one number in the statistics line.
+2. `vt-recover-screen` decided not to repair -- no plane, screen not ours, `:await-flip`, or
+   the three-attempt limit -- and said nothing about the decision.
+
+Both now say why, once per run: `vt: the screen refused a frame: <the card's words>` from the
+present, and `vt: a flip was refused (...); no modeset: <the reason>` from the repair that was
+not attempted.  The repair itself logs *before* it modesets, so a repair that hangs or is cut
+short still leaves its line.
+
+**Measured (in-process, no card):** the logging is asserted by the existing recovery tests; the
+probe that drives the real presenter path shows the lines in order:
+
+    vt: a flip was refused (QUEUE-PAGE-FLIP ... Invalid argument (errno 22)); repairing
+    the screen with a modeset
+    vt: a modeset put our buffer back -- the flip before it was refused (NIL)
+
+**The lesson.**  A refusal and a fallback are both decisions, and this session has now learned
+that three times over (D113, D116, D123): the branch that says nothing is the branch that costs
+a hardware run to find.
+
+## D124 -- A swapchain has more than one buffer
+
+**Date:** 2026-11-30
+**Status:** the actual reason `direct=` was 1 and every later frame was lost, measured from
+`/tmp/console16.log` and `/tmp/console17.log`.
+**Slice:** the freeze D122 could not repair, because it was never reached
+
+D121 remembered the client buffer whose commit the plane refused, so the next frame would
+composite instead of retrying a refused commit.  It remembered **one** buffer.  A Vulkan
+swapchain is two or three buffers in rotation, so the sequence was:
+
+    frame n:   buffer A -> direct commit -> refused -> A remembered
+    frame n+1: buffer B -> direct commit -> refused -> B remembered, A forgotten
+    frame n+2: buffer A -> direct commit -> refused ... for ever
+
+Every frame was a direct attempt, each one refused, and the composited path -- where D122's
+repair lives -- was never reached.  The logs fit exactly: `/tmp/console16.log` 4552 refusals in
+two long runs (2246 + 2302, the two buffers) and `/tmp/console17.log` 1982 (988 + 994), with
+`flips=3` and `direct=1`.
+
+**What changed:** the memory is a **list** of refused buffers, newest first, deduplicated, so a
+buffer that comes back is composited, and the whole swapchain is retired after one refusal each.
+A buffer the client has not shown us yet is still a fresh question, because a refusal can be
+about that buffer's memory rather than the card's mood.
+
+**Measured (in-process, no card):** 603 -> 604 tests, 0 failed.  Two buffers refused in turn are
+both remembered, and the first one's return is composited rather than retried.
+
+**What this does not do.**  It does not explain why card1 accepted the *first* client buffer's
+commit and refused every later one -- that is the next run's question, and with this fix the
+composited path is reachable, so D122's repair (and D123's line) will be what answers it.  It
+does not bound the list beyond the swapchain's own length, which is what it is for.
+
+**The lesson.**  "The next buffer is a fresh question" is true of a client that allocates per
+frame and false of every client with a swapchain, which is every client that draws at a frame
+rate.  One slot is a cache that assumes what the next frame will ask.

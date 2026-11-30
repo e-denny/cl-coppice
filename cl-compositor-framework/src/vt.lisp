@@ -140,11 +140,13 @@
    ;; it is named (D119), and that has to be a composited frame, not the end of the
    ;; session; the presenter turns this into one logged refusal.
    (direct-import-note :initform nil :accessor vt-output-direct-import-note)
-   ;; The client buffer whose *commit* the plane refused, if any.  Remembered so the
-   ;; next frame composites instead of trying the same refused commit thirty times a
-   ;; second: a buffer the card will not scan is a property of that memory, and the
-   ;; next buffer the client commits is a fresh question (D121).
-   (direct-refused :initform nil :accessor vt-output-direct-refused)
+   ;; The client buffers whose *commit* the plane refused.  A *list*, newest first, and
+   ;; not one slot: a client hands us two or three buffers in rotation, so remembering
+   ;; only the last refusal means each frame retries the other one -- measured on card1,
+   ;; where a two-buffer swapchain produced 1982 refusals and never fell back to
+   ;; compositing (D124).  A buffer the card will not scan is a property of that memory;
+   ;; a buffer the client has not shown us yet is a fresh question.
+   (direct-refused :initform '() :accessor vt-output-direct-refused)
    ;; How many times a refused flip has been repaired with a modeset in this run.  A
    ;; repair that keeps being needed is a repair that is not working, and three is enough
    ;; to know (D122).
@@ -970,7 +972,7 @@ card refused to name the buffer to the plane, and its own words are the detail (
                           (format nil "#x~8,'0X #x~X is not in the plane's IN_FORMATS"
                                   (render:dmabuf-buffer-fourcc buffer)
                                   (render:dmabuf-buffer-modifier buffer))))
-                 ((eq buffer (vt-output-direct-refused output))
+                 ((member buffer (vt-output-direct-refused output))
                   (values nil nil :commit
                           "the plane refused this buffer's framebuffer, so it is painted"))
                  (t (values buffer item))))))))))
@@ -1097,6 +1099,48 @@ accept when the frame is presented."
 (defparameter +screen-recovery-limit+ 3
   "How many refused flips in a run are repaired with a modeset before giving up.")
 
+(defun vt-skip-recovery (condition why)
+  "Say that a refused flip will not be repaired, and why.  Answers NIL."
+  (srv:log-message :warn "vt: a flip was refused (~A); no modeset: ~A" condition why)
+  nil)
+
+(defun vt-attempt-screen-recovery (output scanout condition)
+  "Program SCANOUT's CRTC with our own buffer again, and say what happened."
+  (let* ((device (drm:drm-scanout-device scanout))
+         ;; The buffer this frame was drawn into; a caller that presents without a
+         ;; preparer gets the one the screen would flip to next, which is the only honest
+         ;; guess and still a modeset to a buffer of ours.
+         (buffer (or (vt-output-current-buffer output)
+                     (drm:drm-scanout-next-buffer scanout)))
+         (framebuffer (drm:drm-add-framebuffer device buffer)))
+    (handler-case
+        (progn
+          (drm:drm-program-crtc
+           device
+           (drm:drm-scanout-crtc-id scanout)
+           framebuffer 0 0
+           (list (drm:drm-connector-id (drm:drm-scanout-connector scanout)))
+           (drm:drm-scanout-mode scanout))
+          (setf (drm:drm-scanout-front scanout)
+                (position buffer (drm:drm-scanout-buffers scanout)))
+          (incf (vt-output-screen-recoveries output))
+          (forget-vt-screen-contents output)
+          (srv:log-message
+           :warn
+           "vt: a modeset put our buffer back~@[ (the screen had shown #x~8,'0X + ~
+#x~X, ~Dx~D)~] -- the flip before it was refused (~A)"
+           (first (vt-output-direct-layout output))
+           (second (vt-output-direct-layout output))
+           (third (vt-output-direct-layout output))
+           (fourth (vt-output-direct-layout output))
+           condition)
+          t)
+      (drm:drm-error (second-condition)
+        (srv:log-message
+         :warn "vt: a flip was refused and the modeset that would repair it failed too: ~A"
+         second-condition)
+        nil))))
+
 (defun vt-recover-screen (output condition)
   "Put OUTPUT's own buffer back on the screen with a modeset, or answer NIL.
 
@@ -1104,62 +1148,30 @@ A flip changes one plane property by design (D83).  Measured on card1: after the
 direct frame the plane was showing a client's tiled dma-buf, and *every* later commit was
 refused with EINVAL -- the compositor's own flips, and the cursor plane's -- so the screen
 froze on the client's buffer (D122).  A modeset is the same picture by a call that is
-allowed to reprogram the timing, and SETCRTC is one, so that is the repair.  A plane is
-required because a screen with none has nothing for direct scanout to have left behind;
-the commit path is not asked about (SETCRTC works on both).
+allowed to reprogram the timing, and SETCRTC is one, so that is the repair.
 
 Not for a screen somebody took away (D84's lost frame is not ours to repair), and not more
 than +SCREEN-RECOVERY-LIMIT+ times: if a modeset does not settle it, a compositor that
-modesets every frame is a compositor that flickers instead of saying it cannot."
+modesets every frame is a compositor that flickers instead of saying it cannot.  Every
+answer -- repair or skip -- is said once, because a skipped repair is a decision (D123)."
   (let ((scanout (vt-output-scanout output)))
-    (when (and scanout
-               (drm:drm-scanout-plane scanout)
-               (not (drm:drm-error-not-master-p condition))
-               (not (eq :await-flip (drm:drm-error-operation condition)))
-               (< (vt-output-screen-recoveries output) +screen-recovery-limit+))
-      (let* ((device (drm:drm-scanout-device scanout))
-             ;; The buffer this frame was drawn into; a caller that presents without a
-             ;; preparer gets the one the screen would flip to next, which is the only
-             ;; honest guess and still a modeset to a buffer of ours.
-             (buffer (or (vt-output-current-buffer output)
-                         (drm:drm-scanout-next-buffer scanout)))
-             (framebuffer (drm:drm-add-framebuffer device buffer)))
-        (handler-case
-            (progn
-              (drm:drm-program-crtc
-               device
-               (drm:drm-scanout-crtc-id scanout)
-               framebuffer 0 0
-               (list (drm:drm-connector-id (drm:drm-scanout-connector scanout)))
-               (drm:drm-scanout-mode scanout))
-              (setf (drm:drm-scanout-front scanout)
-                    (position buffer (drm:drm-scanout-buffers scanout)))
-              (incf (vt-output-screen-recoveries output))
-              (forget-vt-screen-contents output)
-              (srv:log-message
-               :warn
-               "vt: a flip was refused (~A); a modeset put our buffer back~@[ (it had ~
-shown #x~8,'0X + #x~X, ~Dx~D)~]"
-               condition
-               (first (vt-output-direct-layout output))
-               (second (vt-output-direct-layout output))
-               (third (vt-output-direct-layout output))
-               (fourth (vt-output-direct-layout output)))
-              t)
-          (drm:drm-error (second-condition)
-            (srv:log-message
-             :warn "vt: a flip was refused and the modeset that would repair it failed too: ~A"
-             second-condition)
-            nil))))))
-
-(defun vt-note-screen-loss (output condition)
-  "Say what the screen refused to take, once in a run."
-  (unless (vt-output-screen-loss-note output)
-    (let ((note (princ-to-string condition)))
-      (setf (vt-output-screen-loss-note output) note)
-      (srv:log-message :warn "vt: the screen refused a frame: ~A" note)))
-  (incf (vt-output-lost-frames output))
-  :lost)
+    (cond
+      ((null scanout)
+       (vt-skip-recovery condition "the output is disabled"))
+      ((null (drm:drm-scanout-plane scanout))
+       (vt-skip-recovery condition "the screen has no primary plane"))
+      ((drm:drm-error-not-master-p condition)
+       (vt-skip-recovery condition "the screen is not ours"))
+      ((eq :await-flip (drm:drm-error-operation condition))
+       (vt-skip-recovery condition "the flip was accepted and never retired"))
+      ((>= (vt-output-screen-recoveries output) +screen-recovery-limit+)
+       (vt-skip-recovery condition
+                         (format nil "a modeset has already been tried ~D times"
+                                 (vt-output-screen-recoveries output))))
+      (t
+       (srv:log-message
+        :warn "vt: a flip was refused (~A); repairing the screen with a modeset" condition)
+       (vt-attempt-screen-recovery output scanout condition)))))
 
 (defun vt-output-present-composited (output)
   "Present the compositor's own buffer, repairing the screen if a flip refuses it.
@@ -1227,7 +1239,10 @@ hide in it."
                       (values :lost nil))
                      (t
                       (setf (vt-output-direct-p output) nil
-                            (vt-output-direct-refused output) buffer)
+                            (vt-output-direct-refused output)
+                            (cons buffer
+                                  (remove buffer (vt-output-direct-refused output)
+                                          :test #'eq)))
                       (release-vt-direct-framebuffer output)
                       (vt-note-direct-refusal output :commit
                                               (princ-to-string condition))
@@ -1238,6 +1253,19 @@ hide in it."
          (release-vt-direct-framebuffer output)
          (forget-vt-screen-contents output))
        (values (vt-output-present-composited output) nil)))))
+
+(defun vt-note-screen-loss (output condition)
+  "Say what the screen refused to take, once in a run; count the frame lost.
+
+The lost frame is D84's, the sentence is D123's: a run whose `lost=' climbs with nothing in
+the log is a run nobody can diagnose, and the two ways a frame is lost -- the screen was
+taken away, or the card refused the commit -- have different answers."
+  (unless (vt-output-screen-loss-note output)
+    (let ((note (princ-to-string condition)))
+      (setf (vt-output-screen-loss-note output) note)
+      (srv:log-message :warn "vt: the screen refused a frame: ~A" note)))
+  (incf (vt-output-lost-frames output))
+  :lost)
 
 (defun vt-output-present (output &key (timeout-ms 1000))
   "Present the frame drawn into OUTPUT's next buffer: its event, or :LOST.
@@ -1267,9 +1295,12 @@ has to see."
               ;; The commit was accepted and its completion never came: the card was
               ;; taken away between the two, and nothing will ever retire that flip.
               (eq :await-flip (drm:drm-error-operation condition)))
-          (progn (incf (vt-output-lost-frames output))
-                 (forget-vt-screen-contents output)
-                 :lost)
+          (progn (forget-vt-screen-contents output)
+                 ;; Said once, because a screen that loses every frame and a screen that
+                 ;; loses none read the same in a statistics line except for one number
+                 ;; (D123).  A VT switch is the ordinary case; a completion that never
+                 ;; comes is not, and this is the only place it was ever decided.
+                 (vt-note-screen-loss output condition))
           (error condition)))))
 
 ;;; ---------------------------------------------------------------------------
