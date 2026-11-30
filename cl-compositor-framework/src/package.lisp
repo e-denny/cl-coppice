@@ -883,6 +883,7 @@ project keeps rather than works around.")
    #:drm-scanout-upload-cursor
    #:drm-scanout-upload-cursor-rows
    #:drm-scanout-commit-cursor
+   #:drm-scanout-commit-cursor-framebuffer
    #:drm-scanout-hide-cursor
    #:drm-scanout-target
    #:drm-scanout-render
@@ -1237,6 +1238,8 @@ the compositor's (D58's DRM-SCANOUT-RENDER is what draws into the buffer).")
    #:vt-output-cursor-errors
    #:vt-output-lost-frames
    #:vt-direct-scanout-candidate
+   #:vt-output-cursor-buffer
+   #:vt-output-cursor-framebuffer
    #:vt-output-direct-buffer
    #:vt-output-direct-framebuffer
    #:vt-output-direct-frames

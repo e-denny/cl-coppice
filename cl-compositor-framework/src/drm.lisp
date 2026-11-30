@@ -2754,6 +2754,32 @@ nonblocking hide straight after a nonblocking show is EBUSY, and a blocking one 
     (incf (drm-scanout-cursor-moves scanout))
     (setf (drm-scanout-cursor-shown-p scanout) t)))
 
+(defun drm-scanout-commit-cursor-framebuffer (scanout framebuffer x y width height
+                                                    src-width src-height)
+  "Put the cursor plane at (X, Y) showing FRAMEBUFFER, sampled SRC-WIDTH x SRC-HEIGHT.
+
+The dma-buf cursor (D99): the pixels are a client's, named to the plane by the caller
+because the import's lifetime is the image's, so there is no upload here and no plane
+buffer involved.  SRC is the image's own size and CRTC the size it should appear at --
+the two numbers that make output scale and a client's buffer scale the same question.
+
+Blocking, for DRM-SCANOUT-COMMIT-CURSOR's reason: the kernel refuses two nonblocking
+commits on one plane that get ahead of each other (EBUSY), and a pointer has exactly
+that shape of traffic (D83)."
+  (let* ((device (drm-scanout-device scanout))
+         (plane-id (drm-plane-id (drm-scanout-cursor-plane scanout))))
+    (with-atomic-request (request device)
+      (atomic-set-plane device request plane-id "CRTC_ID" (drm-scanout-crtc-id scanout))
+      (atomic-set-plane device request plane-id "FB_ID" framebuffer)
+      (atomic-set-plane-rect device request plane-id
+                             :src-x 0 :src-y 0
+                             :src-width src-width :src-height src-height
+                             :crtc-x x :crtc-y y
+                             :crtc-width width :crtc-height height)
+      (atomic-commit device request 0))
+    (incf (drm-scanout-cursor-moves scanout))
+    (setf (drm-scanout-cursor-shown-p scanout) t)))
+
 (defun drm-scanout-hide-cursor (scanout)
   "Turn the cursor plane off.  Idempotent: hiding a hidden pointer is not a commit.
 

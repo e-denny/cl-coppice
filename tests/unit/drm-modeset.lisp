@@ -2452,6 +2452,76 @@ plane is drawing (D83), which is the state a fullscreen client leaves the deskto
         (ok (null (funcall candidate))
             "and a pointer the scene has to paint is a reason to composite")))))
 
+(defun cursor-image-surface (compositor buffer &key (scale 1) (hotspot-x 3) (hotspot-y 4))
+  "A client's pointer image: a surface with BUFFER and nothing else, installed as the
+scene's cursor.  No toplevel, because a cursor image is not a window."
+  (let* ((display (headless:compositor-display compositor))
+         (client (make-instance 'srv:client :id 78 :display display :fd -1))
+         (surface (make-instance 'cf:cf-surface
+                                 :client client :id 22 :interface nil :version 1))
+         (scene (headless:compositor-scene compositor)))
+    (setf (srv:surface-current-buffer surface) buffer
+          (srv:surface-buffer-scale surface) scale
+          (cf.scene:scene-cursor-surface scene) surface
+          (cf.scene:scene-cursor-hotspot-x scene) hotspot-x
+          (cf.scene:scene-cursor-hotspot-y scene) hotspot-y
+          (cf.scene:scene-cursor-visible-p scene) t)
+    surface))
+
+(defun dmabuf-buffer (width height &key (fourcc #x34325241) (modifier 0) (opaque-p t))
+  "A client's dma-buf buffer with its plane: what a pointer or a screenful arrives as."
+  (let ((buffer (make-instance 'render:dmabuf-buffer
+                               :width width :height height :fourcc fourcc
+                               :modifier modifier :opaque-p opaque-p)))
+    (setf (render:dmabuf-buffer-imports buffer) (list (cons :fake :fake))
+          (render:dmabuf-buffer-planes buffer)
+          (list (render:make-dmabuf-plane -1 0 (* 4 width) modifier)))
+    buffer))
+
+(deftest a-gpu-client-s-pointer-image-is-reported-as-a-dma-buf
+  ;; D83 refused this shape because there was no way to name a client's memory to a
+  ;; plane; D95 and D96 built it, so the pointer can now be sampled rather than
+  ;; copied -- and the answer says which of the three shapes it is (D99).
+  (with-vt-frames (output compositor :width 200 :height 150)
+    (let* ((buffer (dmabuf-buffer 24 24))
+           (surface (cursor-image-surface compositor buffer :scale 2
+                                          :hotspot-x 3 :hotspot-y 4)))
+      (declare (ignore surface))
+      (multiple-value-bind (kind image width height scale hotspot-x hotspot-y)
+          (vt::vt-cursor-image compositor)
+        (ok (eq :dmabuf kind) "a dma-buf pointer image is its own shape")
+        (ok (eq buffer image) "and it is the client's buffer, not a copy")
+        (ok (= 24 width) "at the image's own width")
+        (ok (= 24 height) "and height")
+        (ok (= 2 scale) "with the client's buffer scale")
+        (ok (and (= 3 hotspot-x) (= 4 hotspot-y)) "and its hotspot")))))
+
+(deftest a-cursor-dma-buf-is-imported-once-and-named-to-the-plane
+  (with-vt-frames (output compositor :width 200 :height 150)
+    (let* ((device (vt:vt-output-device output))
+           (buffer (dmabuf-buffer 24 24 :fourcc #x34325241 :modifier 0))
+           (first-id (vt::ensure-vt-cursor-framebuffer output buffer)))
+      (ok (plusp first-id) "the pointer image is named as a framebuffer")
+      (ok (= 1 (count :import-dmabuf (call-kinds device))) "its descriptor was imported")
+      (let ((call (find-call device :add-framebuffer2)))
+        (when call
+          (destructuring-bind (kind width height fourcc handle pitch offset modifier)
+              call
+            (declare (ignore kind handle))
+            (ok (= 24 width) "at the image's width")
+            (ok (= #x34325241 fourcc) "in ARGB8888, which a pointer has transparency in")
+            (ok (= 96 pitch) "with the stride its plane carries")
+            (ok (zerop offset) "from the offset it carries")
+            (ok (zerop modifier) "and the layout it carries"))))
+      (ok (= first-id (vt::ensure-vt-cursor-framebuffer output buffer))
+          "asking again is the same framebuffer")
+      (ok (= 1 (count :import-dmabuf (call-kinds device)))
+          "and not a second import")
+      (vt::release-vt-cursor-framebuffer output)
+      (ok (null (vt:vt-output-cursor-framebuffer output)) "releasing forgets it")
+      (ok (find :release-import (call-kinds device) :test #'eq)
+          "and gives the import back"))))
+
 (deftest a-direct-frame-flips-the-client-s-own-framebuffer
   ;; The frame itself: the client's memory is imported, named to the CRTC, and flipped
   ;; to -- instead of our next scanout buffer, which is the whole point (D98).  And the

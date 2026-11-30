@@ -115,6 +115,13 @@
    (direct-buffer :initform nil :accessor vt-output-direct-buffer)
    (direct-framebuffer :initform nil :accessor vt-output-direct-framebuffer)
    (direct-import :initform nil :accessor vt-output-direct-import)
+   ;; The dma-buf cursor (D99): the client image the plane is showing, the framebuffer
+   ;; that names it and the import that made the framebuffer.  Separate from the direct
+   ;; scanout slots on purpose -- the pointer and the screen can be different clients'
+   ;; memory at the same time, and one must not evict the other.
+   (cursor-buffer :initform nil :accessor vt-output-cursor-buffer)
+   (cursor-framebuffer :initform nil :accessor vt-output-cursor-framebuffer)
+   (cursor-import :initform nil :accessor vt-output-cursor-import)
    (direct-p :initform nil :accessor vt-output-direct-p)
    (direct-frames :initform 0 :accessor vt-output-direct-frames)
    ;; The machine's two clocks as they were at the last iteration, so a gap between
@@ -373,6 +380,9 @@ two are one function and why the device is closed even if the restore signalled.
       (forget-vt-frame-history output)
       (unwind-protect
            (when scanout
+             ;; The cursor's framebuffer before the scanout goes: a framebuffer left
+             ;; naming a client's memory outlives the import that made it (D99).
+             (release-vt-cursor-framebuffer output)
              (drm:drm-close-scanout scanout)
              ;; The seat closes the devices it handed out before this hook runs, so
              ;; the card's descriptor is usually already gone when the teardown
@@ -1032,6 +1042,57 @@ has to see."
 ;; (the client's surface, else the built-in arrow), the same hotspot arithmetic
 ;; (subtracted before scaling), the same visibility rule.
 
+(defun ensure-vt-cursor-framebuffer (output buffer)
+  "A framebuffer id naming BUFFER, a client's cursor dma-buf, to OUTPUT's cursor plane.
+
+Imported once per image and released when the image changes or the plane stops
+showing it (D99), which is D98's lifetime rule applied to the pointer.  A buffer the
+plane cannot scan answers NIL and the scene draws the pointer, as every refusal in
+this area does (D83)."
+  (or (and (eq buffer (vt-output-cursor-buffer output))
+           (vt-output-cursor-framebuffer output))
+      (let* ((scanout (vt-output-scanout output))
+             (plane (and scanout (first (render:dmabuf-buffer-planes buffer)))))
+        (when (and scanout plane)
+          (release-vt-cursor-framebuffer output)
+          (let* ((device (drm:drm-scanout-device scanout))
+                 (handle (drm:drm-import-dmabuf device (render:dmabuf-plane-fd plane))))
+            (multiple-value-bind (framebuffer)
+                (handler-case
+                    (values
+                     (drm:drm-add-framebuffer2
+                      device
+                      :width (render:dmabuf-buffer-width buffer)
+                      :height (render:dmabuf-buffer-height buffer)
+                      :fourcc (render:dmabuf-buffer-fourcc buffer)
+                      :handle handle
+                      :pitch (render:dmabuf-plane-stride plane)
+                      :offset (render:dmabuf-plane-offset plane)
+                      :modifier (render:dmabuf-buffer-modifier buffer)))
+                  (error (condition)
+                    (drm:drm-release-dmabuf-import device handle)
+                    (error condition)))
+              (setf (vt-output-cursor-buffer output) buffer
+                    (vt-output-cursor-framebuffer output) framebuffer
+                    (vt-output-cursor-import output) handle)
+              framebuffer))))))
+
+(defun release-vt-cursor-framebuffer (output)
+  "Give back the cursor's framebuffer and its import.  Idempotent."
+  (let ((scanout (vt-output-scanout output)))
+    (when scanout
+      (let ((device (drm:drm-scanout-device scanout)))
+        (when (vt-output-cursor-framebuffer output)
+          (ignore-errors
+            (drm:drm-release-framebuffer device (vt-output-cursor-framebuffer output))))
+        (when (vt-output-cursor-import output)
+          (ignore-errors
+            (drm:drm-release-dmabuf-import device (vt-output-cursor-import output)))))))
+  (setf (vt-output-cursor-buffer output) nil
+        (vt-output-cursor-framebuffer output) nil
+        (vt-output-cursor-import output) nil)
+  (values))
+
 (defun vt-cursor-image (compositor)
   "The pointer's pixels, as the cursor plane wants them.
 
@@ -1059,7 +1120,17 @@ rather than being approximated: the software path draws those correctly."
                      (max 1 (or (srv:surface-buffer-scale surface) 1))
                      (scene:scene-cursor-hotspot-x scene)
                      (scene:scene-cursor-hotspot-y scene))
-             (values nil))))
+                 ;; A GPU client's pointer image is a dma-buf, and since D95/D96 the
+                 ;; plane can sample one directly -- no copy, no plane buffer (D99).
+                 (if (and (typep buffer 'render:dmabuf-buffer)
+                          (render:buffer-drawable-p buffer))
+                     (values :dmabuf buffer
+                             (render:buffer-pixel-width buffer)
+                             (render:buffer-pixel-height buffer)
+                             (max 1 (or (srv:surface-buffer-scale surface) 1))
+                             (scene:scene-cursor-hotspot-x scene)
+                             (scene:scene-cursor-hotspot-y scene))
+                     (values nil)))))
       ((headless:compositor-cursor-visible-p compositor)
        (let ((cursor (scene:scene-cursor scene)))
          (values :octets (scene:image-node-octets cursor)
@@ -1135,6 +1206,24 @@ if even hiding fails, the next motion tries again."
                      (show second third fourth fifth sixth
                            (lambda ()
                              (drm:drm-scanout-upload-cursor scanout first second third))))
+                    (:dmabuf
+                     ;; first = the client's buffer, second/third = its pixel size,
+                     ;; fourth = its buffer scale, fifth/sixth = the hotspot.  No
+                     ;; upload: the plane samples the client's memory (D99).
+                     (let ((framebuffer (ensure-vt-cursor-framebuffer output first)))
+                       (unless (and framebuffer
+                                    (drm:drm-cursor-buffer-fits-p scanout second third))
+                         (return-from vt-output-cursor-plane-update :scene))
+                       (multiple-value-bind (device-x device-y device-width device-height)
+                           (drm:drm-cursor-plane-rect (scene:node-x cursor)
+                                                      (scene:node-y cursor)
+                                                      fifth sixth second third
+                                                      :scale scale
+                                                      :buffer-scale fourth)
+                         (drm:drm-scanout-commit-cursor-framebuffer
+                          scanout framebuffer device-x device-y device-width device-height
+                          second third))
+                       :plane))
                     (t
                      (drm:drm-scanout-hide-cursor scanout)
                      :plane)))))))))
