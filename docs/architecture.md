@@ -164,8 +164,10 @@ already obeyed: the buffer is the picture, and a plane is never asked to cut a p
 one. `xdg_toplevel.set_fullscreen` now configures the window at the output's layout size and
 the compositor places it at the origin (D115), which makes direct scanout -- the other half of
 5g -- reachable: one opaque dma-buf client buffer covering the screen goes straight to the
-plane, and anything else (a popup, a second window, a scaled pointer) composites.  Whether the
-card accepts that commit is the next hardware walk, so `direct=` is reachable, not yet reached.
+plane, and anything else (a popup, a second window, a scaled pointer) composites.  The first
+walk on card1 showed the configure and the coverage landing and `direct=` still zero, because
+the client was a shared-memory one (D116) and the card was never asked; a dma-buf client is what
+that walk still needs, and the refusal is now one log line naming the clause it failed.
 
 ## 2. Packages
 

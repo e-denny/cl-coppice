@@ -129,6 +129,12 @@
    (cursor-import :initform nil :accessor vt-output-cursor-import)
    (direct-p :initform nil :accessor vt-output-direct-p)
    (direct-frames :initform 0 :accessor vt-output-direct-frames)
+   ;; Why the last frame could not go straight to the plane, and how many different
+   ;; reasons this run has reported (D116).  The reason a person reads is in the log;
+   ;; these two are what makes it once per kind rather than per frame, and they are
+   ;; readable, because a refusal nobody can count is a refusal nobody can fix.
+   (direct-refusal :initform nil :accessor vt-output-direct-refusal)
+   (direct-refusals :initform 0 :accessor vt-output-direct-refusals)
    ;; The machine's two clocks as they were at the last iteration, so a gap between
    ;; them -- the time the machine was suspended -- can be noticed at all (D63).
    (last-boottime :initform nil :accessor vt-output-last-boottime)
@@ -861,6 +867,89 @@ signalling one (D84)."
 ;; read as packed shows a mosaic, not a warning), so every condition here is a refusal
 ;; unless it is certainly true.
 
+(defun vt-direct-scanout-decision (output scene)
+  "Whether this frame is one client buffer that can go straight to the plane.
+
+Answers (values BUFFER ITEM) for a direct frame, or (values NIL NIL REASON DETAIL) for a
+composited one -- four values either way, so a caller can destructure once and a test can ask
+for the reason without knowing which kind of frame it was.  REASON names the first clause of
+D97's refusal list that failed, in the order the checks are made, and DETAIL is the line a
+person reads: a run whose `direct=' is zero and whose log says nothing is a run that cannot be
+diagnosed, which is D113's argument about `cursorerr=' made about direct scanout.
+
+The refusal list, in order: `:no-scanout' (the output is disabled), `:no-plane' (the legacy
+path: no plane object), `:no-formats' (IN_FORMATS was never read), `:pointer' (the scene has
+to paint the pointer), `:items' (not exactly one thing is drawn), `:not-a-buffer', `:shm'
+(a shared-memory buffer nothing can scan), `:not-drawable', `:transparent' (a buffer with
+alpha needs what is behind it), `:offset' (the window is not at the origin), `:covering'
+(an edge is left bare) and `:layout' (the plane's table does not list this format and
+modifier)."
+  (let ((scanout (vt-output-scanout output)))
+    (cond
+      ((null scanout)
+       (values nil nil :no-scanout "the output is disabled"))
+      ((null (drm:drm-scanout-plane scanout))
+       ;; The requirement is the plane, not the commit path: the plane carries the
+       ;; IN_FORMATS table this decision is made against, and a screen with no plane
+       ;; object has no table to ask -- the legacy SETCRTC path, where a layout cannot
+       ;; be checked.  (A legacy PAGE_FLIP can name any framebuffer, so if a legacy
+       ;; screen ever learns its plane, this is the one clause that changes.)
+       (values nil nil :no-plane "the screen has no primary plane (legacy path)"))
+      ((null (drm:drm-scanout-in-formats scanout))
+       (values nil nil :no-formats "the primary plane's IN_FORMATS was not read at open"))
+      ((and (scene:scene-cursor-visible-p scene)
+            (not (scene:scene-cursor-drawn-elsewhere-p scene)))
+       (values nil nil :pointer "the pointer is painted into the frame, not on its own plane"))
+      (t
+       (let ((drawn (remove-if #'scene:draw-item-cursor-p
+                               (scene:scene-draw-list scene))))
+         (if (/= 1 (length drawn))
+             (values nil nil :items
+                     (format nil "~D things are drawn, not one client window"
+                             (length drawn)))
+             (let* ((item (first drawn))
+                    (buffer (scene:draw-item-buffer item)))
+               (cond
+                 ((not (eq (scene:draw-item-kind item) :buffer))
+                  (values nil nil :not-a-buffer
+                          (format nil "the frame is a ~(~A~), not a client's buffer"
+                                  (scene:draw-item-kind item))))
+                 ((not (typep buffer 'render:dmabuf-buffer))
+                  (values nil nil :shm
+                          (format nil "the client's buffer is a ~A; only a dma-buf is scanned"
+                                  (class-name (class-of buffer)))))
+                 ((not (render:buffer-drawable-p buffer))
+                  (values nil nil :not-drawable "the client's buffer cannot be read right now"))
+                 ((not (render:buffer-opaque-p buffer))
+                  (values nil nil :transparent
+                          "the client's buffer has alpha, so what is behind it matters"))
+                 ((or (not (zerop (scene:draw-item-x item)))
+                      (not (zerop (scene:draw-item-y item))))
+                  (values nil nil :offset
+                          (format nil "the window starts at (~D, ~D), not at the screen's origin"
+                                  (scene:draw-item-x item) (scene:draw-item-y item))))
+                 ((or (< (scene:draw-item-width item) (vt-output-width output))
+                      (< (scene:draw-item-height item) (vt-output-height output)))
+                  ;; An edge left bare is a background only the compositor can paint.
+                  (values nil nil :covering
+                          (format nil "the window is ~Dx~D at (~D, ~D), the screen ~Dx~D"
+                                  (scene:draw-item-width item)
+                                  (scene:draw-item-height item)
+                                  (scene:draw-item-x item)
+                                  (scene:draw-item-y item)
+                                  (vt-output-width output)
+                                  (vt-output-height output))))
+                 ((not (drm:drm-format-supported-p
+                        (drm:drm-scanout-in-formats scanout)
+                        (drm:drm-scanout-modifiers scanout)
+                        (render:dmabuf-buffer-fourcc buffer)
+                        (render:dmabuf-buffer-modifier buffer)))
+                  (values nil nil :layout
+                          (format nil "#x~8,'0X #x~X is not in the plane's IN_FORMATS"
+                                  (render:dmabuf-buffer-fourcc buffer)
+                                  (render:dmabuf-buffer-modifier buffer))))
+                 (t (values buffer item))))))))))
+
 (defun vt-direct-scanout-candidate (output scene)
   "The one client buffer that can go straight to the plane for this frame, or NIL.
 
@@ -869,40 +958,11 @@ covers it, in a layout the plane says it will scan (D96), with the pointer on it
 plane or absent.  Everything else -- a popup, a second window, the switcher, a
 non-opaque buffer, a pointer the scene has to paint, a legacy (non-atomic) screen, an
 uncovered edge, a shared-memory buffer nothing can scan -- answers NIL and the frame
-composites, which is what it did before this existed."
-  (let ((scanout (vt-output-scanout output)))
-    (when (and scanout
-               ;; The requirement is the plane, not the commit path: the plane carries
-               ;; the IN_FORMATS table this decision is made against, and a screen with
-               ;; no plane object has no table to ask -- the legacy SETCRTC path, where
-               ;; a layout cannot be checked.  (A legacy PAGE_FLIP can name any
-               ;; framebuffer, so if a legacy screen ever learns its plane, this is the
-               ;; one line that changes.)
-               (drm:drm-scanout-plane scanout)
-               (drm:drm-scanout-in-formats scanout)
-               (or (not (scene:scene-cursor-visible-p scene))
-                   (scene:scene-cursor-drawn-elsewhere-p scene)))
-      (let ((drawn (remove-if #'scene:draw-item-cursor-p
-                              (scene:scene-draw-list scene))))
-        (when (= 1 (length drawn))
-          (let* ((item (first drawn))
-                 (buffer (scene:draw-item-buffer item)))
-            (when (and (eq (scene:draw-item-kind item) :buffer)
-                       (typep buffer 'render:dmabuf-buffer)
-                       (render:buffer-drawable-p buffer)
-                       (render:buffer-opaque-p buffer)
-                       ;; The item covers the output exactly: an edge left bare is a
-                       ;; background only the compositor can paint.
-                       (zerop (scene:draw-item-x item))
-                       (zerop (scene:draw-item-y item))
-                       (>= (scene:draw-item-width item) (vt-output-width output))
-                       (>= (scene:draw-item-height item) (vt-output-height output))
-                       (drm:drm-format-supported-p
-                        (drm:drm-scanout-in-formats scanout)
-                        (drm:drm-scanout-modifiers scanout)
-                        (render:dmabuf-buffer-fourcc buffer)
-                        (render:dmabuf-buffer-modifier buffer)))
-              (values buffer item))))))))
+composites, which is what it did before this existed.  VT-DIRECT-SCANOUT-DECISION says
+which of those it was."
+  (multiple-value-bind (buffer item)
+      (vt-direct-scanout-decision output scene)
+    (when buffer (values buffer item))))
 
 (defun ensure-vt-direct-framebuffer (output buffer)
   "A framebuffer id naming BUFFER's dma-buf to OUTPUT's CRTC, imported at most once.
@@ -959,6 +1019,20 @@ buffer."
         (vt-output-direct-import output) nil)
   (values))
 
+(defun vt-note-direct-refusal (output reason detail)
+  "Say why this frame was composited, once per kind of refusal per run.
+
+A run whose `direct=' is zero and whose log says nothing is a run nobody can diagnose;
+that is D113's argument about `cursorerr=' made about direct scanout.  Once per kind,
+because the answer repeats every frame (30 times a second on a 4K screen), and a reason
+that changes -- the client committing a dma-buf after a first shm frame, a pointer
+arriving, a popup -- is logged when it changes, which is when it is news."
+  (unless (eq reason (vt-output-direct-refusal output))
+    (setf (vt-output-direct-refusal output) reason)
+    (incf (vt-output-direct-refusals output))
+    (srv:log-message :info "vt: no direct scanout (~(~A~)): ~A" reason detail)
+    t))
+
 (defun vt-output-present-frame (output compositor)
   "Present this frame: a client's buffer straight to the plane when allowed, else ours.
 
@@ -970,9 +1044,10 @@ must paint whole (the same rule a lost frame gets, D84).
 A direct frame is still a frame: the sequence advanced in the preparer and the flip is
 counted here, so sequence minus flips stays 0 across the transition and a stall cannot
 hide in it."
-  (multiple-value-bind (buffer item)
-      (vt-direct-scanout-candidate output (headless:compositor-scene compositor))
+  (multiple-value-bind (buffer item reason detail)
+      (vt-direct-scanout-decision output (headless:compositor-scene compositor))
     (declare (ignore item))
+    (unless buffer (vt-note-direct-refusal output reason detail))
     (cond
       (buffer
        (let ((framebuffer (ensure-vt-direct-framebuffer output buffer)))

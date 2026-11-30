@@ -2468,6 +2468,90 @@ plane is drawing (D83), which is the state a fullscreen client leaves the deskto
         (ok (null (funcall candidate))
             "and a pointer the scene has to paint is a reason to composite")))))
 
+(deftest direct-scanout-names-the-clause-that-refused
+  ;; D97's refusal list was a list with no voice: a card run with `direct=' at zero said
+  ;; nothing about which clause refused, which is the state the first fullscreen run on
+  ;; card1 left us in (D116).  Every clause now answers with a reason and a line.
+  (with-vt-frames (output compositor :width 200 :height 150)
+    (let* ((scene (direct-scanout-scene output compositor))
+           (surface (dmabuf-client-surface compositor 200 150))
+           (buffer (srv:surface-current-buffer surface)))
+      (flet ((reason () (nth-value 2 (vt:vt-direct-scanout-decision output scene)))
+             (detail () (nth-value 3 (vt:vt-direct-scanout-decision output scene))))
+        (ok (null (reason)) "a fullscreen dma-buf client has nothing to explain")
+        (setf (render:dmabuf-buffer-opaque-p buffer) nil)
+        (ok (eq :transparent (reason)) "alpha is named as the reason")
+        (ok (search "alpha" (detail)) "and the line says what it means")
+        (setf (render:dmabuf-buffer-opaque-p buffer) t)
+        (cf.scene:set-node-position (cf:surface-scene-node surface) 16 0)
+        (ok (eq :offset (reason)) "a window away from the origin is named")
+        (cf.scene:set-node-position (cf:surface-scene-node surface) 0 0)
+        (setf (render:dmabuf-buffer-modifier buffer) #x1234)
+        (ok (eq :layout (reason)) "a layout the plane never listed is named")
+        (ok (search "IN_FORMATS" (detail)) "with the table it was checked against")
+        (setf (render:dmabuf-buffer-modifier buffer) 0)
+        (setf (render:dmabuf-buffer-width buffer) 100)
+        (ok (eq :covering (reason)) "a window narrower than the screen is named")
+        (ok (search "the screen 200x150" (detail)) "with both sizes")
+        (setf (render:dmabuf-buffer-width buffer) 200)
+        (setf (cf.scene:scene-cursor-visible-p scene) t
+              (cf.scene:scene-cursor-drawn-elsewhere-p scene) nil)
+        (ok (eq :pointer (reason)) "a pointer in the frame is named")
+        (setf (cf.scene:scene-cursor-visible-p scene) nil)
+        (client-surface compositor (dmabuf-buffer 50 50))
+        (ok (eq :items (reason)) "a second window is named")))))
+
+(deftest a-shared-memory-client-is-refused-as-a-shared-memory-client
+  ;; The clause that matters most for the phase-5 gate: an EGL client in this image can
+  ;; be handed wl_shm buffers (Mesa's swrast Wayland path), and nothing can scan those.
+  ;; The line has to say so, or the next reader looks at the plane's format table first.
+  (with-vt-frames (output compositor :width 200 :height 150)
+    (let* ((scene (direct-scanout-scene output compositor))
+           (buffer (make-instance 'srv:shm-buffer :pool nil :offset 0
+                                                :width 200 :height 150
+                                                :stride 800 :format 1))
+           (surface (client-surface compositor buffer)))
+      (declare (ignore surface))
+      (multiple-value-bind (candidate item reason detail)
+          (vt:vt-direct-scanout-decision output scene)
+        (declare (ignore item))
+        (ok (null candidate) "a shared-memory buffer cannot go to the plane")
+        (ok (eq :shm reason) "and the reason is the buffer's kind, not its layout")
+        (ok (search "SHM-BUFFER" detail)
+            "the line names what the buffer actually is")))))
+
+(deftest a-direct-scanout-refusal-is-reported-once-per-kind
+  ;; Once per kind, not once per frame: the reason repeats 30 times a second on a 4K
+  ;; screen, and a reason that changes is the moment there is something to read.
+  (with-vt-frames (output compositor :width 200 :height 150)
+    (let* ((scene (direct-scanout-scene output compositor))
+           (surface (dmabuf-client-surface compositor 200 150))
+           (buffer (srv:surface-current-buffer surface))
+           (log (make-string-output-stream))
+           (srv:*log-level* :info)
+           (srv:*log-stream* log))
+      (setf (render:dmabuf-buffer-opaque-p buffer) nil)
+      (vt:vt-output-present-frame output compositor)
+      (ok (= 1 (vt:vt-output-direct-refusals output)) "the first refusal is reported")
+      (ok (eq :transparent (vt:vt-output-direct-refusal output)) "with its reason")
+      (vt:vt-output-present-frame output compositor)
+      (ok (= 1 (vt:vt-output-direct-refusals output))
+          "the same reason on the next frame is not news")
+      (setf (render:dmabuf-buffer-opaque-p buffer) t)
+      (cf.scene:set-node-position (cf:surface-scene-node surface) 16 0)
+      (vt:vt-output-present-frame output compositor)
+      (ok (= 2 (vt:vt-output-direct-refusals output))
+          "a different reason is reported when it changes")
+      (ok (eq :offset (vt:vt-output-direct-refusal output)))
+      (let* ((text (get-output-stream-string log))
+             (lines (remove-if-not (lambda (line) (search "no direct scanout" line))
+                                   (uiop:split-string text
+                                                      :separator '(#\Newline)))))
+        (ok (= 2 (length lines))
+            (format nil "two lines, one per kind: ~S" lines))
+        (ok (search "(transparent)" (first lines)) "the reason is named in the first")
+        (ok (search "(offset)" (second lines)) "and in the second")))))
+
 (defun cursor-image-surface (compositor buffer &key (scale 1) (hotspot-x 3) (hotspot-y 4))
   "A client's pointer image: a surface with BUFFER and nothing else, installed as the
 scene's cursor.  No toplevel, because a cursor image is not a window."
