@@ -683,6 +683,12 @@ needs a seat that is usable now, which is what dispatch inside OPEN-SESSION is f
             ;; Three hooks, one call: the repairer that copies a missed frame out of the
             ;; other scanout buffer is the one that is silent when forgotten (D75).
             (vt:install-vt-frame-hooks tinywl output :frame-log frame-log)
+            ;; Which way the screen is programmed, said once: atomic commits and the
+            ;; legacy fallback keep different state (the plane list, its formats, the
+            ;; cursor plane), and a fallback nobody logged is a whole set of features
+            ;; -- the pointer on a plane (D83), direct scanout (D97) -- quietly gone
+            ;; with nothing in the log to say why.
+            (log-screen-path output)
             ;; A VT switch back is a screen that must be redrawn, and the seat's
             ;; hook is the only thing that knows it happened.
             (seat:add-session-enable-hook
@@ -772,6 +778,7 @@ asked for -- before the display cycle, so it is this cycle's frame."
                               (or (vt:vt-output-connector-name output) "the connector"))
              (cf:request-frame (session-compositor session)))
             ((:replugged :reprogrammed)
+             (log-screen-path output)
              (let* ((compositor (session-compositor session))
                     (scale (cf:compositor-scale compositor))
                     (width (max 1 (floor (vt:vt-output-width output) scale)))
@@ -936,6 +943,19 @@ which is exactly the question a descriptor that survives a switch asks (D86)."
                            switches lost (or seatclosed 0) (or direct 0) seat input)
                    "")
                (if consed (format nil " consed=~DMB gctime=~,1Fs" consed gc) "")))
+
+(defun log-screen-path (output)
+  "Say how OUTPUT's screen is programmed: atomic commits, or the fallback and why.
+
+The atomic path is what carries the plane list, its IN_FORMATS and the cursor plane;
+the legacy one carries none of them, so every plane-shaped feature is simply absent.
+Nothing said which path a run took until this line existed (D101)."
+  (let ((scanout (and output (vt:vt-output-scanout output))))
+    (when scanout
+      (srv:log-message
+       :info "tinywl: screen ~:[by legacy SETCRTC/PAGE_FLIP~;by atomic commits~]~@[ (~A)~]"
+       (cf.backend.drm:drm-scanout-atomic-p scanout)
+       (cf.backend.drm:drm-scanout-atomic-note scanout)))))
 
 (defun stats-line (session)
   (let* ((compositor (session-compositor session))
