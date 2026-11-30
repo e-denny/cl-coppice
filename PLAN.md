@@ -582,11 +582,12 @@ unexplained rather than fixed.
   card1 since 5g**, D112-D114: a client's shm cursor image or the built-in arrow goes to
   the plane whole, a dma-buf image is sampled by it, a turned or scaled image keeps the
   composited pointer, and a motion the plane handles costs no frame); direct scanout for
-  fullscreen buffers when the format/modifier allows (**`set_fullscreen` landed as 5g/D115**:
-  a client asking for fullscreen is configured at the output's layout size and moved to its
-  origin; **the dmabuf feedback is now the primary plane's scannable set (D118)**, so a client
-  allocates a layout the plane can show rather than one it merely can import.  What is left is
-  the card accepting the framebuffer and the plane commit, which is the next hardware run).
+  fullscreen buffers when the format/modifier allows (**landed as 5g, measured on card1**:
+  `direct=t` on 891 of 893 frames for 30 s, `lost=0`, zero refusals, the pointer on its own
+  plane, 30 fps -- D115, D118, D120-D126.  A fullscreen client is configured at the output's
+  size, the dmabuf feedback is the plane's scannable set, the framebuffer is named with its
+  modifier, and a client framebuffer is retired rather than released.  What is left is the
+  disengage half -- a popup over a directly scanned client -- and a soak).
 - `wl_shm` gains the remaining formats and `wl_shm.release`.
 
 **Exit gate**
