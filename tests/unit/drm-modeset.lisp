@@ -2493,6 +2493,73 @@ plane is drawing (D83), which is the state a fullscreen client leaves the deskto
                                    :errno ffi:+einval+ :path "/dev/dri/card0"))
       (call-next-method)))
 
+(defclass modeset-repairs-screen-device (pixel-screen-device)
+  ()
+  (:documentation "A card whose flip is refused until a modeset re-establishes the screen."))
+
+(defmethod drm:drm-program-crtc ((device modeset-repairs-screen-device)
+                                 crtc-id framebuffer-id x y connector-ids mode)
+  (call-next-method)
+  ;; The repair: after the modeset the card takes flips again.
+  (setf (recording-flip-error device) nil))
+
+(deftest a-refused-flip-is-repaired-with-a-modeset
+  ;; D122: after the first direct frame, card1 refused every later commit -- the
+  ;; compositor's own and the cursor plane's -- and the screen froze on the client's buffer.
+  ;; SETCRTC is the same picture by a call allowed to reprogram the timing, so it repairs it.
+  (with-vt-frames (output compositor :width 200 :height 150
+                                   :device-class 'modeset-repairs-screen-device)
+    (let* ((scene (direct-scanout-scene output compositor))
+           (surface (dmabuf-client-surface compositor 200 150))
+           (device (vt:vt-output-device output))
+           (log (make-string-output-stream))
+           (srv:*log-level* :info)
+           (srv:*log-stream* log))
+      (declare (ignore surface))
+      ;; A pointer the scene has to paint: this frame composites, so it is a flip.
+      (setf (cf.scene:scene-cursor-drawn-elsewhere-p scene) nil
+            (cf.scene:scene-cursor-visible-p scene) t
+            (recording-flip-error device) ffi:+einval+)
+      (multiple-value-bind (event direct-p)
+          (vt:vt-output-present-frame output compositor)
+        (ok (not direct-p) "the frame was composited")
+        (ok (not (eq :lost event)) "and it reached the screen after the repair"))
+      (ok (= 1 (vt:vt-output-screen-recoveries output)) "one modeset was enough")
+      (ok (find :set-crtc (recording-calls device) :key #'first)
+          "SETCRTC is what repaired it")
+      (ok (search "a modeset put our buffer back"
+                  (get-output-stream-string log))
+          "and it said so"))))
+
+(deftest a-flip-that-no-modeset-repairs-is-a-lost-frame-and-one-line
+  ;; A repair that keeps being needed is not working: three modesets to know, then the
+  ;; frame is lost and the card's words are said once.
+  (with-vt-frames (output compositor :width 200 :height 150)
+    (let* ((scene (direct-scanout-scene output compositor))
+           (surface (dmabuf-client-surface compositor 200 150))
+           (device (vt:vt-output-device output))
+           (log (make-string-output-stream))
+           (srv:*log-level* :info)
+           (srv:*log-stream* log))
+      (declare (ignore surface))
+      (setf (cf.scene:scene-cursor-drawn-elsewhere-p scene) nil
+            (cf.scene:scene-cursor-visible-p scene) t
+            (recording-flip-error device) ffi:+einval+)
+      (dotimes (frame 5)
+        (declare (ignore frame))
+        (multiple-value-bind (event direct-p)
+            (vt:vt-output-present-frame output compositor)
+          (declare (ignore direct-p))
+          (ok (eq :lost event) "every frame is lost, none kills the session")))
+      (ok (= vt:+screen-recovery-limit+ (vt:vt-output-screen-recoveries output))
+          "the modeset is tried three times, not once per frame")
+      (let ((lines (remove-if-not (lambda (line) (search "refused a frame" line))
+                                  (uiop:split-string
+                                   (get-output-stream-string log)
+                                   :separator '(#\Newline)))))
+        (ok (= 1 (length lines))
+            (format nil "the loss is said once, with the card's words: ~S" lines))))))
+
 (deftest a-refused-direct-commit-is-a-lost-frame-not-a-dead-session
   ;; D121: the direct flip is the one call that carries a client's framebuffer to the
   ;; plane.  A card that refuses it must not end the session, and the same refused

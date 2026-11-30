@@ -1241,8 +1241,12 @@ Preconditions the automated clauses cannot arrange for themselves:
       to name the client's buffer, and its own words follow (D119) -- an `Invalid argument`
       from `ADDFB2WITHMODIFIERS` meant a modifier the kernel was not told about or a layout
       of more planes than one framebuffer named (D120); `(commit)` is the flip itself being
-      refused, which is a lost frame and a composited one after it (D121).  **Look at the
-      screen** as well:
+      refused, which is a lost frame and a composited one after it (D121).  **Walked
+      2026-11-30 and it engaged**: `/tmp/console16.log` + `/tmp/frames16.log` show
+      `direct=t` on frame 3 with a Vulkan client's dma-buf on the plane -- and then every
+      later flip refused with EINVAL (`flips=3 lost=4549`), so the screen froze on the
+      client's buffer (D122).  A refused flip is now repaired with a modeset and logged with
+      the layout the screen had been showing.  **Look at the screen** as well:
       `direct=` proves the card took the buffer, not that it holds the right picture
 - [x] the VT keys with a compositor holding the keyboard: `Ctrl+Alt+F1` away from
       `cl-tinywl`, `Ctrl+Alt+F2` back to it, window still open. **Walked 2026-11-27** (it
