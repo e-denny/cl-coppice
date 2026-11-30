@@ -2702,6 +2702,27 @@ scene's cursor.  No toplevel, because a cursor image is not a window."
     (ok (search "nothing is cleared" unasked)
         (format nil "a probe that could not ask must not read as an answer: ~A" unasked))))
 
+(deftest a-pointer-sized-picture-is-the-shape-a-fix-would-commit
+  ;; The sweep named the crop; the one variable it leaves open is whether the picture
+  ;; may simply be the pointer's own size.  The line has to say which of the two the
+  ;; run measured, because the fix is only the second (D108).
+  (let ((accepted (cf.backend.drm:format-cursor-small-picture 103 nil)))
+    (ok (search "at the pointer's size" accepted) "the shape is named")
+    (ok (search "accepted" accepted)
+        (format nil "an accepted small picture is called accepted: ~A" accepted))
+    (ok (search "a crop of a larger one is what the plane refuses" accepted)
+        "and it points at the crop, not at the picture"))
+  (let ((refused (cf.backend.drm:format-cursor-small-picture 103 22)))
+    (ok (search "errno 22" refused) "a refusal carries the kernel's number")
+    (ok (search "the crop is not the only difference" refused)
+        (format nil "and is not read as a crop answer: ~A" refused)))
+  (let ((not-needed (cf.backend.drm:format-cursor-small-picture 103 :not-needed)))
+    (ok (search "already showed its whole framebuffer" not-needed)
+        "a probe with nothing to add says so rather than claiming a result"))
+  (let ((unasked (cf.backend.drm:format-cursor-small-picture 103 :unknown)))
+    (ok (search "not proven in advance" unasked)
+        (format nil "a probe that could not ask is not an acceptance: ~A" unasked))))
+
 (deftest in-formats-is-read-through-its-offsets
   ;; The blob's one awkward idea: a modifier's format mask is 64 bits wide but the
   ;; table may be longer, so each entry says where into the table its mask starts.

@@ -2851,6 +2851,29 @@ cursor plane takes the picture whole, so only the subrectangle was refused)."
                   (t
                    "the framebuffer itself: format, layout or size")))))
 
+(defun format-cursor-small-picture (plane-id errno)
+  "Whether a whole picture the pointer's own size is accepted (D108).
+
+ERRNO is what a framebuffer of exactly the refused request's source size answered when
+shown whole, or NIL for accepted.  :NOT-NEEDED when the refused request already showed
+its whole framebuffer, so the question is the same one the sweep asked."
+  (declare (type (or null integer (eql :unknown) (eql :not-needed)) errno))
+  (format nil "vt: cursor picture at the pointer's size on plane ~D: ~A -- ~A"
+          plane-id
+          (cond ((eq errno :not-needed) "the refused request already showed its whole framebuffer")
+                ((eq errno :unknown) "not asked")
+                (errno (format nil "errno ~D~@[ (~A)~]" errno
+                               (ignore-errors (ffi:strerror errno))))
+                (t "accepted"))
+          (cond ((eq errno :not-needed)
+                 "nothing to add: the crop was already named")
+                ((eq errno :unknown)
+                 "so the fix is not proven in advance, only the crop is implicated")
+                ((null errno)
+                 "so the framebuffer is the pointer: a crop of a larger one is what the plane refuses")
+                (t
+                 "so the crop is not the only difference: a small whole picture is refused too"))))
+
 (defun drm-scanout-probe-cursor-commit (scanout framebuffer x y width height
                                                           src-width src-height
                                                           &key
@@ -2901,7 +2924,30 @@ asked about."
                                              :height framebuffer-height
                                              :src-width framebuffer-width
                                              :src-height framebuffer-height)
-                   (drm-error () :unknown)))))
+                   (drm-error () :unknown))))
+           (show-at-pointer-size ()
+             ;; The variable the two probes above leave open: a whole framebuffer that is
+             ;; the *pointer's* size, not the plane's maximum.  This is the shape a fix
+             ;; would commit, so the run that asks it also tests the fix in advance.
+             ;; Created for the question, destroyed with it, and never mapped: no pixel
+             ;; is touched and nothing is programmed (D108).
+             (if (and (= src-width framebuffer-width) (= src-height framebuffer-height))
+                 :not-needed
+                 (let ((buffer nil))
+                   (unwind-protect
+                        (handler-case
+                            (progn
+                              (setf buffer (drm-create-dumb device src-width src-height
+                                                            :depth 32))
+                              (drm-add-framebuffer device buffer)
+                              (drm-probe-atomic-plane
+                               device :plane-id plane-id :crtc-id crtc-id
+                                      :framebuffer (dumb-buffer-framebuffer-id buffer)
+                                      :x 0 :y 0 :width src-width :height src-height
+                                      :src-width src-width :src-height src-height))
+                          (drm-error () :unknown))
+                     (when buffer
+                       (ignore-errors (drm-destroy-dumb device buffer))))))))
       (let ((bare (probe nil))
             (full (probe t)))
         (wayland.server:log-message :warn "~A"
@@ -2910,6 +2956,9 @@ asked about."
                                     (format-cursor-sweep plane-id
                                                          (show-whole cursor-plane)
                                                          (show-whole primary-plane)))
+        (wayland.server:log-message :warn "~A"
+                                    (format-cursor-small-picture plane-id
+                                                                 (show-at-pointer-size)))
         (values bare full)))))
 
 (defun drm-scanout-commit-cursor (scanout x y width height)
