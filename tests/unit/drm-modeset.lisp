@@ -2702,26 +2702,42 @@ scene's cursor.  No toplevel, because a cursor image is not a window."
     (ok (search "nothing is cleared" unasked)
         (format nil "a probe that could not ask must not read as an answer: ~A" unasked))))
 
-(deftest a-pointer-sized-picture-is-the-shape-a-fix-would-commit
-  ;; The sweep named the crop; the one variable it leaves open is whether the picture
-  ;; may simply be the pointer's own size.  The line has to say which of the two the
-  ;; run measured, because the fix is only the second (D108).
-  (let ((accepted (cf.backend.drm:format-cursor-small-picture 103 nil)))
-    (ok (search "at the pointer's size" accepted) "the shape is named")
-    (ok (search "accepted" accepted)
-        (format nil "an accepted small picture is called accepted: ~A" accepted))
-    (ok (search "a crop of a larger one is what the plane refuses" accepted)
-        "and it points at the crop, not at the picture"))
-  (let ((refused (cf.backend.drm:format-cursor-small-picture 103 22)))
-    (ok (search "errno 22" refused) "a refusal carries the kernel's number")
-    (ok (search "the crop is not the only difference" refused)
-        (format nil "and is not read as a crop answer: ~A" refused)))
-  (let ((not-needed (cf.backend.drm:format-cursor-small-picture 103 :not-needed)))
-    (ok (search "already showed its whole framebuffer" not-needed)
-        "a probe with nothing to add says so rather than claiming a result"))
-  (let ((unasked (cf.backend.drm:format-cursor-small-picture 103 :unknown)))
-    (ok (search "not proven in advance" unasked)
-        (format nil "a probe that could not ask is not an acceptance: ~A" unasked))))
+(deftest a-size-sweep-names-the-smallest-whole-picture-a-plane-takes
+  ;; D108 showed the pointer's own size is refused too, so the rule is the size.  The
+  ;; table has to say which sizes were asked, which answered, and which is the smallest
+  ;; the plane takes -- and a size the card would not be asked must not read as one it
+  ;; refused (D109).
+  (let ((line (cf.backend.drm:format-cursor-size-sweep
+               103 '((16 16 . 22) (32 32 . 22) (64 64) (128 128) (256 256)))))
+    (ok (search "16x16 refused(22)" line)
+        (format nil "a refused size carries the kernel's number: ~A" line))
+    (ok (search "64x64 accepted" line) "an accepted size says so")
+    (ok (search "the smallest whole picture this plane takes is 64x64" line)
+        "and the smallest accepted one is named"))
+  (let ((nothing (cf.backend.drm:format-cursor-size-sweep 103 '((16 16 . 22)))))
+    (ok (search "takes no whole picture at any size swept" nothing)
+        (format nil "a table with no acceptance says that, not a size: ~A" nothing)))
+  (let ((unasked (cf.backend.drm:format-cursor-size-sweep 103 '((30 30 . :unknown) (64 64)))))
+    (ok (search "30x30 not asked" unasked)
+        (format nil "a buffer the card would not make is not a refusal: ~A" unasked))
+    (ok (search "smallest whole picture this plane takes is 64x64" unasked)
+        "and does not take the smallest place in the table")))
+
+(deftest a-scaled-pointer-is-a-different-question-from-a-sized-one
+  ;; The one thing a per-size fix cannot answer: a scale-2 output sends a destination that
+  ;; is not its source's size, whatever the buffer is.  The line has to say which answer
+  ;; the run got, because "refused" means scaled pointers stay composited (D109).
+  (let ((scaled (cf.backend.drm:format-cursor-scale-probe 103 256 256 128 128 nil)))
+    (ok (search "a 256x256 picture shown at 128x128 accepted" scaled)
+        (format nil "an accepted scale says accepted: ~A" scaled))
+    (ok (search "a scaled pointer can stay on it" scaled) "and what that buys"))
+  (let ((refused (cf.backend.drm:format-cursor-scale-probe 103 256 256 128 128 22)))
+    (ok (search "errno 22" refused) "a refusal carries the number")
+    (ok (search "has to stay composited" refused)
+        (format nil "and names the consequence: ~A" refused)))
+  (let ((unasked (cf.backend.drm:format-cursor-scale-probe 103 256 256 128 128 :unknown)))
+    (ok (search "neither cleared nor proven" unasked)
+        "a probe that could not ask claims nothing")))
 
 (deftest in-formats-is-read-through-its-offsets
   ;; The blob's one awkward idea: a modifier's format mask is 64 bits wide but the
