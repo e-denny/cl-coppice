@@ -26,7 +26,8 @@
   --size WxH            output size in layout pixels (default 1280x800)
   --scale N             device pixels per layout pixel (default 1); 2 draws at
                         the density of a HiDPI output
-  --launch CMD          start CMD (default weston-terminal) as a client of ours:
+  --launch CMD [ARG...] start CMD with ARG... (default weston-terminal) as a client of ours,
+                        taking the rest of the command line:
                         immediately, and again on Alt+Shift+Return
   --display NAME        the name of our own socket (default wayland-0 headless,
                         tinywl-1 nested and on a VT, where the session compositor
@@ -101,9 +102,16 @@ is the one interface that must not need a library to read."
                     (setf options (list* :scale scale options)))
                   (skip))
                  ((string= argument "--display") (setf options (list* :display-name (value) options)) (skip))
-                 ;; One executable, not a shell command line: what to launch is policy, and a
-                 ;; compositor's policy is the running image's (D14) -- set TINYWL:*TERMINAL-COMMAND*.
-                 ((string= argument "--launch") (setf options (list* :launch (list (value)) options)) (skip))
+                 ;; An executable and its arguments, and they are the rest of the command
+                 ;; line: a launcher that took one word exec'd "weston-simple-egl -f" as a
+                 ;; file name and logged "not found" (measured, D100).  Not a shell string --
+                 ;; what to launch is policy, and a compositor's policy is the running
+                 ;; image's (D14) -- but a client with options is a client, not a script.
+                 ((string= argument "--launch")
+                  (unless (rest rest)
+                    (error "--launch needs a command"))
+                  (setf options (list* :launch (copy-list (rest rest)) options))
+                  (return))
                  ((string= argument "--runtime-dir") (setf options (list* :runtime-dir (value) options)) (skip))
                  ((string= argument "--stats")
                   (let ((seconds (parse-integer (value) :junk-allowed t)))

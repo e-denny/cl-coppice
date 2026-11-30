@@ -454,6 +454,16 @@ connection would make this a gate rather than a test."
     (ok (null (getf options :connector)) "and the connector to the card's first connected one"))
   (ok (signals (tinywl::parse-arguments '("--drm" "--card")) 'error)
       "a card option with no value is an error a person can read")
+  ;; --launch takes the rest of the command line: one word was all it used to take, and
+  ;; "weston-simple-egl -f" then went to exec(2) as a single file name (D100).
+  (let ((options (tinywl::parse-arguments
+                  '("--drm" "--launch" "weston-simple-egl" "-f" "--stats" "5"))))
+    (ok (equal '("weston-simple-egl" "-f" "--stats" "5") (getf options :launch))
+        "the client's own arguments belong to the client, even ones that look like ours")
+    (ok (null (getf options :stats-interval))
+        "and are not parsed as ours"))
+  (ok (signals (tinywl::parse-arguments '("--drm" "--launch")) 'error)
+      "a launch with nothing to launch is an error a person can read")
   ;; --stats is the soak's clock: a command line, because an environment variable is
   ;; what a 30-minute run forgot the first time.
   (let ((options (tinywl::parse-arguments '("--drm" "--stats" "60"))))
