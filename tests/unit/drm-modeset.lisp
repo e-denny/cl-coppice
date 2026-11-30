@@ -2826,3 +2826,226 @@ scene's cursor.  No toplevel, because a cursor image is not a window."
         "the same id asked about as a plane is a different object")
     (ok (= 2 (hash-table-count (drm::drm-device-property-cache device)))
         "and its own entry")))
+
+;;; ---------------------------------------------------------------------------
+;;; The cursor plane's decisions, with the kernel calls recorded (D111)
+;;; ---------------------------------------------------------------------------
+;;
+;; The gap this closes has been open since D83: DRM-SCANOUT-COMMIT-CURSOR makes raw
+;; atomic ioctls, so no recording device could answer it and the VT cursor path was
+;; never executed by a test -- D99 found the same hole for the dma-buf cursor.  The
+;; five calls that touch the plane are generic functions now, so a scanout that records
+;; them can be put in a VT output's place and the *decisions* asserted: which shape the
+;; pointer took, where the plane was told to put it, when the pointer is composited
+;; instead, and what a refusal costs.
+;;
+;; What is still a card's answer: whether the atomic request is accepted, and what the
+;; plane's IN_FORMATS and picture sizes are -- that is D95-D110's business.
+
+(defclass recording-cursor-scanout (drm:drm-scanout)
+  ((plane-calls :initform '() :accessor cursor-plane-calls)
+   (commit-error :initarg :commit-error :initform nil :accessor cursor-commit-error))
+  (:documentation
+   "A scanout with a cursor plane whose five plane calls are recorded instead of made.
+
+COMMIT-ERROR makes the next commit refuse the way a card with a rule this framework
+does not know refuses: EINVAL, and nothing named."))
+
+(defmethod drm:drm-scanout-upload-cursor-rows ((scanout recording-cursor-scanout)
+                                               pointer stride width height)
+  (declare (ignore pointer))
+  (push (list :upload-rows stride width height) (cursor-plane-calls scanout))
+  (incf (drm:drm-scanout-cursor-uploads scanout))
+  t)
+
+(defmethod drm:drm-scanout-upload-cursor ((scanout recording-cursor-scanout)
+                                          octets width height)
+  (declare (ignore octets))
+  (push (list :upload width height) (cursor-plane-calls scanout))
+  (incf (drm:drm-scanout-cursor-uploads scanout))
+  t)
+
+(defmethod drm:drm-scanout-commit-cursor ((scanout recording-cursor-scanout)
+                                          x y width height)
+  (push (list :commit x y width height) (cursor-plane-calls scanout))
+  (when (cursor-commit-error scanout)
+    (error 'drm:drm-error :operation :mode-atomic-commit
+                          :errno 22 :path "fake"))
+  (incf (drm:drm-scanout-cursor-moves scanout))
+  (setf (drm:drm-scanout-cursor-shown-p scanout) t)
+  (values))
+
+(defmethod drm:drm-scanout-commit-cursor-framebuffer ((scanout recording-cursor-scanout)
+                                                      framebuffer x y width height
+                                                      src-width src-height)
+  (push (list :commit-framebuffer framebuffer x y width height src-width src-height)
+        (cursor-plane-calls scanout))
+  (when (cursor-commit-error scanout)
+    (error 'drm:drm-error :operation :mode-atomic-commit
+                          :errno 22 :path "fake"))
+  (incf (drm:drm-scanout-cursor-moves scanout))
+  (setf (drm:drm-scanout-cursor-shown-p scanout) t)
+  (values))
+
+(defmethod drm:drm-scanout-hide-cursor ((scanout recording-cursor-scanout))
+  (when (drm:drm-scanout-cursor-shown-p scanout)
+    (push :hide (cursor-plane-calls scanout))
+    (setf (drm:drm-scanout-cursor-shown-p scanout) nil))
+  (values))
+
+(defun reset-cursor-plane-calls (scanout)
+  "Forget the plane calls recorded so far: a count is only a claim about what the call
+under test did, not about what the pointer's motion did before it."
+  (setf (cursor-plane-calls scanout) '()))
+
+(defun cursor-plane-call-kind (call)
+  "The kind of a recorded plane call: a bare keyword for a call with no arguments.
+
+A hide is one word and a commit is a list, so asking `(first call)' would find no
+hide at all -- which is the shape of a test that passes while the code does nothing."
+  (if (consp call) (first call) call))
+
+(defun count-cursor-plane-calls (scanout kind)
+  "How many plane calls of KIND were recorded."
+  (count kind (cursor-plane-calls scanout) :key #'cursor-plane-call-kind))
+
+(defun cursor-plane-call (scanout kind)
+  "The most recent recorded plane call of KIND, or NIL."
+  (find kind (cursor-plane-calls scanout) :key #'cursor-plane-call-kind))
+
+(defmacro with-cursor-plane ((output scanout &key commit-error) &body body)
+  "OUTPUT with a scanout whose CRTC has a cursor plane, recording what it is told.
+
+The real scanout is put back before the body's unwind, so the output is closed the way
+it was opened -- a fake teardown would be a test that never closes a card."
+  (let ((real (gensym "REAL")))
+    `(let* ((,real (vt:vt-output-scanout ,output))
+            (,scanout (make-instance 'recording-cursor-scanout
+                                     :device (drm:drm-scanout-device ,real)
+                                     :crtc-id (drm:drm-scanout-crtc-id ,real)
+                                     :connector (drm:drm-scanout-connector ,real)
+                                     :mode (drm:drm-scanout-mode ,real)
+                                     :buffers (drm:drm-scanout-buffers ,real)
+                                     :saved-state (drm:drm-scanout-saved-state ,real)
+                                     :atomic-p t
+                                     :plane (drm:drm-scanout-plane ,real)
+                                     :cursor-plane (drm::%make-drm-plane :id 103 :type :cursor)
+                                     :commit-error ,commit-error)))
+       (unwind-protect
+            (progn
+              (setf (vt:vt-output-scanout ,output) ,scanout)
+              (locally ,@body))
+         (setf (vt:vt-output-scanout ,output) ,real)))))
+
+(deftest the-built-in-arrow-reaches-the-cursor-plane
+  ;; The path D83 wrote and never ran: the scene's own arrow is octets, so it is
+  ;; uploaded and the plane is placed where the hotspot says -- not at the pointer's
+  ;; corner, which is the difference a person sees as a pointer that does not point.
+  (with-vt-frames (output compositor :width 200 :height 150)
+    (with-cursor-plane (output scanout)
+      (let* ((scene (headless:compositor-scene compositor))
+             (node (cf.scene:scene-cursor scene)))
+        (cf:inject-pointer-motion compositor 50 40)
+        ;; The motion itself moves the pointer (the frame hooks are installed), so the
+        ;; count below has to be about this call alone.
+        (reset-cursor-plane-calls scanout)
+        (ok (eq :plane (vt::vt-output-sync-cursor output compositor))
+            "a pointer that fits the plane is not painted into the frame")
+        (let ((upload (cursor-plane-call scanout :upload)))
+          (ok (not (null upload)) "the arrow's pixels were copied to the plane's buffer")
+          (when upload
+            (destructuring-bind (kind width height) upload
+              (declare (ignore kind))
+              (ok (and (= width (cf.scene:node-width node))
+                       (= height (cf.scene:node-height node)))
+                  (format nil "at the image's own size, ~Dx~D" width height)))))
+        (let ((commit (cursor-plane-call scanout :commit)))
+          (ok (not (null commit)) "and the plane was given a rectangle")
+          (when commit
+            (destructuring-bind (kind x y width height) commit
+              (declare (ignore kind))
+              (ok (= 50 x) "which starts at the pointer, since the arrow's hotspot is 0,0")
+              (ok (= 40 y) "vertically too")
+              (ok (= 1 (count-cursor-plane-calls scanout :commit))
+                  "one commit: the plane is moved, not restated")
+              (ok (= 1 (count-cursor-plane-calls scanout :upload))
+                  "and the pixels were copied once")))
+          (ok (drm:drm-scanout-cursor-shown-p scanout) "the plane is showing")
+          (ok (drm:drm-scanout-cursor-uploads scanout) "the upload was counted, not just done"))))))
+
+(deftest a-pointer-whose-image-is-larger-than-the-screen-is-composited
+  ;; D83's refusal, made testable: an image bigger than the output is not a plane
+  ;; pointer, because a plane nobody can see is worse than a painted one.  The answer
+  ;; has to be :SCENE *before* anything is uploaded -- an upload that happens and is
+  ;; then contradicted is a copy per frame for nothing.
+  (with-vt-frames (output compositor :width 200 :height 150)
+    (with-cursor-plane (output scanout)
+      ;; The plane's screen is the CRTC's mode (1024x768 here), not the compositor's
+      ;; 200x150: a pointer may hang off the edge of what the scene covers.  So the
+      ;; image that cannot fit is one larger than the *mode*.
+      (let ((surface (cursor-image-surface
+                      compositor (make-client-buffer 1200 900 #xFF404040)
+                      :hotspot-x 0 :hotspot-y 0)))
+        (declare (ignore surface))
+        (ok (eq :scene (vt::vt-output-sync-cursor output compositor))
+            "an image larger than the screen keeps the painted pointer")
+        (ok (null (cursor-plane-calls scanout))
+            (format nil "and nothing reached the plane: ~S" (cursor-plane-calls scanout)))
+        (ok (zerop (drm:drm-scanout-cursor-moves scanout))
+            "not even a move")))))
+
+(deftest a-hidden-pointer-is-the-plane-s-answer-and-not-the-frame-s
+  ;; Hiding is :PLANE, not :SCENE: the plane shows nothing and the frame underneath is
+  ;; the frame that was already there (D83).  The bug this guards is the one that looks
+  ;; like a pointer stuck on screen -- the plane hidden but the scene painting one.
+  (with-vt-frames (output compositor :width 200 :height 150)
+    (with-cursor-plane (output scanout)
+      ;; Shown first, because a plane that never came on has nothing to turn off: the
+      ;; hide is a commit and D83 makes it a no-op when the plane is already off.
+      (cf:inject-pointer-motion compositor 50 40)
+      (reset-cursor-plane-calls scanout)
+      (ok (eq :plane (vt::vt-output-sync-cursor output compositor)) "the pointer is shown")
+      (ok (drm:drm-scanout-cursor-shown-p scanout) "and the plane says so")
+      (setf (headless:compositor-cursor-visible-p compositor) nil)
+      (reset-cursor-plane-calls scanout)
+      (ok (eq :plane (vt::vt-output-sync-cursor output compositor))
+          "a hidden pointer is still the plane's business")
+      (ok (null (drm:drm-scanout-cursor-shown-p scanout)) "the plane was turned off")
+      (ok (= 1 (count-cursor-plane-calls scanout :hide)) "and hiding was what was asked")
+      (ok (null (cursor-plane-call scanout :commit)) "no rectangle was committed")
+      ;; Hiding twice is not two commits: the plane is already off.
+      (vt::vt-output-sync-cursor output compositor)
+      (ok (= 1 (count-cursor-plane-calls scanout :hide))
+          "a pointer already off is not hidden again")
+      ;; And a *client's* pointer image is hidden by the same flag.  A plane that
+      ;; respected visibility only for the built-in arrow would leave a client's hidden
+      ;; pointer on the screen while the frame painted none (D111).
+      (cursor-image-surface compositor (make-client-buffer 16 16 #xFF202020)
+                            :hotspot-x 0 :hotspot-y 0)
+      (reset-cursor-plane-calls scanout)
+      (ok (eq :plane (vt::vt-output-sync-cursor output compositor))
+          "a hidden client pointer still answers :plane, so the frame paints none")
+      (ok (null (drm:drm-scanout-cursor-shown-p scanout))
+          "and it is not put on the plane either")
+      (ok (null (cursor-plane-call scanout :commit))
+          "which is how a client's hidden pointer stays hidden")))) 
+
+(deftest a-refused-cursor-commit-costs-a-counter-and-not-the-frame
+  ;; D102's rule, now measured: a card that refuses the plane must leave the session
+  ;; painting the pointer, count the refusal, keep the plane off, and never signal into
+  ;; the frame path.  The bisection D106-D110 added runs here too -- on a scanout whose
+  ;; device answers no ioctl it must be swallowed, because the frame comes first.
+  (with-vt-frames (output compositor :width 200 :height 150)
+    (with-cursor-plane (output scanout :commit-error t)
+      (reset-cursor-plane-calls scanout)
+      (ok (eq :scene (vt::vt-output-sync-cursor output compositor))
+          "a refused plane gives the pointer back to the frame")
+      (ok (= 1 (vt::vt-output-cursor-errors output)) "the refusal is counted")
+      (ok (null (drm:drm-scanout-cursor-shown-p scanout))
+          "and the plane is off, so the frame's arrow is not drawn over a stale one")
+      (vt::vt-output-sync-cursor output compositor)
+      (ok (= 2 (vt::vt-output-cursor-errors output)) "a second frame counts a second refusal")
+      (ok (= 2 (count-cursor-plane-calls scanout :commit))
+          "each frame asks the plane once, as it would if it worked")
+      (ok (zerop (count-cursor-plane-calls scanout :hide))
+          "and a plane that never came on is not turned off"))))

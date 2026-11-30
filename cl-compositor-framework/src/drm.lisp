@@ -2732,7 +2732,12 @@ not jump by its hotspot when a scale-2 output picks up the plane."
          ;; otherwise gets the software cursor rather than a plane nobody can see.
          (and (<= width scanout-width) (<= height scanout-height)))))
 
-(defun drm-scanout-upload-cursor-rows (scanout pointer stride width height)
+(defgeneric drm-scanout-upload-cursor-rows (scanout pointer stride width height)
+  (:documentation
+   "Copy WIDTH x HEIGHT rows of a client's pointer image into the cursor plane's buffer.  A generic function so that a scanout which records its kernel calls
+can answer it, which is the only way this path is testable without a card (D111)."))
+
+(defmethod drm-scanout-upload-cursor-rows ((scanout drm-scanout) pointer stride width height)
   "Copy WIDTH x HEIGHT ARGB8888 pixels at POINTER, STRIDE bytes apart, to the plane.
 
 The client's mapping is not ours to repack: a cursor surface may be a subrectangle of
@@ -2752,7 +2757,12 @@ both strides.  Returns true when the image fit the plane's buffer."
       (incf (drm-scanout-cursor-uploads scanout))
       t)))
 
-(defun drm-scanout-upload-cursor (scanout octets width height)
+(defgeneric drm-scanout-upload-cursor (scanout octets width height)
+  (:documentation
+   "Copy WIDTH x HEIGHT premultiplied ARGB8888 octets into the cursor plane's buffer.  A generic function so that a scanout which records its kernel calls
+can answer it, which is the only way this path is testable without a card (D111)."))
+
+(defmethod drm-scanout-upload-cursor ((scanout drm-scanout) octets width height)
   "Copy a WIDTH x HEIGHT premultiplied ARGB8888 image into the cursor buffer.
 
 Returns true when it fit.  An image larger than the plane's buffer is refused rather
@@ -3020,7 +3030,12 @@ asked about."
                                                                (show-scaled)))
         (values bare full)))))
 
-(defun drm-scanout-commit-cursor (scanout x y width height)
+(defgeneric drm-scanout-commit-cursor (scanout x y width height)
+  (:documentation
+   "Put the cursor plane at (X, Y) showing the plane's own buffer at WIDTH x HEIGHT.  A generic function so that a scanout which records its kernel calls
+can answer it, which is the only way this path is testable without a card (D111)."))
+
+(defmethod drm-scanout-commit-cursor ((scanout drm-scanout) x y width height)
   "Put the cursor plane at device position (X, Y) showing WIDTH x HEIGHT pixels.
 
 One request, one property per fact: the plane's CRTC, its framebuffer, the source
@@ -3066,8 +3081,12 @@ nonblocking hide straight after a nonblocking show is EBUSY, and a blocking one 
     (incf (drm-scanout-cursor-moves scanout))
     (setf (drm-scanout-cursor-shown-p scanout) t)))
 
-(defun drm-scanout-commit-cursor-framebuffer (scanout framebuffer x y width height
-                                                    src-width src-height)
+(defgeneric drm-scanout-commit-cursor-framebuffer (scanout framebuffer x y width height src-width src-height)
+  (:documentation
+   "Put the cursor plane at (X, Y) showing FRAMEBUFFER, sampled SRC-WIDTH x SRC-HEIGHT.  A generic function so that a scanout which records its kernel calls
+can answer it, which is the only way this path is testable without a card (D111)."))
+
+(defmethod drm-scanout-commit-cursor-framebuffer ((scanout drm-scanout) framebuffer x y width height src-width src-height)
   "Put the cursor plane at (X, Y) showing FRAMEBUFFER, sampled SRC-WIDTH x SRC-HEIGHT.
 
 The dma-buf cursor (D99): the pixels are a client's, named to the plane by the caller
@@ -3103,7 +3122,12 @@ that shape of traffic (D83)."
     (incf (drm-scanout-cursor-moves scanout))
     (setf (drm-scanout-cursor-shown-p scanout) t)))
 
-(defun drm-scanout-hide-cursor (scanout)
+(defgeneric drm-scanout-hide-cursor (scanout)
+  (:documentation
+   "Turn the cursor plane off, if it is showing.  A generic function so that a scanout which records its kernel calls
+can answer it, which is the only way this path is testable without a card (D111)."))
+
+(defmethod drm-scanout-hide-cursor ((scanout drm-scanout))
   "Turn the cursor plane off.  Idempotent: hiding a hidden pointer is not a commit.
 
 The plane is not the screen, so hiding it repaints nothing and the frame underneath

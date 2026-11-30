@@ -1108,7 +1108,13 @@ rather than being approximated: the software path draws those correctly."
   (let* ((scene (headless:compositor-scene compositor))
          (surface (scene:scene-cursor-surface scene)))
     (cond
-      ((and (scene:client-cursor-usable-p surface)
+      ;; Visibility first, for both shapes: the compositor says whether a pointer is
+      ;; seen at all (a nested session's parent draws one, D39), and a plane that
+      ;; respected it only for the built-in arrow would leave a client's hidden
+      ;; pointer on the screen while the frame was told to paint none -- the "stuck
+      ;; pointer" shape D83 wrote the mover to avoid (D111).
+      ((and (headless:compositor-cursor-visible-p compositor)
+            (scene:client-cursor-usable-p surface)
             (zerop (or (srv:surface-buffer-transform surface) 0)))
        (let ((buffer (srv:surface-current-buffer surface)))
          (if (typep buffer 'srv:shm-buffer)
