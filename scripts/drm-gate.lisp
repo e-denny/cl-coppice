@@ -138,11 +138,58 @@ framebuffer, and release everything."
                    (cf.backend.drm:dumb-buffer-size buffer) id))
            (cf.backend.drm:drm-remove-framebuffer device buffer)
            (check (not (cf.backend.drm:dumb-buffer-framebuffer-p buffer))
-                  "~A: RMFB forgot it" name))
+                  "~A: RMFB forgot it" name)
+           (probe-dmabuf-framebuffer device buffer name))
       (cf.backend.drm:drm-destroy-dumb device buffer)
       (check (and (not (cf.backend.drm:dumb-buffer-mapped-p buffer))
                   (not (cf.backend.drm:dumb-buffer-framebuffer-p buffer)))
              "~A: destroyed with neither a mapping nor a framebuffer left" name))))
+
+(defun probe-dmabuf-framebuffer (device buffer name)
+  "Can this card turn a dma-buf into a framebuffer? -- asked without master.
+
+Direct scanout needs one thing before any plane is switched: a client's dma-buf named
+to a CRTC as a framebuffer, with the format and layout it was produced with.  That is
+PRIME_FD_TO_HANDLE plus ADDFB2, neither of which this code could do before 5g, and the
+question is the card's, not ours: a driver may refuse the modifier, the fourcc, or both.
+
+The buffer probed is our own dumb buffer exported and imported straight back, which is
+the smallest thing that answers it -- the pixels are irrelevant here, the *naming* is
+the subject.  Nothing is set on a CRTC, so this changes nothing on screen."
+  (let ((descriptor (cf.backend.drm:drm-export-dmabuf device buffer)))
+    (check (and (integerp descriptor) (not (minusp descriptor)))
+           "~A: the buffer exports as a dma-buf descriptor (~D)" name descriptor)
+    (when (and (integerp descriptor) (not (minusp descriptor)))
+      (let* ((handle (cf.backend.drm:drm-import-dmabuf device descriptor))
+             (own (cf.backend.drm:dumb-buffer-handle buffer))
+             (shared (= handle own)))
+        (check (plusp handle) "~A: and imports back as GEM handle ~D" name handle)
+        (note "dma-buf: descriptor ~D -> handle ~D (~:[a second reference~;the same GEM object~])"
+              descriptor handle (if shared 0 1))
+        (let ((fourcc (cf.backend.drm:dumb-buffer-fourcc buffer)))
+          (flet ((named (modifier)
+                   (handler-case
+                       (let ((id (cf.backend.drm:drm-add-framebuffer2
+                                  device
+                                  :width (cf.backend.drm:dumb-buffer-width buffer)
+                                  :height (cf.backend.drm:dumb-buffer-height buffer)
+                                  :fourcc fourcc :handle handle
+                                  :pitch (cf.backend.drm:dumb-buffer-pitch buffer)
+                                  :modifier modifier)))
+                         (cf.backend.drm:drm-release-framebuffer device id)
+                         id)
+                     (error () nil))))
+            (let ((id (named nil)))
+              (check id "~A: ADDFB2 names it as fourcc #x~8,'0X, framebuffer ~@[~D~]"
+                     name fourcc id))
+            (let ((id (named cf.backend.drm:+drm-format-mod-linear+)))
+              (check id
+                     "~A: and with an explicit LINEAR modifier, framebuffer ~@[~D~]"
+                     name id))))
+        ;; A handle shared with the buffer itself is not ours to close: the buffer
+        ;; still needs it.
+        (unless shared
+          (cf.backend.drm:drm-release-dmabuf-import device handle))))))
 
 (defun probe-atomic (device inventory)
   "The atomic half, read without taking the screen: properties, planes, one request.

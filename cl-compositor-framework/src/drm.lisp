@@ -428,6 +428,12 @@ call site."
 (cffi:defcfun ("drmModeGetConnectorTypeName" %drm-connector-type-name) :string
   (connector-type :uint32))
 
+(cffi:defcfun ("drmPrimeFDToHandle" %drm-prime-fd-to-handle) :int
+  (fd :int) (prime-fd :int) (handle :pointer))
+
+(cffi:defcfun ("drmCloseBufferHandle" %drm-close-buffer-handle) :int
+  (fd :int) (handle :uint32))
+
 (cffi:defcfun ("drmModeCreateDumbBuffer" %drm-mode-create-dumb-buffer) :int
   (fd :int) (width :uint32) (height :uint32) (bits-per-pixel :uint32)
   (flags :uint32) (handle :pointer) (pitch :pointer) (size :pointer))
@@ -447,6 +453,29 @@ call site."
 (cffi:defcfun ("drmModeAddFB" %drm-mode-add-fb) :int
   (fd :int) (width :uint32) (height :uint32) (depth :uint8) (bits-per-pixel :uint8)
   (pitch :uint32) (handle :uint32) (id :pointer))
+
+;; ADDFB2 is the one that takes a format instead of a depth: it names a fourcc and
+;; per-plane handles, pitches and offsets, and with the modifier variant a layout the
+;; driver and the producer agreed on.  That is what a client's dma-buf needs, because
+;; its memory is tiled or compressed in a way only its modifier describes -- asking
+;; for it as if it were packed XRGB is a correct-looking picture made of the wrong
+;; bytes (D54's fill-rect bug in a third coat).
+(cffi:defcfun ("drmModeAddFB2" %drm-mode-add-fb2) :int
+  (fd :int) (width :uint32) (height :uint32) (pixel-format :uint32)
+  (handles :pointer) (pitches :pointer) (offsets :pointer) (id :pointer)
+  (flags :uint32))
+
+(cffi:defcfun ("drmModeAddFB2WithModifiers" %drm-mode-add-fb2-with-modifiers) :int
+  (fd :int) (width :uint32) (height :uint32) (pixel-format :uint32)
+  (handles :pointer) (pitches :pointer) (offsets :pointer) (modifiers :pointer)
+  (id :pointer) (flags :uint32))
+
+;; DRM_FORMAT_MOD_LINEAR: the layout every dumb buffer has, and the one a dma-buf
+;; import may still have to name explicitly.
+(defconstant +drm-format-mod-linear+ 0)
+;; ADDFB2's flags: the framebuffer may be used with FB_DAMAGE_CLIPS, which is a
+;; damage report the kernel can skip a full repaint for.  Not asked for yet (D83).
+(defconstant +drm-mode-fb2-flags-none+ 0)
 
 (cffi:defcfun ("drmModeRmFB" %drm-mode-remove-fb) :int
   (fd :int) (id :uint32))
@@ -1789,6 +1818,77 @@ The caller must not close it -- DRM-DESTROY-DUMB does, in the right order."
           (when (minusp descriptor)
             (drm-failed 'drmPrimeHandleToFD))
           (setf (dumb-buffer-dmabuf-fd buffer) descriptor)))))
+
+(defgeneric drm-import-dmabuf (device descriptor)
+  (:documentation
+   "DESCRIPTOR as a GEM handle on DEVICE: the import direction of DRM-EXPORT-DMABUF.
+
+The handle names the *same memory*, so a framebuffer over it scans the pixels the
+exporting process drew, with no copy -- which is what a client's buffer needs before it
+can go to a plane at all (direct scanout).  Importing a descriptor this device exported
+may name the same GEM object and hand back the same handle number, so a caller must
+compare before releasing: closing a handle it shares with a scanout buffer it still
+needs empties that buffer (DRM-RELEASE-DMABUF-IMPORT).  A generic function because it
+is a kernel call and a recording device has to be able to answer it (D85)."))
+
+(defmethod drm-import-dmabuf ((device drm-device) descriptor)
+  (cffi:with-foreign-object (handle :uint32)
+    (setf (cffi:mem-ref handle :uint32) 0)
+    (when (minusp (%drm-prime-fd-to-handle (device-fd device) descriptor handle))
+      (drm-failed 'drmPrimeFDToHandle :path (drm-device-path device)))
+    (cffi:mem-ref handle :uint32)))
+
+(defgeneric drm-release-dmabuf-import (device handle)
+  (:documentation
+   "Drop an imported handle.  Not the buffer it names and not the descriptor it came
+from: three references to one allocation, released separately."))
+
+(defmethod drm-release-dmabuf-import ((device drm-device) handle)
+  (when (and (integerp handle) (plusp handle))
+    (when (minusp (%drm-close-buffer-handle (device-fd device) handle))
+      (drm-failed 'drmCloseBufferHandle :path (drm-device-path device))))
+  handle)
+
+(defgeneric drm-add-framebuffer2 (device &key width height fourcc handle pitch offset modifier)
+  (:documentation
+   "Name HANDLE's memory to a CRTC with a FORMAT and, when given, a MODIFIER.
+
+The legacy ADDFB takes a depth and a bits-per-pixel; this takes the fourcc the client
+actually produced and the layout its modifier describes, which is the only way a tiled
+or compressed buffer is scanned as the pixels it holds rather than as their bytes in
+another order.  OFFSET is where the image starts in the buffer, because a client may
+export a plane of a larger allocation.  A generic function so a recording device can
+count framebuffers without a card (D85)."))
+
+(defmethod drm-add-framebuffer2 ((device drm-device) &key width height fourcc handle pitch
+                                              (offset 0) modifier)
+  (cffi:with-foreign-objects ((handles :uint32 4) (pitches :uint32 4)
+                              (offsets :uint32 4) (id :uint32))
+    (dotimes (plane 4)
+      (setf (cffi:mem-aref handles :uint32 plane) 0
+            (cffi:mem-aref pitches :uint32 plane) 0
+            (cffi:mem-aref offsets :uint32 plane) 0))
+    (setf (cffi:mem-aref handles :uint32 0) handle
+          (cffi:mem-aref pitches :uint32 0) pitch
+          (cffi:mem-aref offsets :uint32 0) offset
+          (cffi:mem-ref id :uint32) 0)
+    (let ((result
+            (if modifier
+                (cffi:with-foreign-object (modifiers :uint64 4)
+                  (dotimes (plane 4)
+                    (setf (cffi:mem-aref modifiers :uint64 plane) 0))
+                  (setf (cffi:mem-aref modifiers :uint64 0) modifier)
+                  (%drm-mode-add-fb2-with-modifiers
+                   (device-fd device) width height fourcc
+                   handles pitches offsets modifiers id
+                   +drm-mode-fb2-flags-none+))
+                (%drm-mode-add-fb2 (device-fd device) width height fourcc
+                                   handles pitches offsets id
+                                   +drm-mode-fb2-flags-none+))))
+      (when (minusp result)
+        (drm-failed (if modifier 'drmModeAddFB2WithModifiers 'drmModeAddFB2)
+                    :path (drm-device-path device)))
+      (cffi:mem-ref id :uint32))))
 
 (defun drm-unexport-dmabuf (buffer)
   "Close BUFFER's dma-buf descriptor, if it has one.  Idempotent."

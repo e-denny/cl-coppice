@@ -755,6 +755,10 @@ project keeps rather than works around.")
    #:drm-map-dumb
    #:drm-unmap-dumb
    #:drm-add-framebuffer
+   #:drm-add-framebuffer2
+   #:drm-import-dmabuf
+   #:drm-release-dmabuf-import
+   #:+drm-format-mod-linear+
    #:drm-remove-framebuffer
    #:drm-destroy-dumb
    #:drm-inventory
