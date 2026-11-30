@@ -576,6 +576,8 @@ protocol content (surfaces, shm, seats) arrives in phase 2.")
    #:xdg-toplevel-max-height
    #:xdg-toplevel-maximized-p
    #:xdg-toplevel-fullscreen-p
+   #:xdg-toplevel-restore-size
+   #:xdg-toplevel-activated-p
    #:xdg-toplevel-minimized-p
    #:xdg-toplevel-configure-count
    #:xdg-toplevel-configure-width
@@ -627,6 +629,11 @@ protocol content (surfaces, shm, seats) arrives in phase 2.")
    #:close-toplevel
    #:set-toplevel-activated
    #:request-toplevel-size
+   #:toplevel-fullscreen-requested
+   #:toplevel-fullscreen-ended
+   #:set-toplevel-fullscreen
+   #:unset-toplevel-fullscreen
+   #:toplevel-state-array
    #:toplevel-move-requested
    #:toplevel-resize-requested
    #:grab-request-acceptable-p

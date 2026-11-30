@@ -161,8 +161,11 @@ transparent, and declines -- answers `:scene` -- when the pointer would need a s
 does not already carry (D112). Measured: `cursor=plane` on every frame of a run with a GPU
 client on screen (D114). What that buys the architecture is the same rule every other plane
 already obeyed: the buffer is the picture, and a plane is never asked to cut a piece out of
-one. `xdg_toplevel.set_fullscreen` is still a no-op, so direct scanout -- the other half of
-5g -- has nothing to engage on.
+one. `xdg_toplevel.set_fullscreen` now configures the window at the output's layout size and
+the compositor places it at the origin (D115), which makes direct scanout -- the other half of
+5g -- reachable: one opaque dma-buf client buffer covering the screen goes straight to the
+plane, and anything else (a popup, a second window, a scaled pointer) composites.  Whether the
+card accepts that commit is the next hardware walk, so `direct=` is reachable, not yet reached.
 
 ## 2. Packages
 

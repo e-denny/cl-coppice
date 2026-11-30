@@ -34,7 +34,11 @@
    ;; surface-local coordinates.  Accumulated at every commit and cleared by the
    ;; frame that drew those pixels: it is the *content* half of a frame's damage,
    ;; the geometry half being the difference between two draw lists (D48).
-   (damage-since-frame :initform nil :accessor surface-content-damage))
+   (damage-since-frame :initform nil :accessor surface-content-damage)
+   ;; Where a fullscreen window sat before it took the screen, so leaving
+   ;; fullscreen puts a cascaded window back instead of at the origin.  NIL when
+   ;; the window is not fullscreen.
+   (fullscreen-origin :initform nil :accessor surface-fullscreen-origin))
   (:documentation "A server surface with the framework's own state on top (D7)."))
 
 (defmethod srv:surface-damage-since-frame ((surface cf-surface))
@@ -360,10 +364,69 @@ node and remembering it stays the framework's job either way.")
                                         (scene:make-buffer-node surface)
                                         :x x :y y)))
         (setf (surface-scene-node surface) node)
+        ;; A window that asked to be fullscreen before its first commit has already
+        ;; been configured at the output's size, so the cascade must not undo that:
+        ;; the node goes to the origin.  Nothing is remembered as a place to return
+        ;; to, because the window has never been anywhere else (a request after the
+        ;; first commit does record one, in the hook below).
+        (let* ((shell (srv:surface-shell-surface surface))
+               (role (and shell (srv:xdg-surface-role shell))))
+          (when (and (typep role 'srv:xdg-toplevel)
+                     (srv:xdg-toplevel-fullscreen-p role))
+            (scene:set-node-position node 0 0)))
         (srv:log-message :debug "client ~D: surface ~D placed at (~D, ~D)"
                          (srv:client-id (srv:resource-client surface))
                          (srv:resource-id surface) x y)
         node))))
+
+;;; ---------------------------------------------------------------------------
+;;; Fullscreen: the window is the screen
+;;; ---------------------------------------------------------------------------
+;;
+;; cf knows its one output's size, so it can answer the half of a fullscreen request
+;; the protocol layer cannot: the window goes to the output's origin and the configure
+;; asks for the output's *layout* size -- COMPOSITOR-WIDTH, which is the mode divided
+;; by the output scale (D49).  Nothing here resizes a client's buffer, because the
+;; buffer is the client's: the configure is the only way to make it bigger, and a
+;; client that ignores it stays small and is simply composited, which is the honest
+;; outcome and what direct scanout's own refusal list already handles (D97).
+
+(defun fullscreen-compositor-of (surface)
+  "The HEADLESS-COMPOSITOR SURFACE is drawn through, or NIL before it is owned."
+  (let ((owner (srv:surface-owner surface)))
+    (and owner (cf-compositor-headless owner))))
+
+(defmethod srv:toplevel-fullscreen-requested ((surface cf-surface) toplevel output)
+  (declare (ignore output))
+  (let ((compositor (fullscreen-compositor-of surface)))
+    (if (null compositor)
+        (call-next-method)
+        (let ((node (surface-scene-node surface)))
+          (when (and node (null (surface-fullscreen-origin surface)))
+            (setf (surface-fullscreen-origin surface)
+                  (multiple-value-list (scene:node-position node)))
+            (scene:set-node-position node 0 0))
+          (srv:set-toplevel-fullscreen toplevel
+                                       (compositor-width compositor)
+                                       (compositor-height compositor))
+          (srv:log-message :info "client ~D: surface ~D fullscreen at ~Dx~D"
+                           (srv:client-id (srv:resource-client surface))
+                           (srv:resource-id surface)
+                           (compositor-width compositor)
+                           (compositor-height compositor))
+          (request-frame compositor)
+          t))))
+
+(defmethod srv:toplevel-fullscreen-ended ((surface cf-surface) toplevel)
+  (declare (ignore toplevel))
+  (let ((compositor (fullscreen-compositor-of surface))
+        (origin (surface-fullscreen-origin surface))
+        (node (surface-scene-node surface)))
+    (when (and node origin)
+      (scene:set-node-position node (first origin) (second origin)))
+    (setf (surface-fullscreen-origin surface) nil)
+    (when compositor (request-frame compositor))
+    nil))
 
 (defun popup-parent-geometry (popup)
   "Where POPUP's parent geometry starts, in output space; two values or NIL.

@@ -582,8 +582,10 @@ unexplained rather than fixed.
   card1 since 5g**, D112-D114: a client's shm cursor image or the built-in arrow goes to
   the plane whole, a dma-buf image is sampled by it, a turned or scaled image keeps the
   composited pointer, and a motion the plane handles costs no frame); direct scanout for
-  fullscreen buffers when the format/modifier allows (**lands with `set_fullscreen`**,
-  which is still a no-op, so no client can cover the output yet).
+  fullscreen buffers when the format/modifier allows (**`set_fullscreen` landed as 5g/D115**:
+  a client asking for fullscreen is configured at the output's layout size and moved to its
+  origin, so D97's first clause is now reachable; the card-side walk that shows `direct=`
+  climbing is the next hardware run).
 - `wl_shm` gains the remaining formats and `wl_shm.release`.
 
 **Exit gate**

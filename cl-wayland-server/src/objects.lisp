@@ -315,11 +315,15 @@ invented ack a protocol error instead of a shrug."))
    (min-height :initform 0 :accessor xdg-toplevel-min-height)
    (max-width :initform 0 :accessor xdg-toplevel-max-width)
    (max-height :initform 0 :accessor xdg-toplevel-max-height)
-   ;; What the client asked for.  Phase 3 has no seat and no output policy, so
-   ;; these are recorded and ignored; the configure states are computed by the
-   ;; compositor, never echoed back from here.
+   ;; What the compositor is claiming about this window, recomputed into every
+   ;; configure rather than echoed back from the client's request: FULLSCREEN-P is
+   ;; true only once a compositor has configured it fullscreen at a size, and
+   ;; RESTORE-SIZE is the configure it had before that (so unset restores it).
+   ;; Maximise and minimise are still requests with no layout behind them.
    (maximized-p :initform nil :accessor xdg-toplevel-maximized-p)
    (fullscreen-p :initform nil :accessor xdg-toplevel-fullscreen-p)
+   (restore-size :initform nil :accessor xdg-toplevel-restore-size)
+   (activated-p :initform nil :accessor xdg-toplevel-activated-p)
    (minimized-p :initform nil :accessor xdg-toplevel-minimized-p)
    ;; The last configure, for tests and for the REPL (D14).
    (configure-count :initform 0 :accessor xdg-toplevel-configure-count)

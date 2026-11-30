@@ -76,6 +76,144 @@ connection would make this a gate rather than a test."
     surface))
 
 ;;; ---------------------------------------------------------------------------
+;;; Fullscreen (D115)
+;;;
+;;; A configure is an event, so proving one was sent needs either a socket or a
+;;; recording object.  The socket would make this a gate; a subclass that records
+;;; is the same trick the drm tests use for the card's ioctls (D85) applied to the
+;;; server's events -- the two classes below are what a client would have read.
+;;; ---------------------------------------------------------------------------
+
+(defclass recording-toplevel (srv:xdg-toplevel)
+  ((configures :initform nil :accessor recording-toplevel-configures))
+  (:documentation "An xdg_toplevel that keeps its configures, newest first."))
+
+(defun configure-state-list (states)
+  "STATES as the list of enum values a configure's octet vector carries.
+
+SEND-CONFIGURE encodes the list on the way out (a zero-length array is NIL on the
+wire), so a recorder sees the bytes a client would decode, not the list the
+compositor built -- which is the thing worth asserting on."
+  (loop for i from 0 below (length states) by 4
+        collect (+ (aref states i)
+                   (ash (aref states (+ i 1)) 8)
+                   (ash (aref states (+ i 2)) 16)
+                   (ash (aref states (+ i 3)) 24))))
+
+(defun configure-shapes (toplevel)
+  "Every configure TOPLEVEL recorded, newest first, as (WIDTH HEIGHT STATES)."
+  (loop for (width height states) in (recording-toplevel-configures toplevel)
+        collect (list width height (configure-state-list states))))
+
+(defmethod xdg-shell:xdg-toplevel.configure ((toplevel recording-toplevel)
+                                       width height states)
+  (push (list width height states) (recording-toplevel-configures toplevel)))
+
+(defclass recording-shell (srv:xdg-surface)
+  ((configures :initform nil :accessor recording-shell-configures))
+  (:documentation "An xdg_surface that keeps the serials it was configured with."))
+
+(defmethod xdg-shell:xdg-surface.configure ((shell recording-shell) serial)
+  (push serial (recording-shell-configures shell)))
+
+(defun fake-toplevel (tinywl &key (width 200) (height 150))
+  "A toplevel and xdg_surface over a real CF-SURFACE placed in TINYWL's scene.
+
+Returns (values toplevel shell surface).  The surface is owned by a CF-COMPOSITOR
+resource pointing back at TINYWL, which is what lets the framework's fullscreen hook
+find the output size -- exactly the link WL_COMPOSITOR.CREATE_SURFACE makes."
+  (let* ((surface (fake-window tinywl :width width :height height))
+         (client (srv:resource-client surface))
+         (owner (make-instance 'cf.backend.headless:cf-compositor
+                               :client client :id 3 :interface nil :version 3
+                               :surface-class 'cf.backend.headless:cf-surface
+                               :headless tinywl))
+         (shell (make-instance 'recording-shell
+                               :client client :id 11 :interface nil :version 1))
+         (toplevel (make-instance 'recording-toplevel
+                                  :client client :id 12 :interface nil :version 1)))
+    (setf (srv:surface-owner surface) owner
+          (srv:xdg-surface-surface shell) surface
+          (srv:xdg-surface-role-name shell) :toplevel
+          (srv:xdg-surface-role shell) toplevel
+          (srv:xdg-toplevel-shell-surface toplevel) shell)
+    (values toplevel shell surface)))
+
+(deftest a-fullscreen-request-is-configured-at-the-outputs-size
+  ;; The phase-5 sentence needs a client that covers the output, and a client cannot
+  ;; cover an output nobody told it the size of: weston-simple-egl -f stayed 250x250
+  ;; while set_fullscreen was a logged no-op.
+  (with-tinywl (tinywl :width 512 :height 400)
+    (multiple-value-bind (toplevel shell surface) (fake-toplevel tinywl)
+      (xdg-shell:xdg-toplevel.set-fullscreen toplevel nil)
+      (ok (srv:xdg-toplevel-fullscreen-p toplevel)
+          "the compositor has configured this window fullscreen")
+      (ok (equal (list (list 512 400 (list xdg-shell:+xdg-toplevel-state-fullscreen+)))
+                 (configure-shapes toplevel))
+          (format nil "one configure at the output's layout size with the fullscreen state, got ~S"
+                  (configure-shapes toplevel)))
+      (ok (= 1 (length (recording-shell-configures shell)))
+          "and the xdg_surface.configure that carries its serial")
+      (ok (equal '(0 0) (multiple-value-list
+                         (scene:node-position (cf:surface-scene-node surface))))
+          "the window is at the output's origin, not where the cascade put it"))))
+
+(deftest leaving-fullscreen-configures-the-size-the-window-had
+  (with-tinywl (tinywl :width 512 :height 400)
+    (multiple-value-bind (toplevel) (fake-toplevel tinywl)
+      ;; What the client was configured before it asked: a 200x150 window.
+      (setf (srv:xdg-toplevel-configure-width toplevel) 200
+            (srv:xdg-toplevel-configure-height toplevel) 150)
+      (xdg-shell:xdg-toplevel.set-fullscreen toplevel nil)
+      (xdg-shell:xdg-toplevel.unset-fullscreen toplevel)
+      (ok (not (srv:xdg-toplevel-fullscreen-p toplevel))
+          "the fullscreen claim is withdrawn")
+      (ok (null (srv:xdg-toplevel-restore-size toplevel))
+          "and the saved size is spent, not kept for a second unset")
+      (ok (equal (list (list 200 150 nil)
+                       (list 512 400 (list xdg-shell:+xdg-toplevel-state-fullscreen+)))
+                 (configure-shapes toplevel))
+          (format nil "the restore configure carries no fullscreen state, got ~S"
+                  (configure-shapes toplevel))))))
+
+(deftest a-focus-change-keeps-a-fullscreen-window-fullscreen-and-its-size
+  ;; SET-TOPLEVEL-ACTIVATED recomputes the state array from the compositor's flags.
+  ;; Echoing only `activated' would tell a focused fullscreen client it is neither,
+  ;; and resetting the size would shrink the window on every focus change.
+  (with-tinywl (tinywl :width 512 :height 400)
+    (multiple-value-bind (toplevel) (fake-toplevel tinywl)
+      (xdg-shell:xdg-toplevel.set-fullscreen toplevel nil)
+      (srv:set-toplevel-activated toplevel t)
+      (ok (equal (list 512 400 (list xdg-shell:+xdg-toplevel-state-fullscreen+
+                                     xdg-shell:+xdg-toplevel-state-activated+))
+                 (first (configure-shapes toplevel)))
+          "active and fullscreen, at the output's size")
+      (srv:set-toplevel-activated toplevel nil)
+      (ok (equal (list 512 400 (list xdg-shell:+xdg-toplevel-state-fullscreen+))
+                 (first (configure-shapes toplevel)))
+          "losing focus drops activated and keeps fullscreen"))))
+
+(deftest unset-fullscreen-without-fullscreen-sends-nothing
+  (with-tinywl (tinywl)
+    (multiple-value-bind (toplevel) (fake-toplevel tinywl)
+      (xdg-shell:xdg-toplevel.unset-fullscreen toplevel)
+      (ok (null (recording-toplevel-configures toplevel))
+          "a request for a state change that is not happening is a no-op"))))
+
+(deftest a-compositor-with-no-output-layout-answers-fullscreen-honestly
+  ;; The default hook: no size, so no configure and no claim.  A client told it is
+  ;; fullscreen on a screen nobody sized would draw a wrong frame.
+  (with-tinywl (tinywl)
+    (multiple-value-bind (toplevel shell surface) (fake-toplevel tinywl)
+      (setf (srv:surface-owner surface) nil)
+      (xdg-shell:xdg-toplevel.set-fullscreen toplevel nil)
+      (ok (null (recording-toplevel-configures toplevel))
+          "nothing was configured")
+      (ok (null (recording-shell-configures shell)))
+      (ok (not (srv:xdg-toplevel-fullscreen-p toplevel))
+          "and the compositor does not claim a state it did not give"))))
+
+;;; ---------------------------------------------------------------------------
 ;;; Edges
 ;;; ---------------------------------------------------------------------------
 

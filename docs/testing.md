@@ -1222,11 +1222,15 @@ Preconditions the automated clauses cannot arrange for themselves:
       would appear ... but its picture is ...` once), and a client's dma-buf pointer image
       (`weston-simple-egl` sets an shm cursor, so the `:dmabuf` path has only ever run
       against a recording scanout)
-- [ ] direct scanout ends where `set_fullscreen` does: `weston-simple-egl -f` stays 250x250
-      (`cli=0,0,250,250` in the frame log) because `xdg_toplevel.set_fullscreen` is still a
-      no-op, so `direct=` cannot leave zero however well the planes work.  When that lands
-      this is the walk: `direct=` climbing on a fullscreen client, the plane letting go on a
-      popup, and the client's buffer back in the scene (D97's list of refusals)
+- [ ] direct scanout under a fullscreen client (D97, D115): `TINYWL_FRAME_LOG=/tmp/frames.log
+      ./scripts/tinywl.sh --drm --card /dev/dri/card1 --gl --stats 5
+      --launch weston-simple-egl -f -o`.  A fullscreen request now configures the output's
+      layout size and moves the window to its origin (D115), so the client's buffer should
+      cover the screen.  Read: `cli=0,0,W,H` at the mode's layout size (no longer 250x250),
+      `direct=` climbing in the stats line, and `direct=t` on the frames that went to the
+      plane; a popup or a second window must drop back to composited frames with `direct=`
+      standing still (D97's refusal list).  **Unwalked** -- until a run says otherwise,
+      `direct=` is only reachable, not reached
 - [x] the VT keys with a compositor holding the keyboard: `Ctrl+Alt+F1` away from
       `cl-tinywl`, `Ctrl+Alt+F2` back to it, window still open. **Walked 2026-11-27** (it
       did not work at first -- libinput grabs the keyboard, so the compositor has to bind

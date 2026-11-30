@@ -722,20 +722,20 @@ ones (a corner).  The default does nothing.")
            (eq surface (seat-pointer-focus seat)))))
 
 (defun request-toplevel-size (toplevel width height)
-  "Ask the client for WIDTH x HEIGHT, keeping the states it already has.
+  "Ask the client for WIDTH x HEIGHT, keeping the states this compositor claims.
 
 This is what an interactive resize *is* for a shm client: the compositor cannot
 resize a buffer it does not own, so it configures a size and the client comes
 back with a buffer that size.  The size is remembered on the toplevel, so a later
 configure for a focus change (SET-TOPLEVEL-ACTIVATED) keeps it instead of
-resetting the window to 0x0, 'you choose'."
-  (let* ((shell (xdg-toplevel-shell-surface toplevel))
-         (states (xdg-toplevel-configure-states toplevel)))
+resetting the window to 0x0, 'you choose'.  The state array comes from the
+compositor's own flags, so a focused fullscreen window stays both."
+  (let ((shell (xdg-toplevel-shell-surface toplevel)))
     (when (and shell (shell-alive-p shell))
       (send-configure shell
                       :width (max 0 width)
                       :height (max 0 height)
-                      :states states))))
+                      :states (toplevel-state-array toplevel)))))
 
 (defmethod xdg-toplevel.show-window-menu ((toplevel xdg-toplevel) seat serial x y)
   (declare (ignore seat x y))
@@ -784,10 +784,12 @@ resetting the window to 0x0, 'you choose'."
         (xdg-toplevel-min-height toplevel) height)
   nil)
 
-;; Maximised/fullscreen/minimised are requests, not commands: the compositor
-;; decides, and it has no output layout or activation policy yet.  Recording the
-;; request without acting on it is the honest phase-3 answer; the configures the
-;; compositor *does* send still carry a complete, empty state array.
+;; Maximised/minimised are requests, not commands: the compositor decides, and it
+;; has no layout or activation policy for them yet.  Recording the request without
+;; acting on it is the honest answer; the configures the compositor *does* send
+;; still carry a complete state array.  Fullscreen is different, and is handled
+;; below: it has one answer this layer can give -- the output's size -- and one it
+;; cannot, which is where the window goes.
 
 (defmethod xdg-toplevel.set-maximized ((toplevel xdg-toplevel))
   (log-message :debug "toplevel ~D: set_maximized ignored: no layout yet"
@@ -799,15 +801,102 @@ resetting the window to 0x0, 'you choose'."
                (resource-id toplevel))
   nil)
 
+;;; ---------------------------------------------------------------------------
+;;; Fullscreen: the state, the configure, and the policy hook
+;;;
+;;; set_fullscreen is a request too, but unlike maximise it has an answer this
+;;; layer can give: a size.  What it cannot answer is which output, or where the
+;;; window sits on it -- that is layout, and layout is the compositor's -- so the
+;;; split is the same one the popups use (D7): the protocol layer records the
+;;; state and sends a complete configure, and a hook dispatched on the wl_surface
+;;; asks the compositor to place the window.  A compositor that has no output to
+;;; fill says so and leaves the window alone, which is the honest no-op; a client
+;;; told it is fullscreen on a screen nobody sized draws a wrong frame.
+
+(defgeneric toplevel-fullscreen-requested (surface toplevel output)
+  (:documentation
+   "TOPLEVEL, drawn through SURFACE, asked to be fullscreen on OUTPUT.
+
+OUTPUT is the wl_output resource the client named, or NIL for `you choose'.  A
+compositor with a layout honours this by moving the window to the output's origin and
+calling SET-TOPLEVEL-FULLSCREEN with the output's layout size.  The default does
+nothing and logs it: a transport-only server has no output to fill.")
+  (:method (surface toplevel output)
+    (declare (ignore surface output))
+    (log-message :info "toplevel ~D: fullscreen asked, but this compositor has no output: ignored"
+                 (resource-id toplevel))
+    nil))
+
+(defgeneric toplevel-fullscreen-ended (surface toplevel)
+  (:documentation
+   "TOPLEVEL, drawn through SURFACE, left fullscreen.
+
+The size to restore is already configured by UNSET-TOPLEVEL-FULLSCREEN, and the state
+array no longer claims fullscreen; this hook is for the compositor's placement --
+putting a cascaded window back where it was.  The default does nothing.")
+  (:method (surface toplevel)
+    (declare (ignore surface toplevel))
+    nil))
+
+(defun toplevel-state-array (toplevel)
+  "The complete state array for TOPLEVEL as this compositor sees it now.
+
+Recomputed on every configure and never patched (docs/framework.md §6): FULLSCREEN
+while the window is fullscreen, ACTIVATED while it has the keyboard.  A configure
+that dropped one of them would tell a focused fullscreen client it is neither."
+  (append (when (xdg-toplevel-fullscreen-p toplevel)
+            (list +xdg-toplevel-state-fullscreen+))
+          (when (xdg-toplevel-activated-p toplevel)
+            (list +xdg-toplevel-state-activated+))))
+
+(defun set-toplevel-fullscreen (toplevel width height)
+  "Configure TOPLEVEL fullscreen at WIDTH x HEIGHT, remembering what to restore.
+
+The size is the output's *layout* size: a card programmed at 1920x1080 with SCALE 2
+is configured at 960x540, because that is the coordinate space the client's own
+buffer scale expects (D49).  The first call while not fullscreen saves the configure
+the window had, so UNSET-TOPLEVEL-FULLSCREEN can put it back."
+  (let ((shell (xdg-toplevel-shell-surface toplevel)))
+    (when (and shell (shell-alive-p shell))
+      (unless (xdg-toplevel-fullscreen-p toplevel)
+        (setf (xdg-toplevel-restore-size toplevel)
+              (list (xdg-toplevel-configure-width toplevel)
+                    (xdg-toplevel-configure-height toplevel))))
+      (setf (xdg-toplevel-fullscreen-p toplevel) t)
+      (send-configure shell
+                      :width (max 0 width)
+                      :height (max 0 height)
+                      :states (toplevel-state-array toplevel)))))
+
+(defun unset-toplevel-fullscreen (toplevel)
+  "Take TOPLEVEL out of fullscreen and configure the size it had before.
+
+Returns the serial it configured with, or NIL when nothing was configured: a
+toplevel that was never fullscreen is not having a state change, and answering the
+request with a configure would resize a window nobody asked to resize."
+  (let ((shell (xdg-toplevel-shell-surface toplevel)))
+    (when (and shell (shell-alive-p shell)
+               (xdg-toplevel-fullscreen-p toplevel))
+      (let ((restore (xdg-toplevel-restore-size toplevel)))
+        (setf (xdg-toplevel-fullscreen-p toplevel) nil
+              (xdg-toplevel-restore-size toplevel) nil)
+        (send-configure shell
+                        :width (or (first restore) 0)
+                        :height (or (second restore) 0)
+                        :states (toplevel-state-array toplevel))))))
+
 (defmethod xdg-toplevel.set-fullscreen ((toplevel xdg-toplevel) output)
-  (declare (ignore output))
-  (log-message :debug "toplevel ~D: set_fullscreen ignored: no layout yet"
-               (resource-id toplevel))
+  (let ((surface (toplevel-surface toplevel)))
+    (if surface
+        (toplevel-fullscreen-requested surface toplevel output)
+        (log-message :debug "toplevel ~D: set_fullscreen ignored: its surface is gone"
+                     (resource-id toplevel))))
   nil)
 
 (defmethod xdg-toplevel.unset-fullscreen ((toplevel xdg-toplevel))
-  (log-message :debug "toplevel ~D: unset_fullscreen ignored: no layout yet"
-               (resource-id toplevel))
+  (let ((surface (toplevel-surface toplevel)))
+    (when (and surface (unset-toplevel-fullscreen toplevel))
+      (toplevel-fullscreen-ended surface toplevel)))
   nil)
 
 (defmethod xdg-toplevel.set-minimized ((toplevel xdg-toplevel))
@@ -829,15 +918,18 @@ resetting the window to 0x0, 'you choose'."
 (defun set-toplevel-activated (toplevel activated)
   "Send a new configure whose state array says whether the window is focused.
 
-ACTIVATED is the only state this compositor can justify today: it has no layout,
-so it cannot claim tiled, maximised or fullscreen.  The array is complete on every
-send, never patched (docs/framework.md §6)."
+ACTIVATED and FULLSCREEN are the two states this layer can justify; tiled and
+maximised still have no layout behind them.  The array is complete on every send,
+never patched (docs/framework.md §6), and the size is whatever the last real
+configure said -- the output's, for a fullscreen window, so taking focus does not
+shrink it."
   (let ((shell (xdg-toplevel-shell-surface toplevel)))
     (when (and shell (shell-alive-p shell))
+      (setf (xdg-toplevel-activated-p toplevel) (and activated t))
       (send-configure shell
                       :width (xdg-toplevel-configure-width toplevel)
                       :height (xdg-toplevel-configure-height toplevel)
-                      :states (if activated (list +xdg-toplevel-state-activated+) nil)))))
+                      :states (toplevel-state-array toplevel)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; xdg_surface.get_popup and xdg_popup
