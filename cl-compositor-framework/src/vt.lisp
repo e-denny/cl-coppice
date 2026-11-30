@@ -140,6 +140,11 @@
    ;; it is named (D119), and that has to be a composited frame, not the end of the
    ;; session; the presenter turns this into one logged refusal.
    (direct-import-note :initform nil :accessor vt-output-direct-import-note)
+   ;; The client buffer whose *commit* the plane refused, if any.  Remembered so the
+   ;; next frame composites instead of trying the same refused commit thirty times a
+   ;; second: a buffer the card will not scan is a property of that memory, and the
+   ;; next buffer the client commits is a fresh question (D121).
+   (direct-refused :initform nil :accessor vt-output-direct-refused)
    ;; The machine's two clocks as they were at the last iteration, so a gap between
    ;; them -- the time the machine was suspended -- can be noticed at all (D63).
    (last-boottime :initform nil :accessor vt-output-last-boottime)
@@ -954,6 +959,9 @@ card refused to name the buffer to the plane, and its own words are the detail (
                           (format nil "#x~8,'0X #x~X is not in the plane's IN_FORMATS"
                                   (render:dmabuf-buffer-fourcc buffer)
                                   (render:dmabuf-buffer-modifier buffer))))
+                 ((eq buffer (vt-output-direct-refused output))
+                  (values nil nil :commit
+                          "the plane refused this buffer's framebuffer when it was flipped, so it is painted"))
                  (t (values buffer item))))))))))
 
 (defun vt-direct-scanout-candidate (output scene)
@@ -1103,11 +1111,30 @@ hide in it."
              (progn
                (unless (vt-output-direct-p output)
                  (forget-vt-screen-contents output))
-               (setf (vt-output-direct-p output) t)
-               (incf (vt-output-direct-frames output))
-               (values (drm:drm-scanout-present-framebuffer
-                        (vt-output-scanout output) framebuffer)
-                       t)))))
+               (handler-case
+                   (let ((event (drm:drm-scanout-present-framebuffer
+                                 (vt-output-scanout output) framebuffer)))
+                     (setf (vt-output-direct-p output) t)
+                     (incf (vt-output-direct-frames output))
+                     (values event t))
+                 (drm:drm-error (condition)
+                   ;; A flip of a client's buffer can be refused where a flip of ours is
+                   ;; not: the layout, the plane's scaling limits, a tiled framebuffer the
+                   ;; plane will not take.  It is a lost frame and a composited one after
+                   ;; it, never the end of the session (D121).
+                   (forget-vt-screen-contents output)
+                   (incf (vt-output-lost-frames output))
+                   (cond
+                     ((or (drm:drm-error-not-master-p condition)
+                          (eq :await-flip (drm:drm-error-operation condition)))
+                      (values :lost nil))
+                     (t
+                      (setf (vt-output-direct-p output) nil
+                            (vt-output-direct-refused output) buffer)
+                      (release-vt-direct-framebuffer output)
+                      (vt-note-direct-refusal output :commit
+                                              (princ-to-string condition))
+                      (values :lost nil)))))))))
       (t
        (when (vt-output-direct-p output)
          (setf (vt-output-direct-p output) nil)

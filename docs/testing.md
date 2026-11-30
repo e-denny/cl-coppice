@@ -1240,7 +1240,9 @@ Preconditions the automated clauses cannot arrange for themselves:
       `vt: no direct scanout (kind)` line and nothing else.  `(import)` is the card refusing
       to name the client's buffer, and its own words follow (D119) -- an `Invalid argument`
       from `ADDFB2WITHMODIFIERS` meant a modifier the kernel was not told about or a layout
-      of more planes than one framebuffer named (D120), and **look at the screen** as well:
+      of more planes than one framebuffer named (D120); `(commit)` is the flip itself being
+      refused, which is a lost frame and a composited one after it (D121).  **Look at the
+      screen** as well:
       `direct=` proves the card took the buffer, not that it holds the right picture
 - [x] the VT keys with a compositor holding the keyboard: `Ctrl+Alt+F1` away from
       `cl-tinywl`, `Ctrl+Alt+F2` back to it, window still open. **Walked 2026-11-27** (it

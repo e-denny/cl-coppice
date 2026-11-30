@@ -2481,6 +2481,47 @@ plane is drawing (D83), which is the state a fullscreen client leaves the deskto
   (error 'drm:drm-error :operation :import-dmabuf :errno ffi:+ebadf+
                         :path (drm:drm-device-path device)))
 
+(defclass refusing-flip-screen-device (pixel-screen-device)
+  ((refuse-next :initform 1 :accessor refuse-next-flips))
+  (:documentation "A card that refuses one flip -- the direct one -- and takes the next."))
+
+(defmethod drm:drm-queue-page-flip ((device refusing-flip-screen-device)
+                                    crtc-id framebuffer-id user-data)
+  (if (plusp (refuse-next-flips device))
+      (progn (decf (refuse-next-flips device))
+             (error 'drm:drm-error :operation 'drmModePageFlip
+                                   :errno ffi:+einval+ :path "/dev/dri/card0"))
+      (call-next-method)))
+
+(deftest a-refused-direct-commit-is-a-lost-frame-not-a-dead-session
+  ;; D121: the direct flip is the one call that carries a client's framebuffer to the
+  ;; plane.  A card that refuses it must not end the session, and the same refused
+  ;; commit must not be tried thirty times a second afterwards.
+  (with-vt-frames (output compositor :width 200 :height 150
+                                   :device-class 'refusing-flip-screen-device)
+    (let* ((scene (direct-scanout-scene output compositor))
+           (surface (dmabuf-client-surface compositor 200 150))
+           (buffer (srv:surface-current-buffer surface))
+           (log (make-string-output-stream))
+           (srv:*log-level* :info)
+           (srv:*log-stream* log))
+      (declare (ignore scene))
+      (multiple-value-bind (event direct-p)
+          (vt:vt-output-present-frame output compositor)
+        (ok (eq :lost event) "the frame that could not be shown is lost, not fatal")
+        (ok (not direct-p) "and it was not a direct frame"))
+      (ok (eq :commit (vt:vt-output-direct-refusal output))
+          "the refusal is the commit's")
+      (ok (eq buffer (vt:vt-output-direct-refused output))
+          "and the buffer is remembered")
+      (multiple-value-bind (event direct-p)
+          (vt:vt-output-present-frame output compositor)
+        (declare (ignore event))
+        (ok (not direct-p)
+            "the next frame composites rather than retrying a refused commit"))
+      (ok (search "(commit)" (get-output-stream-string log))
+          "said once, as a kind"))))
+
 (deftest a-plane-that-refuses-the-import-composites-instead-of-dying
   ;; D119: the first covering dma-buf client ended the session with
   ;; `drmPrimeFDToHandle: Bad file descriptor' raised out of the presenter.  A card that

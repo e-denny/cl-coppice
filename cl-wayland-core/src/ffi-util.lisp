@@ -54,6 +54,7 @@
 (defconstant +eperm+ 1)
 (defconstant +eacces+ 13)
 (defconstant +eexist+ 17)
+(defconstant +einval+ 22)
 (defconstant +enotdir+ 20)
 (defconstant +eisdir+ 21)
 (defconstant +enotsock+ 88)
