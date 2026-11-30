@@ -94,6 +94,11 @@
    ;; (`cursor=frame' in the frame log), and the question a hardware run asks is
    ;; whether that was one transient refusal or every motion (D83).
    (cursor-errors :initform 0 :accessor vt-output-cursor-errors)
+   ;; Whether a scaled pointer has been explained already.  A pointer that needs a scale
+   ;; the plane cannot apply is painted, and that is a decision rather than a refusal --
+   ;; but a decision nobody can read is the state D102 called a counter nobody reads
+   ;; (D112).
+   (cursor-scaled-p :initform nil :accessor vt-output-cursor-scaled-p)
    ;; Frames that were drawn and never reached the screen because the card stopped
    ;; being ours between the draw and the flip -- a VT switch, in practice, which the
    ;; kernel does before the seat says so (D84).  A counter rather than a log line for
@@ -1191,9 +1196,22 @@ if even hiding fails, the next motion tries again."
                   (cursor (scene:scene-cursor (headless:compositor-scene compositor))))
               (multiple-value-bind (kind first second third fourth fifth sixth seventh)
                   (vt-cursor-image compositor)
-                (flet ((show (width height buffer-scale hotspot-x hotspot-y upload)
-                         (unless (and (drm:drm-cursor-buffer-fits-p scanout width height)
-                                      (funcall upload))
+                (labels ((scaled-away-p (device-width device-height width height)
+                         ;; The plane shows a picture whole, at its own pixel size (D112), so a
+                         ;; pointer whose device size is not its image size would appear at the
+                         ;; wrong scale.  The scene scales it correctly, and the decision is said
+                         ;; once: "the pointer is always composited" with no reason is what D102
+                         ;; had to fix.
+                         (let ((wrong (not (and (= device-width width)
+                                                (= device-height height)))))
+                           (when (and wrong (not (vt-output-cursor-scaled-p output)))
+                             (setf (vt-output-cursor-scaled-p output) t)
+                             (srv:log-message
+                              :info "vt: the pointer would appear ~Dx~D but its picture is ~Dx~D, so it is painted: the plane shows a picture whole (D112)"
+                              device-width device-height width height))
+                           wrong))
+                       (show (width height buffer-scale hotspot-x hotspot-y upload)
+                         (unless (drm:drm-cursor-buffer-fits-p scanout width height)
                            (return-from vt-output-cursor-plane-update :scene))
                          (multiple-value-bind (device-x device-y device-width device-height)
                              (drm:drm-cursor-plane-rect (scene:node-x cursor)
@@ -1202,9 +1220,14 @@ if even hiding fails, the next motion tries again."
                                                         width height
                                                         :scale scale
                                                         :buffer-scale buffer-scale)
-                           (drm:drm-scanout-commit-cursor scanout device-x device-y
-                                                          device-width device-height)
-                           :plane)))
+                           (when (scaled-away-p device-width device-height width height)
+                             (return-from vt-output-cursor-plane-update :scene))
+                           (unless (funcall upload)
+                             (return-from vt-output-cursor-plane-update :scene))
+                           (if (drm:drm-scanout-commit-cursor scanout device-x device-y
+                                                              device-width device-height)
+                               :plane
+                               :scene))))
                   (case kind
                     (:buffer
                      ;; first = pointer, second = stride, third/fourth = width/height,
@@ -1233,6 +1256,8 @@ if even hiding fails, the next motion tries again."
                                                       fifth sixth second third
                                                       :scale scale
                                                       :buffer-scale fourth)
+                         (when (scaled-away-p device-width device-height second third)
+                           (return-from vt-output-cursor-plane-update :scene))
                          (drm:drm-scanout-commit-cursor-framebuffer
                           scanout framebuffer device-x device-y device-width device-height
                           second third))

@@ -885,6 +885,12 @@ project keeps rather than works around.")
    #:drm-scanout-cursor-moves
    #:drm-scanout-cursor-shown-p
    #:drm-scanout-cursor-probed-p
+   #:drm-scanout-cursor-written-width
+   #:drm-scanout-cursor-written-height
+   #:drm-scanout-cursor-cleared-p
+   #:drm-scanout-cursor-clears
+   #:drm-clear-cursor-buffer
+   #:drm-note-cursor-image
    #:format-cursor-bisection
    #:format-cursor-sweep
    #:format-cursor-size-sweep

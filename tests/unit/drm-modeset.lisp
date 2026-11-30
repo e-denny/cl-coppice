@@ -2855,6 +2855,8 @@ does not know refuses: EINVAL, and nothing named."))
                                                pointer stride width height)
   (declare (ignore pointer))
   (push (list :upload-rows stride width height) (cursor-plane-calls scanout))
+  (setf (drm:drm-scanout-cursor-written-width scanout) width
+        (drm:drm-scanout-cursor-written-height scanout) height)
   (incf (drm:drm-scanout-cursor-uploads scanout))
   t)
 
@@ -2862,6 +2864,8 @@ does not know refuses: EINVAL, and nothing named."))
                                           octets width height)
   (declare (ignore octets))
   (push (list :upload width height) (cursor-plane-calls scanout))
+  (setf (drm:drm-scanout-cursor-written-width scanout) width
+        (drm:drm-scanout-cursor-written-height scanout) height)
   (incf (drm:drm-scanout-cursor-uploads scanout))
   t)
 
@@ -2871,9 +2875,15 @@ does not know refuses: EINVAL, and nothing named."))
   (when (cursor-commit-error scanout)
     (error 'drm:drm-error :operation :mode-atomic-commit
                           :errno 22 :path "fake"))
+  ;; The real method shows the buffer whole, so it answers NIL unless the pointer's
+  ;; device size is the picture's (D112).  A fake that always said yes would assert
+  ;; nothing about the rule.
+  (unless (and (= width (drm:drm-scanout-cursor-written-width scanout))
+               (= height (drm:drm-scanout-cursor-written-height scanout)))
+    (return-from drm:drm-scanout-commit-cursor nil))
   (incf (drm:drm-scanout-cursor-moves scanout))
   (setf (drm:drm-scanout-cursor-shown-p scanout) t)
-  (values))
+  t)
 
 (defmethod drm:drm-scanout-commit-cursor-framebuffer ((scanout recording-cursor-scanout)
                                                       framebuffer x y width height
@@ -3049,3 +3059,71 @@ it was opened -- a fake teardown would be a test that never closes a card."
           "each frame asks the plane once, as it would if it worked")
       (ok (zerop (count-cursor-plane-calls scanout :hide))
           "and a plane that never came on is not turned off"))))
+
+(deftest a-dma-buf-pointer-is-named-to-the-plane-and-not-copied
+  ;; D99's gap: the :PLANE path for a client's pointer had never been executed.  What
+  ;; it must show is what that decision was about -- no upload, the client's framebuffer
+  ;; id, and both rectangles the image's own size when there is no scale to apply.
+  (with-vt-frames (output compositor :width 200 :height 150)
+    (with-cursor-plane (output scanout)
+      (let* ((device (vt:vt-output-device output))
+             (buffer (dmabuf-buffer 24 24 :fourcc #x34325241 :modifier 0)))
+        (cursor-image-surface compositor buffer :scale 1 :hotspot-x 3 :hotspot-y 4)
+        (cf:inject-pointer-motion compositor 50 40)
+        (reset-cursor-plane-calls scanout)
+        (ok (eq :plane (vt::vt-output-sync-cursor output compositor))
+            "a client's dma-buf pointer is the plane's picture")
+        (ok (null (cursor-plane-call scanout :upload))
+            "nothing was copied: the plane samples the client's memory")
+        (let ((commit (cursor-plane-call scanout :commit-framebuffer)))
+          (ok (not (null commit)) "the plane was named a framebuffer")
+          (when commit
+            (destructuring-bind (kind framebuffer x y width height src-width src-height)
+                commit
+              (declare (ignore kind width height))
+              (ok (plusp framebuffer) "with an id the card assigned")
+              (ok (= 47 x) "positioned at the pointer less the hotspot (50 - 3)")
+              (ok (= 36 y) "and vertically (40 - 4)")
+              (ok (and (= 24 src-width) (= 24 src-height))
+                  "sampled at the image's own 24x24: the plane is given no crop")))
+          (vt::vt-output-sync-cursor output compositor)
+          (ok (= 1 (length (find-calls device :import-dmabuf)))
+              (format nil "the descriptor was imported once, not once a frame: ~S"
+                      (find-calls device :import-dmabuf))))
+        ;; A client whose cursor is buffer-scale 2 sends an image twice the size it
+        ;; should appear at.  The plane shows a picture whole (D112), so this pointer is
+        ;; painted -- and the run says why, once.
+        (reset-cursor-plane-calls scanout)
+        (setf (srv:surface-buffer-scale
+               (cf.scene:scene-cursor-surface (headless:compositor-scene compositor))) 2)
+        (ok (eq :scene (vt::vt-output-sync-cursor output compositor))
+            "a buffer-scale 2 pointer is painted rather than shown at half size")
+        (ok (null (cursor-plane-call scanout :commit-framebuffer))
+            "and no rectangle was committed for it")
+        (ok (vt::vt-output-cursor-scaled-p output) "the reason is recorded once")
+        (ok (zerop (vt::vt-output-cursor-errors output))
+            "and it is not counted as a refusal: nothing was refused")))))
+
+(deftest a-picture-that-shrinks-does-not-leave-its-tail-on-the-screen
+  ;; The plane shows the whole buffer (D112), so a smaller pointer written over a larger
+  ;; one would be scanned out with the old one's tail around it.  The buffer is cleared
+  ;; when the picture shrinks, and only then -- growing overwrites what it covered.
+  (let ((scanout (make-instance 'recording-cursor-scanout
+                                :device nil :crtc-id 0 :connector nil :mode nil
+                                :buffers (vector))))
+    (ok (not (drm:drm-scanout-cursor-cleared-p scanout))
+        "a buffer nobody has written holds nothing to trust")
+    (drm:drm-note-cursor-image scanout 16 16)
+    (ok (= 1 (drm:drm-scanout-cursor-clears scanout))
+        "the first image is written into a cleared buffer")
+    (ok (= 16 (drm:drm-scanout-cursor-written-width scanout))
+        "and the buffer is told what it now holds")
+    (drm:drm-note-cursor-image scanout 32 32)
+    (ok (= 1 (drm:drm-scanout-cursor-clears scanout))
+        "a larger image needs no clear: it covers what was there")
+    (drm:drm-note-cursor-image scanout 16 16)
+    (ok (= 2 (drm:drm-scanout-cursor-clears scanout))
+        "a smaller one does, because it cannot cover the larger one's tail")
+    (drm:drm-note-cursor-image scanout 16 16)
+    (ok (= 2 (drm:drm-scanout-cursor-clears scanout))
+        "the same image again is not another clear: nothing was left uncovered")))
