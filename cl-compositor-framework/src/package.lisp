@@ -484,6 +484,8 @@ nothing about seats, toplevels or focus.")
    #:draw-item-y
    #:draw-item-width
    #:draw-item-height
+   #:draw-item-buffer
+   #:draw-item-cursor-p
    ;; the content damage a client reported for this frame's item, in device pixels
    #:draw-item-damage
    ;; nodes
@@ -806,6 +808,8 @@ project keeps rather than works around.")
    #:drm-scanout-master-p
    #:drm-scanout-restored-state
    #:drm-scanout-descriptor-closed
+   #:drm-scanout-in-formats
+   #:drm-scanout-modifiers
    #:drm-scanout-master-loss
    #:drm-scanout-release-refusals
    #:drm-scanout-last-event
@@ -1231,6 +1235,7 @@ the compositor's (D58's DRM-SCANOUT-RENDER is what draws into the buffer).")
    #:vt-output-hotplug-count
    #:vt-output-cursor-errors
    #:vt-output-lost-frames
+   #:vt-direct-scanout-candidate
    #:vt-output-seat-closed-count
    #:vt-output-present
    ;; hotplug, as a question rather than an event (D62)

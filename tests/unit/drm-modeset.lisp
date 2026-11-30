@@ -148,6 +148,14 @@ the recorded ones."
 (defmethod drm:drm-descriptor-open-p ((device recording-screen-device))
   (recording-descriptor-open device))
 
+(defmethod drm:drm-plane-in-formats ((device recording-screen-device) plane-id)
+  "A plane that takes XRGB8888 and ARGB8888, linear only: the table a test can reason
+about without a driver's own list, and enough to tell a supported layout from a tiled
+one the table never mentions (D96)."
+  (declare (ignore plane-id))
+  (values (list #x34325258 #x34325241)
+          (list (cons 0 (list #x34325258 #x34325241)))))
+
 (defmethod drm:drm-query-master ((device recording-screen-device))
   (recording-master device))
 
@@ -2351,6 +2359,98 @@ than 64 formats can describe itself."
                (u32 (+ base 8) offset)
                (u64 (+ base 16) modifier)))
     octets))
+
+(defun dmabuf-client-surface (compositor width height
+                                     &key (fourcc #x34325258) (modifier 0)
+                                       (opaque-p t) (x 0) (y 0))
+  "A mapped client surface whose buffer is a dma-buf, which is the only kind that can
+be scanned directly.  The import is a placeholder: nothing here draws it."
+  (let ((buffer (make-instance 'render:dmabuf-buffer
+                               :width width :height height :fourcc fourcc
+                               :modifier modifier :opaque-p opaque-p)))
+    (setf (render:dmabuf-buffer-imports buffer) (list (cons :fake :fake)))
+    (client-surface compositor buffer :x x :y y)))
+
+(defun direct-scanout-scene (output compositor)
+  "OUTPUT set up so the only thing standing between a buffer and the plane is the
+buffer: an atomic scanout with the recording device's format table, and a pointer the
+plane is drawing (D83), which is the state a fullscreen client leaves the desktop in."
+  (let ((scanout (vt:vt-output-scanout output))
+        (scene (headless:compositor-scene compositor)))
+    ;; The fake card opens on the legacy path, so the table a real atomic open would
+    ;; have read from the primary plane is filled in here from the same fake device --
+    ;; which is also what exercises the recording device's answer (D96).
+    (multiple-value-bind (formats modifiers)
+        (drm:drm-plane-in-formats (vt:vt-output-device output) 60)
+      (setf (drm:drm-scanout-in-formats scanout) formats
+            (drm:drm-scanout-modifiers scanout) modifiers))
+    ;; The fake card's mode is its own (1024x768); the compositor in these tests is
+    ;; 200x150, and it is the compositor's size a client has to cover.
+    (setf (vt:vt-output-width output) (cf:compositor-width compositor)
+          (vt:vt-output-height output) (cf:compositor-height compositor)
+          (drm:drm-scanout-atomic-p scanout) t
+          (cf.scene:scene-cursor-drawn-elsewhere-p scene) t)
+    scene))
+
+(deftest a-fullscreen-opaque-dmabuf-client-is-all-direct-scanout-needs
+  (with-vt-frames (output compositor :width 200 :height 150)
+    (let* ((scene (direct-scanout-scene output compositor))
+           (surface (dmabuf-client-surface compositor 200 150))
+           (candidate (lambda () (vt:vt-direct-scanout-candidate output scene))))
+      (multiple-value-bind (buffer item) (funcall candidate)
+        (ok buffer "a fullscreen opaque dma-buf client is a direct scanout")
+        (ok (eq buffer (srv:surface-current-buffer surface))
+            "and the buffer offered is that client's own")
+        (ok (eq surface (cf.scene:draw-item-surface item))
+            "with the frame item it came from"))
+      ;; The refusals, one condition at a time.  Each of these is the difference
+      ;; between scanning the client's buffer and showing a wrong picture.
+      (let* ((buffer (srv:surface-current-buffer surface))
+             (scanout (vt:vt-output-scanout output)))
+        (setf (render:dmabuf-buffer-modifier buffer) #x1234)
+        (ok (null (funcall candidate))
+            "a layout the plane's table never listed is refused")
+        (setf (render:dmabuf-buffer-modifier buffer) 0
+              (render:dmabuf-buffer-fourcc buffer) #x3231564E)
+        (ok (null (funcall candidate)) "so is a format it never listed")
+        (setf (render:dmabuf-buffer-fourcc buffer) #x34325258
+              (render:dmabuf-buffer-opaque-p buffer) nil)
+        (ok (null (funcall candidate))
+            "a buffer with alpha in it needs the compositor behind it")
+        (setf (render:dmabuf-buffer-opaque-p buffer) t)
+        (setf (drm:drm-scanout-atomic-p scanout) nil)
+        (ok (null (funcall candidate))
+            "a legacy screen has no plane to point at a client's buffer")
+        (setf (drm:drm-scanout-atomic-p scanout) t)
+        (setf (cf.scene:scene-cursor-drawn-elsewhere-p scene) nil)
+        (ok (null (funcall candidate))
+            "and a pointer the scene has to paint is a reason to composite")))))
+
+(deftest direct-scanout-lets-go-when-something-else-is-on-the-screen
+  (with-vt-frames (output compositor :width 200 :height 150)
+    (let ((scene (direct-scanout-scene output compositor)))
+      (dmabuf-client-surface compositor 200 150)
+      (ok (vt:vt-direct-scanout-candidate output scene) "one fullscreen client engages")
+      (dmabuf-client-surface compositor 40 30 :x 50 :y 60)
+      (ok (null (vt:vt-direct-scanout-candidate output scene))
+          "a second window takes the screen back"))))
+
+(deftest direct-scanout-wants-a-buffer-that-covers-the-screen
+  (with-vt-frames (output compositor :width 200 :height 150)
+    (let ((scene (direct-scanout-scene output compositor)))
+      (dmabuf-client-surface compositor 200 140)
+      (ok (null (vt:vt-direct-scanout-candidate output scene))
+          "ten rows of desktop are ten rows the compositor must paint")
+      (dmabuf-client-surface compositor 200 150 :x 1)
+      (ok (null (vt:vt-direct-scanout-candidate output scene))
+          "and so is a window one pixel off the corner"))))
+
+(deftest a-shared-memory-client-is-never-a-direct-scanout
+  (with-vt-frames (output compositor :width 200 :height 150)
+    (let ((scene (direct-scanout-scene output compositor)))
+      (client-surface compositor (make-client-buffer 200 150 #xFF202020))
+      (ok (null (vt:vt-direct-scanout-candidate output scene))
+          "shm memory is not a dma-buf and has no layout to name to a plane"))))
 
 (deftest in-formats-is-read-through-its-offsets
   ;; The blob's one awkward idea: a modifier's format mask is 64 bits wide but the

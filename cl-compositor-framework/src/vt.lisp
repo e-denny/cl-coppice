@@ -825,6 +825,54 @@ signalling one (D84)."
       (error "this output is disabled: there is nothing to present on"))
     (drm:drm-scanout-present-next scanout :timeout-ms timeout-ms)))
 
+;;; ---------------------------------------------------------------------------
+;;; Direct scanout: when one client's buffer is the whole screen (D97)
+;;; ---------------------------------------------------------------------------
+;;
+;; The phase-5 gate asks for it in one sentence -- "direct scanout engages for a fullscreen
+;; 1080p client and disengages on popup" -- and the whole of the decision is a list of
+;; reasons not to.  A frame that composites is never wrong; a frame that sends a client's
+;; buffer straight to the plane is wrong in ways pixels do not recover from (a tiled layout
+;; read as packed shows a mosaic, not a warning), so every condition here is a refusal
+;; unless it is certainly true.
+
+(defun vt-direct-scanout-candidate (output scene)
+  "The one client buffer that can go straight to the plane for this frame, or NIL.
+
+Answers (values BUFFER ITEM) when the screen is exactly one opaque client buffer that
+covers it, in a layout the plane says it will scan (D96), with the pointer on its own
+plane or absent.  Everything else -- a popup, a second window, the switcher, a
+non-opaque buffer, a pointer the scene has to paint, a legacy (non-atomic) screen, an
+uncovered edge, a shared-memory buffer nothing can scan -- answers NIL and the frame
+composites, which is what it did before this existed."
+  (let ((scanout (vt-output-scanout output)))
+    (when (and scanout
+               (drm:drm-scanout-atomic-p scanout)
+               (drm:drm-scanout-in-formats scanout)
+               (or (not (scene:scene-cursor-visible-p scene))
+                   (scene:scene-cursor-drawn-elsewhere-p scene)))
+      (let ((drawn (remove-if #'scene:draw-item-cursor-p
+                              (scene:scene-draw-list scene))))
+        (when (= 1 (length drawn))
+          (let* ((item (first drawn))
+                 (buffer (scene:draw-item-buffer item)))
+            (when (and (eq (scene:draw-item-kind item) :buffer)
+                       (typep buffer 'render:dmabuf-buffer)
+                       (render:buffer-drawable-p buffer)
+                       (render:buffer-opaque-p buffer)
+                       ;; The item covers the output exactly: an edge left bare is a
+                       ;; background only the compositor can paint.
+                       (zerop (scene:draw-item-x item))
+                       (zerop (scene:draw-item-y item))
+                       (>= (scene:draw-item-width item) (vt-output-width output))
+                       (>= (scene:draw-item-height item) (vt-output-height output))
+                       (drm:drm-format-supported-p
+                        (drm:drm-scanout-in-formats scanout)
+                        (drm:drm-scanout-modifiers scanout)
+                        (render:dmabuf-buffer-fourcc buffer)
+                        (render:dmabuf-buffer-modifier buffer)))
+              (values buffer item))))))))
+
 (defun vt-output-present (output &key (timeout-ms 1000))
   "Present the frame drawn into OUTPUT's next buffer: its event, or :LOST.
 

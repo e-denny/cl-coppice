@@ -1386,11 +1386,16 @@ buffer as supported in the wrong format, and nothing on screen would say so."
                                       when (logbitp bit mask)
                                         collect (nth (+ offset bit) formats))))))))
 
-(defun drm-plane-in-formats (device plane-id)
-  "What PLANE-ID will scan: (values FORMATS MODIFIERS) as IN_FORMATS describes it.
+(defgeneric drm-plane-in-formats (device plane-id)
+  (:documentation
+   "What PLANE-ID will scan: (values FORMATS MODIFIERS) as IN_FORMATS describes it.
 
 NIL when the plane has no IN_FORMATS property, which a driver that does not do atomic
-commits answers -- and then nothing here may assume a layout is supported."
+commits answers -- and then nothing here may assume a layout is supported.  A generic
+function because it is a kernel read and a recording device has to be able to answer it
+(D85)."))
+
+(defmethod drm-plane-in-formats ((device drm-device) plane-id)
   (let ((blob-id (drm-property-value device plane-id "IN_FORMATS"
                                      :object-type +drm-mode-object-plane+)))
     (when blob-id
@@ -2318,6 +2323,12 @@ assignment (the rest of the masks, and what happens when nothing is idle) is pha
    (atomic-note :initarg :atomic-note :initform nil :reader drm-scanout-atomic-note)
    ;; The CRTC's primary plane, when the atomic path found one.
    (plane :initarg :plane :initform nil :reader drm-scanout-plane)
+   ;; What that plane will scan, read once at open (D96): the formats it takes and,
+   ;; per modifier, which of those formats.  NIL on the legacy path, where there is no
+   ;; plane to ask -- and then direct scanout is not offered, because what would be
+   ;; promised to a client is a layout nobody described.
+   (in-formats :initarg :in-formats :initform nil :accessor drm-scanout-in-formats)
+   (modifiers :initarg :modifiers :initform nil :accessor drm-scanout-modifiers)
    ;; The CRTC's cursor plane and what draws the pointer on it (D83).
    (cursor-plane :initarg :cursor-plane :initform nil :reader drm-scanout-cursor-plane)
    (cursor-buffer :initform nil :accessor drm-scanout-cursor-buffer)
@@ -2429,7 +2440,9 @@ path, because driving it is the same shape of commit."
          (atomic-p nil)
          (atomic-note nil)
          (plane nil)
-         (cursor-plane nil))
+         (cursor-plane nil)
+         (screen-formats nil)
+         (screen-modifiers nil))
     (unwind-protect
          (progn
            ;; Master is best effort here, and the reason is measured (D59): a VT
@@ -2473,6 +2486,10 @@ path, because driving it is the same shape of commit."
                                         :plane-id (drm-plane-id plane)
                                         :framebuffer-id (drm-add-framebuffer device (first buffers))
                                         :mode mode)
+                   ;; The plane's own answer to "what will you scan", kept on the
+                   ;; scanout so a frame does not re-read a blob to ask (D96).
+                   (multiple-value-setq (screen-formats screen-modifiers)
+                     (drm-plane-in-formats device (drm-plane-id plane)))
                    (setf cursor-plane (drm-plane-for-crtc device crtc-id :cursor)))
                (drm-error (condition)
                  (setf atomic-p nil
@@ -2494,6 +2511,8 @@ path, because driving it is the same shape of commit."
                           :atomic-p atomic-p
                           :atomic-note atomic-note
                           :plane plane
+                          :in-formats screen-formats
+                          :modifiers screen-modifiers
                           :cursor-plane cursor-plane
                           :master-p (drm-device-master-p device)))
       ;; A failed open: undo what was done, newest first, without letting one
