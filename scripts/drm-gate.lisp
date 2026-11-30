@@ -145,6 +145,37 @@ framebuffer, and release everything."
                   (not (cf.backend.drm:dumb-buffer-framebuffer-p buffer)))
              "~A: destroyed with neither a mapping nor a framebuffer left" name))))
 
+(defun probe-plane-in-formats (device plane name)
+  "What the plane will *scan*, not just sample: IN_FORMATS, read and parsed (D96).
+
+The property-enum answer (a fourcc the plane may sample) is one question; this is the
+other -- which memory layouts that fourcc may arrive in.  Direct scanout needs the pair,
+because a GPU client's buffer is tiled and its modifier is the only description of how.
+Nothing is set and nothing is scanned: the blob is read and parsed."
+  (multiple-value-bind (formats modifiers)
+      (cf.backend.drm:drm-plane-in-formats device (cf.backend.drm:drm-plane-id plane))
+    (check (and formats (member #x34325258 formats))
+           "~A: plane ~D's IN_FORMATS lists ~D format(s), XRGB8888 among them"
+           name (cf.backend.drm:drm-plane-id plane) (length formats))
+    (when formats
+      (let ((linear (find 0 modifiers :key #'car :test #'=))
+            (invalid (find cf.backend.drm:+drm-format-mod-invalid+ modifiers
+                           :key #'car :test #'=)))
+        (check (and linear (member #x34325258 (cdr linear)))
+               "~A: and it scans XRGB8888 with an explicit LINEAR modifier (~D modifier(s) listed)"
+               name (length modifiers))
+        ;; Whether the table also lists DRM_FORMAT_MOD_INVALID -- "no modifier at all,
+        ;; any layout" -- is the driver's choice and not a defect either way: this card
+        ;; does not list it, and ADDFB2 without a modifier is still accepted (the probe
+        ;; above measures that separately).  Recorded, not asserted.
+        (let ((tiled (loop for (modifier . supported) in modifiers
+                           when (and (/= modifier 0) (member #x34325258 supported))
+                             collect (format nil "#x~16,'0X" modifier))))
+          (note "IN_FORMATS: ~D formats, ~D modifiers, LINEAR ~:[not ~;~]listed explicitly, MOD_INVALID ~:[not listed~;listed~]; tiled XRGB8888: ~A"
+                (length formats) (length modifiers)
+                (and linear t) (and invalid t)
+                (or (and tiled (format nil "~{~A~^ ~}" tiled)) "none")))))))
+
 (defun probe-dmabuf-framebuffer (device buffer name)
   "Can this card turn a dma-buf into a framebuffer? -- asked without master.
 
@@ -225,6 +256,7 @@ permissions rather than from a property that was not found (D83)."
           (when primary
             (check (member #x34325258 (cf.backend.drm:drm-plane-formats primary))
                    "~A: the primary plane can sample XRGB8888" name)
+            (probe-plane-in-formats device primary name)
             (check (subsetp '("CRTC_ID" "FB_ID" "SRC_X" "SRC_Y" "SRC_W" "SRC_H"
                               "CRTC_X" "CRTC_Y" "CRTC_W" "CRTC_H")
                             (cf.backend.drm:drm-property-names

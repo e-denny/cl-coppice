@@ -756,6 +756,11 @@ project keeps rather than works around.")
    #:drm-unmap-dumb
    #:drm-add-framebuffer
    #:drm-add-framebuffer2
+   #:drm-format-supported-p
+   #:drm-parse-in-formats
+   #:drm-plane-in-formats
+   #:drm-property-blob-octets
+   #:+drm-format-mod-invalid+
    #:drm-import-dmabuf
    #:drm-release-dmabuf-import
    #:+drm-format-mod-linear+

@@ -2315,6 +2315,87 @@ check that a frame drawn into one buffer was not flipped over another."
     (ok (not (search "flip=ud=" line))
         "and there is no completion for it to name")))
 
+(defun in-formats-blob (formats modifiers)
+  "An IN_FORMATS blob built by hand: FORMATS is a list of fourcc, MODIFIERS a list of
+(modifier mask-offset bits), where BITS is the set of indexes into FORMATS the
+modifier covers, measured from MASK-OFFSET -- the offset existing so a driver with more
+than 64 formats can describe itself."
+  (let* ((header 24)
+         (formats-offset header)
+         (modifiers-offset (+ header (* 4 (length formats))))
+         (size (+ modifiers-offset (* 24 (length modifiers))))
+         (octets (make-array size :element-type '(unsigned-byte 8))))
+    (labels ((u32 (offset value)
+               (dotimes (byte 4)
+                 (setf (aref octets (+ offset byte))
+                       (ldb (byte 8 (* 8 byte)) value))))
+             (u64 (offset value)
+               (dotimes (byte 8)
+                 (setf (aref octets (+ offset byte))
+                       (ldb (byte 8 (* 8 byte)) value)))))
+      (u32 0 1)                                 ; version
+      (u32 4 0)                                 ; flags
+      (u32 8 (length formats))
+      (u32 12 formats-offset)
+      (u32 16 (length modifiers))
+      (u32 20 modifiers-offset)
+      (loop for fourcc in formats
+            for index from 0
+            do (u32 (+ formats-offset (* 4 index)) fourcc))
+      (loop for (modifier offset bits) in modifiers
+            for index from 0
+            for base = (+ modifiers-offset (* 24 index))
+            do (u64 base (loop for bit in bits
+                               when (>= bit offset)
+                                 sum (ash 1 (- bit offset))))
+               (u32 (+ base 8) offset)
+               (u64 (+ base 16) modifier)))
+    octets))
+
+(deftest in-formats-is-read-through-its-offsets
+  ;; The blob's one awkward idea: a modifier's format mask is 64 bits wide but the
+  ;; table may be longer, so each entry says where into the table its mask starts.
+  ;; A parser that ignored the offset reads a tiled format as supported in whatever
+  ;; fourcc sits at index 0 -- and nothing on screen would say so (D96).
+  (let* ((xrgb #x34325258)
+         (argb #x34325241)
+         (nv12 #x3231564E)
+         (octets (in-formats-blob (list xrgb argb nv12)
+                                  (list (list 0 0 '(0 2))        ; LINEAR: indexes 0, 2
+                                        (list #x1234 1 '(2)))))  ; tiled: index 1+1 = 2
+         (parsed (cf.backend.drm:drm-parse-in-formats octets))
+         (formats (getf parsed :formats))
+         (modifiers (getf parsed :modifiers)))
+    (ok (equal (list xrgb argb nv12) formats) "the format table, in the kernel's order")
+    (ok (= 1 (getf parsed :version)) "and the blob's own version")
+    (ok (equal (list (cons 0 (list xrgb nv12))
+                     (cons #x1234 (list nv12)))
+               modifiers)
+        "each modifier with exactly the formats its mask covers, from its own offset")))
+
+(deftest a-format-is-supported-with-the-modifier-it-will-arrive-with
+  (let* ((xrgb #x34325258)
+         (argb #x34325241)
+         (nv12 #x3231564E)
+         (parsed (cf.backend.drm:drm-parse-in-formats
+                  (in-formats-blob (list xrgb argb nv12)
+                                   (list (list 0 0 '(0 2))
+                                         (list #x1234 1 '(2))))))
+         (formats (getf parsed :formats))
+         (modifiers (getf parsed :modifiers))
+         (supported (lambda (fourcc &optional modifier)
+                      (cf.backend.drm:drm-format-supported-p
+                       formats modifiers fourcc modifier))))
+    (ok (funcall supported xrgb) "the format alone, as a dumb buffer asks")
+    (ok (funcall supported xrgb 0) "and with the modifier it will really have")
+    (ok (funcall supported nv12 0) "a second format under the same modifier")
+    (ok (not (funcall supported argb 0))
+        "a format the modifier's mask does not cover is not supported with it")
+    (ok (funcall supported nv12 #x1234) "and a tiled modifier covers what it says")
+    (ok (not (funcall supported xrgb #x1234))
+        "not the format the mask skipped")
+    (ok (not (funcall supported 42424242 0)) "a format the plane never listed is out")))
+
 ;;; ---------------------------------------------------------------------------
 ;;; The property cache caches (D85)
 ;;; ---------------------------------------------------------------------------

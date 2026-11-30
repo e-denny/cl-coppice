@@ -541,6 +541,16 @@ call site."
 (cffi:defcfun ("drmModeDestroyPropertyBlob" %drm-mode-destroy-property-blob) :int
   (fd :int) (id :uint32))
 
+;; The other direction: the kernel stores a blob and names it by id, and a property
+;; whose value is a blob (MODE_ID, IN_FORMATS, IN_FORMATS_MODIFIERS) is only readable
+;; through it.  The struct is transcribed above; the octets are the caller's to parse,
+;; because their shape belongs to the property, not to DRM.
+(cffi:defcfun ("drmModeGetPropertyBlob" %drm-mode-get-property-blob) :pointer
+  (fd :int) (blob-id :uint32))
+
+(cffi:defcfun ("drmModeFreePropertyBlob" %drm-mode-free-property-blob) :void
+  (blob :pointer))
+
 (cffi:defcfun ("drmModeAtomicAlloc" %drm-mode-atomic-alloc) :pointer)
 
 (cffi:defcfun ("drmModeAtomicFree" %drm-mode-atomic-free) :void
@@ -1290,6 +1300,119 @@ back NIL, which is a hotplug between two calls and not an error."
   (getf (find name (drm-property-table device object-id :object-type object-type)
               :key (lambda (entry) (getf entry :name)) :test #'string=)
         :value))
+
+;;; ---------------------------------------------------------------------------
+;;; Property blobs: IN_FORMATS and what a plane will actually scan (D96)
+;;; ---------------------------------------------------------------------------
+;;
+;; A plane that accepts a fourcc may not accept every layout that fourcc can be
+;; stored in.  IN_FORMATS is the kernel's answer -- a blob of formats and, per
+;; modifier, the subset of those formats it may be used with -- and the difference
+;; matters for direct scanout: a GPU client hands us a tiled, compressed buffer whose
+;; modifier is the only thing that says how to read it, and "XRGB8888 is supported"
+;; would let us name a framebuffer that scans the wrong bytes.  Linear is one value
+;; among many (DRM_FORMAT_MOD_LINEAR, 0), and DRM_FORMAT_MOD_INVALID means "no
+;; modifier was given at all".
+
+(defconstant +drm-format-mod-invalid+ #x00FFFFFFFFFFFFFF)
+
+(defgeneric drm-property-blob-octets (device blob-id)
+  (:documentation
+   "BLOB-ID's bytes on DEVICE, or NIL when the kernel no longer has that blob.
+
+A blob may be destroyed between the property read and this call -- a mode changed, a
+plane re-created -- so NIL is an answer rather than an error.  A generic function for
+D85's reason: it is a kernel read and a recording device has to be able to answer it."))
+
+(defmethod drm-property-blob-octets ((device drm-device) blob-id)
+  (when (and (integerp blob-id) (plusp blob-id))
+    (let ((blob (%drm-mode-get-property-blob (device-fd device) blob-id)))
+      (when (cffi:null-pointer-p blob)
+        (return-from drm-property-blob-octets nil))
+      (unwind-protect
+           (let ((length (cffi:foreign-slot-value
+                          blob '(:struct drm-mode-property-blob) 'length))
+                 (data (cffi:foreign-slot-value
+                        blob '(:struct drm-mode-property-blob) 'data)))
+             (unless (or (cffi:null-pointer-p data) (zerop length))
+               (let ((octets (make-array length :element-type '(unsigned-byte 8))))
+                 (dotimes (index length octets)
+                   (setf (aref octets index) (cffi:mem-aref data :uint8 index))))))
+        (%drm-mode-free-property-blob blob)))))
+
+(defun drm-blob-u32 (octets offset)
+  "The little-endian 32-bit word at OFFSET; the blob is the kernel's own byte order."
+  (if (> (+ offset 4) (length octets))
+      0
+      (logior (aref octets offset)
+              (ash (aref octets (1+ offset)) 8)
+              (ash (aref octets (+ offset 2)) 16)
+              (ash (aref octets (+ offset 3)) 24))))
+
+(defun drm-parse-in-formats (octets)
+  "Parse an IN_FORMATS blob into (:VERSION :FLAGS :FORMATS :MODIFIERS).
+
+:FORMATS is a list of fourcc values.  :MODIFIERS is a list of (MODIFIER . FORMATS),
+where FORMATS is the subset of :FORMATS that modifier may be used with -- the blob
+stores it as a 64-bit mask over the format table, and the entry's offset says where
+that mask starts, which is how a driver with more than 64 formats describes itself.
+
+Pure, so the awkward part (an offset into a mask) is a test rather than a hardware
+run: a parser that read every mask from the start of the table would report a tiled
+buffer as supported in the wrong format, and nothing on screen would say so."
+  (labels ((u32 (offset) (drm-blob-u32 octets offset))
+           (u64 (offset) (logior (u32 offset) (ash (u32 (+ offset 4)) 32))))
+    (when (< (length octets) 24)
+      (return-from drm-parse-in-formats nil))
+    (let* ((version (u32 0))
+           (flags (u32 4))
+           (format-count (u32 8))
+           (formats-offset (u32 12))
+           (modifier-count (u32 16))
+           (modifiers-offset (u32 20))
+           (formats (loop for index below format-count
+                          collect (u32 (+ formats-offset (* 4 index))))))
+      (list :version version
+            :flags flags
+            :formats formats
+            :modifiers
+            (loop for index below modifier-count
+                  for base = (+ modifiers-offset (* 24 index))
+                  for mask = (u64 base)
+                  for offset = (u32 (+ base 8))
+                  for modifier = (u64 (+ base 16))
+                  collect (cons modifier
+                                (loop for bit below 64
+                                      when (logbitp bit mask)
+                                        collect (nth (+ offset bit) formats))))))))
+
+(defun drm-plane-in-formats (device plane-id)
+  "What PLANE-ID will scan: (values FORMATS MODIFIERS) as IN_FORMATS describes it.
+
+NIL when the plane has no IN_FORMATS property, which a driver that does not do atomic
+commits answers -- and then nothing here may assume a layout is supported."
+  (let ((blob-id (drm-property-value device plane-id "IN_FORMATS"
+                                     :object-type +drm-mode-object-plane+)))
+    (when blob-id
+      (let ((parsed (drm-parse-in-formats
+                     (drm-property-blob-octets device blob-id))))
+        (when parsed
+          (values (getf parsed :formats) (getf parsed :modifiers)))))))
+
+(defun drm-format-supported-p (formats modifiers fourcc &optional modifier)
+  "Whether FOURCC on MODIFIER is one of FORMATS/MODIFIERS as IN_FORMATS reported it.
+
+Without MODIFIER the question is only about the format.  With one it is about the
+pair, and DRM_FORMAT_MOD_INVALID in the table means the plane takes that format
+without being told a layout -- which is what a dumb buffer is."
+  (unless (member fourcc formats)
+    (return-from drm-format-supported-p nil))
+  (or (null modifier)
+      (let ((entry (find modifier modifiers :key #'car :test #'=)))
+        (or (and entry (member fourcc (cdr entry)))
+            (let ((invalid (find +drm-format-mod-invalid+ modifiers
+                                 :key #'car :test #'=)))
+              (and invalid (member fourcc (cdr invalid))))))))
 
 (defun drm-property-names (device object-id &key (object-type +drm-mode-object-crtc+))
   "Every property NAME on OBJECT-ID, in the kernel's order: what a gate reads."
