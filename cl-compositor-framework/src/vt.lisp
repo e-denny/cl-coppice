@@ -1160,8 +1160,15 @@ A commit the kernel *refuses* is not an error a session can afford: the answer b
 hidden best-effort first, so a composited pointer is not painted on top of a stale one;
 if even hiding fails, the next motion tries again."
   (handler-case (vt-output-cursor-plane-update output compositor)
-    (drm:drm-error ()
+    (drm:drm-error (condition)
       (incf (vt-output-cursor-errors output))
+      ;; Said once, with the reason: the counter alone leaves "the pointer is never
+      ;; on a plane" with no cause, which is exactly the state D83's cursor work was
+      ;; in on this card (D102).  Once, because the failure repeats per frame.
+      (when (= 1 (vt-output-cursor-errors output))
+        (srv:log-message :warn
+                         "vt: the cursor plane refused this pointer, painting it instead: ~A"
+                         condition))
       (ignore-errors (let ((scanout (vt-output-scanout output)))
                        (when scanout
                          (drm:drm-scanout-hide-cursor scanout))))

@@ -533,6 +533,8 @@ connection would make this a gate rather than a test."
         "a screen the seat took back, and not one frame lost doing it (D84)")
     (ok (search "seatclosed=1" line)
         "and the teardown that found its descriptor already closed, counted (D90)")
+    (ok (search "cursorerr=0" line)
+        "and the cursor-plane refusals, zero when the pointer went to the plane (D102)")
     (ok (search "seat=19 input=18" line)
         "and the descriptors split by owner, because FDS alone cannot say who leaked (D86)")
     (ok (and (search "consed=4096MB" line) (search "gctime=" line))

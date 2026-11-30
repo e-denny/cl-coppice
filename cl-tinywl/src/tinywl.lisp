@@ -906,7 +906,8 @@ not a leak -- but only allocation and collection time can say so (D63's item 4).
   #-sbcl nil)
 
 (defun format-stats (&key uptime rss fds frames partial callbacks flips sequence
-                           hotplugs resumes switches lost seatclosed direct seat input consed gc)
+                           hotplugs resumes switches lost seatclosed direct cursor-errors
+                           seat input consed gc)
   "One line of numbers; the VT-only fields are omitted when the session has no output.
 
 Pure, so its shape is a test: a soak's log is read by eye and by grep, and a field that
@@ -924,6 +925,10 @@ DIRECT is how many frames went to the plane as a client's own buffer rather than
 (D98): a run of them is direct scanout working, and a run that stops is the client having
 put something else on the screen.
 
+CURSORERR is how many cursor-plane commits the kernel refused (D83): a pointer painted into
+every frame with a non-zero count here is a plane that is there and not usable, which is a
+different defect from one that was never found (D102).
+
 SEATCLOSED is how many of those teardowns found the card's descriptor already closed by
 the seat, which is the ordinary path at a VT switch and the one that used to answer
 EBADF (D86, D90): a walk whose SEATCLOSED is smaller than its SWITCHES ran teardowns
@@ -939,8 +944,9 @@ which is exactly the question a descriptor that survives a switch asks (D86)."
                (if flips (format nil " flips=~D sequence=~D" flips sequence) "")
                (if hotplugs (format nil " cables=~D resumes=~D" hotplugs resumes) "")
                (if switches
-                   (format nil " switches=~D lost=~D seatclosed=~D direct=~D seat=~@[~D~] input=~@[~D~]"
-                           switches lost (or seatclosed 0) (or direct 0) seat input)
+                   (format nil " switches=~D lost=~D seatclosed=~D direct=~D cursorerr=~D seat=~@[~D~] input=~@[~D~]"
+                           switches lost (or seatclosed 0) (or direct 0)
+                           (or cursor-errors 0) seat input)
                    "")
                (if consed (format nil " consed=~DMB gctime=~,1Fs" consed gc) "")))
 
@@ -979,6 +985,7 @@ Nothing said which path a run took until this line existed (D101)."
      :lost (and output (vt:vt-output-lost-frames output))
      :seatclosed (and output (vt:vt-output-seat-closed-count output))
      :direct (and output (vt:vt-output-direct-frames output))
+     :cursor-errors (and output (vt:vt-output-cursor-errors output))
      :seat (and seat (seat:session-open-device-count seat))
      :input (and input (hash-table-count (cf:input-driver-open-fds input)))
      :consed (self-consed-mb)
