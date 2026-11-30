@@ -899,7 +899,7 @@ not a leak -- but only allocation and collection time can say so (D63's item 4).
   #-sbcl nil)
 
 (defun format-stats (&key uptime rss fds frames partial callbacks flips sequence
-                           hotplugs resumes switches lost seatclosed seat input consed gc)
+                           hotplugs resumes switches lost seatclosed direct seat input consed gc)
   "One line of numbers; the VT-only fields are omitted when the session has no output.
 
 Pure, so its shape is a test: a soak's log is read by eye and by grep, and a field that
@@ -912,6 +912,10 @@ from a frame rate, and a screen that vanished mid-frame is a number and not a gu
 CALLBACKS is how many frame callbacks have been handed to clients, cumulative, and it is
 here because a client that never gets one stops drawing and holds its buffer: that reads
 as an idle desktop in FDS, FRAMES and FLIPS alike, and as nothing else at all (D91).
+
+DIRECT is how many frames went to the plane as a client's own buffer rather than as ours
+(D98): a run of them is direct scanout working, and a run that stops is the client having
+put something else on the screen.
 
 SEATCLOSED is how many of those teardowns found the card's descriptor already closed by
 the seat, which is the ordinary path at a VT switch and the one that used to answer
@@ -928,8 +932,8 @@ which is exactly the question a descriptor that survives a switch asks (D86)."
                (if flips (format nil " flips=~D sequence=~D" flips sequence) "")
                (if hotplugs (format nil " cables=~D resumes=~D" hotplugs resumes) "")
                (if switches
-                   (format nil " switches=~D lost=~D seatclosed=~D seat=~@[~D~] input=~@[~D~]"
-                           switches lost (or seatclosed 0) seat input)
+                   (format nil " switches=~D lost=~D seatclosed=~D direct=~D seat=~@[~D~] input=~@[~D~]"
+                           switches lost (or seatclosed 0) (or direct 0) seat input)
                    "")
                (if consed (format nil " consed=~DMB gctime=~,1Fs" consed gc) "")))
 
@@ -954,6 +958,7 @@ which is exactly the question a descriptor that survives a switch asks (D86)."
      :switches (and output (vt:vt-output-disable-count output))
      :lost (and output (vt:vt-output-lost-frames output))
      :seatclosed (and output (vt:vt-output-seat-closed-count output))
+     :direct (and output (vt:vt-output-direct-frames output))
      :seat (and seat (seat:session-open-device-count seat))
      :input (and input (hash-table-count (cf:input-driver-open-fds input)))
      :consed (self-consed-mb)

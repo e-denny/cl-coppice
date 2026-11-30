@@ -2322,7 +2322,7 @@ assignment (the rest of the masks, and what happens when nothing is idle) is pha
    (atomic-p :initarg :atomic-p :initform nil :accessor drm-scanout-atomic-p)
    (atomic-note :initarg :atomic-note :initform nil :reader drm-scanout-atomic-note)
    ;; The CRTC's primary plane, when the atomic path found one.
-   (plane :initarg :plane :initform nil :reader drm-scanout-plane)
+   (plane :initarg :plane :initform nil :accessor drm-scanout-plane)
    ;; What that plane will scan, read once at open (D96): the formats it takes and,
    ;; per modifier, which of those formats.  NIL on the legacy path, where there is no
    ;; plane to ask -- and then direct scanout is not offered, because what would be
@@ -2397,9 +2397,16 @@ Asked of FRONT, not of a frame counter.  OPEN-SCANOUT programs the CRTC with buf
 must go into buffer 1 -- a frame drawn into the buffer the display is reading is a
 tear, and it was one on every enable (VT switch back, replug, resume) until this
 asked the scanout where the picture is instead of counting presents.
-tests/unit/drm-modeset.lisp, THE-FIRST-FRAME-AFTER-AN-ENABLE..."
-  (drm-scanout-buffer scanout (mod (1+ (drm-scanout-front scanout))
-                                   (drm-scanout-buffer-count scanout))))
+tests/unit/drm-modeset.lisp, THE-FIRST-FRAME-AFTER-AN-ENABLE...
+
+FRONT is NIL when the screen is showing memory that is not one of these buffers -- a
+direct-scanout frame, where the plane holds a client's dma-buf (D98).  Then none of
+them is being read and any will do; buffer 0 is the one OPEN-SCANOUT left programmed,
+which is also the oldest thing in the set."
+  (if (null (drm-scanout-front scanout))
+      (drm-scanout-buffer scanout 0)
+      (drm-scanout-buffer scanout (mod (1+ (drm-scanout-front scanout))
+                                       (drm-scanout-buffer-count scanout)))))
 
 (defun drm-open-scanout (device &key connector crtc-id mode (buffer-count 2))
   "Take DEVICE's screen for a CONNECTOR at MODE and return the DRM-SCANOUT.
@@ -2561,6 +2568,31 @@ same completion event, so what a caller waits on is the same event either way."
 (defun drm-scanout-present-next (scanout &key (timeout-ms 1000))
   "Draw into DRM-SCANOUT-NEXT-BUFFER, then present it."
   (drm-scanout-present scanout (drm-scanout-next-buffer scanout) :timeout-ms timeout-ms))
+
+(defun drm-scanout-present-framebuffer (scanout framebuffer &key (timeout-ms 1000))
+  "Flip SCANOUT to FRAMEBUFFER and wait for the completion; FRAMEBUFFER is an id.
+
+The frame direct scanout presents: the memory is the client's, so it is not one of
+this scanout's buffers and the front index cannot say which buffer is on screen --
+it is set to NIL, which is the honest answer (see DRM-SCANOUT-FRONT and D97).  Nothing
+here allocates or imports: naming the client's memory to the CRTC is the caller's,
+because the import's lifetime is the client's buffer's, not one frame's."
+  (unless (drm-scanout-open-p scanout)
+    (error "this scanout is closed"))
+  (let* ((device (drm-scanout-device scanout))
+         (event (if (drm-scanout-atomic-p scanout)
+                    (drm-atomic-page-flip device
+                                          :crtc-id (drm-scanout-crtc-id scanout)
+                                          :plane-id (drm-plane-id (drm-scanout-plane scanout))
+                                          :framebuffer-id framebuffer
+                                          :timeout-ms timeout-ms)
+                    (drm-page-flip device (drm-scanout-crtc-id scanout)
+                                   framebuffer
+                                   :timeout-ms timeout-ms))))
+    (setf (drm-scanout-front scanout) nil)
+    (incf (drm-scanout-frames scanout))
+    (setf (drm-scanout-last-event scanout) event)
+    event))
 
 ;;; ---------------------------------------------------------------------------
 ;;; The pointer on a plane (D83)

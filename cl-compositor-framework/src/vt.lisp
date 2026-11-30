@@ -107,6 +107,16 @@
    ;; rather than a log line for the same reason the two above are one -- the walk's
    ;; question is whether the EBADF path was the ordinary path or the rare one.
    (seat-closed :initform 0 :accessor vt-output-seat-closed-count)
+   ;; Direct scanout (D97, D98): the client buffer the screen is showing, the
+   ;; framebuffer id that names it to the CRTC, the import that made the id (and which
+   ;; must be dropped when the buffer goes), whether the frame just presented was
+   ;; direct, and how many have been.  Kept per output because the plane belongs to the
+   ;; CRTC: a second output would have its own.
+   (direct-buffer :initform nil :accessor vt-output-direct-buffer)
+   (direct-framebuffer :initform nil :accessor vt-output-direct-framebuffer)
+   (direct-import :initform nil :accessor vt-output-direct-import)
+   (direct-p :initform nil :accessor vt-output-direct-p)
+   (direct-frames :initform 0 :accessor vt-output-direct-frames)
    ;; The machine's two clocks as they were at the last iteration, so a gap between
    ;; them -- the time the machine was suspended -- can be noticed at all (D63).
    (last-boottime :initform nil :accessor vt-output-last-boottime)
@@ -847,7 +857,13 @@ uncovered edge, a shared-memory buffer nothing can scan -- answers NIL and the f
 composites, which is what it did before this existed."
   (let ((scanout (vt-output-scanout output)))
     (when (and scanout
-               (drm:drm-scanout-atomic-p scanout)
+               ;; The requirement is the plane, not the commit path: the plane carries
+               ;; the IN_FORMATS table this decision is made against, and a screen with
+               ;; no plane object has no table to ask -- the legacy SETCRTC path, where
+               ;; a layout cannot be checked.  (A legacy PAGE_FLIP can name any
+               ;; framebuffer, so if a legacy screen ever learns its plane, this is the
+               ;; one line that changes.)
+               (drm:drm-scanout-plane scanout)
                (drm:drm-scanout-in-formats scanout)
                (or (not (scene:scene-cursor-visible-p scene))
                    (scene:scene-cursor-drawn-elsewhere-p scene)))
@@ -872,6 +888,100 @@ composites, which is what it did before this existed."
                         (render:dmabuf-buffer-fourcc buffer)
                         (render:dmabuf-buffer-modifier buffer)))
               (values buffer item))))))))
+
+(defun ensure-vt-direct-framebuffer (output buffer)
+  "A framebuffer id naming BUFFER's dma-buf to OUTPUT's CRTC, imported at most once.
+
+The import is a GEM handle and a framebuffer over it: both references to memory this
+process does not own, dropped by RELEASE-VT-DIRECT-FRAMEBUFFER when the screen stops
+showing it (or the output closes).  An import made from a *client's* descriptor is always
+a handle of this process's own -- unlike a descriptor this device exported, which comes
+back as the same handle it went out as (D95) -- so closing it here cannot empty a scanout
+buffer."
+  (or (and (eq buffer (vt-output-direct-buffer output))
+           (vt-output-direct-framebuffer output))
+      (let* ((scanout (vt-output-scanout output))
+             (device (drm:drm-scanout-device scanout))
+             (plane (first (render:dmabuf-buffer-planes buffer))))
+        (when plane
+          (release-vt-direct-framebuffer output)
+          (let* ((handle (drm:drm-import-dmabuf device (render:dmabuf-plane-fd plane)))
+                 (framebuffer
+                   (handler-case
+                       (drm:drm-add-framebuffer2
+                        device
+                        :width (render:dmabuf-buffer-width buffer)
+                        :height (render:dmabuf-buffer-height buffer)
+                        :fourcc (render:dmabuf-buffer-fourcc buffer)
+                        :handle handle
+                        :pitch (render:dmabuf-plane-stride plane)
+                        :offset (render:dmabuf-plane-offset plane)
+                        :modifier (render:dmabuf-buffer-modifier buffer))
+                     (error (condition)
+                       ;; The plane said this layout was scanable (D97 asked), so a
+                       ;; refusal here is the driver disagreeing with its own table:
+                       ;; the import goes back and the frame composites.
+                       (drm:drm-release-dmabuf-import device handle)
+                       (error condition)))))
+            (setf (vt-output-direct-buffer output) buffer
+                  (vt-output-direct-framebuffer output) framebuffer
+                  (vt-output-direct-import output) handle)
+            framebuffer)))))
+
+(defun release-vt-direct-framebuffer (output)
+  "Give back the framebuffer and the import that named a client's buffer.  Idempotent."
+  (let ((scanout (vt-output-scanout output)))
+    (when scanout
+      (let ((device (drm:drm-scanout-device scanout))
+            (framebuffer (vt-output-direct-framebuffer output))
+            (handle (vt-output-direct-import output)))
+        (when framebuffer
+          (ignore-errors (drm:drm-release-framebuffer device framebuffer)))
+        (when handle
+          (ignore-errors (drm:drm-release-dmabuf-import device handle))))))
+  (setf (vt-output-direct-buffer output) nil
+        (vt-output-direct-framebuffer output) nil
+        (vt-output-direct-import output) nil)
+  (values))
+
+(defun vt-output-present-frame (output compositor)
+  "Present this frame: a client's buffer straight to the plane when allowed, else ours.
+
+Returns (values EVENT DIRECT-P).  ENGAGING and DISENGAGING both forget what this
+output's own buffers hold: while the screen shows a client's memory, our buffers are
+not a description of it, and the first composited frame after the screen comes back
+must paint whole (the same rule a lost frame gets, D84).
+
+A direct frame is still a frame: the sequence advanced in the preparer and the flip is
+counted here, so sequence minus flips stays 0 across the transition and a stall cannot
+hide in it."
+  (multiple-value-bind (buffer item)
+      (vt-direct-scanout-candidate output (headless:compositor-scene compositor))
+    (declare (ignore item))
+    (cond
+      (buffer
+       (let ((framebuffer (ensure-vt-direct-framebuffer output buffer)))
+         (if (null framebuffer)
+             ;; No plane to name it to (a buffer with no plane list): composite.
+             (progn (when (vt-output-direct-p output)
+                      (setf (vt-output-direct-p output) nil)
+                      (release-vt-direct-framebuffer output)
+                      (forget-vt-screen-contents output))
+                    (values (vt-output-present output) nil))
+             (progn
+               (unless (vt-output-direct-p output)
+                 (forget-vt-screen-contents output))
+               (setf (vt-output-direct-p output) t)
+               (incf (vt-output-direct-frames output))
+               (values (drm:drm-scanout-present-framebuffer
+                        (vt-output-scanout output) framebuffer)
+                       t)))))
+      (t
+       (when (vt-output-direct-p output)
+         (setf (vt-output-direct-p output) nil)
+         (release-vt-direct-framebuffer output)
+         (forget-vt-screen-contents output))
+       (values (vt-output-present output) nil)))))
 
 (defun vt-output-present (output &key (timeout-ms 1000))
   "Present the frame drawn into OUTPUT's next buffer: its event, or :LOST.
@@ -1073,7 +1183,7 @@ if even hiding fails, the next motion tries again."
                                   user-data expected-user-data draw-ms wait-ms gap-ms
                                   elapsed damage-area damage-rectangles
                                   client-area client-rectangles cursor
-                                  copy copy-area copy-rectangles)
+                                  copy copy-area copy-rectangles direct)
   "One frame as one line; pure, so its shape is a test.
 
 FLIP is false for a frame that painted nothing and was not presented.  The two
@@ -1102,7 +1212,9 @@ taken away was presented.  The distinction is the whole of what a lost frame cos
 and `flip=lost' is what a screen that vanished mid-frame looks like in a log."
   (concatenate
    'string
-   (format nil "vt-frame f=~D seq=~D buf=~D front=~D->~D dmg=~A chg=~A cli=~A req=~A"
+   ;; FRONT is NIL when the screen is showing a client's own buffer: the index is
+   ;; this scanout's, and a direct frame is not one of its buffers (D98).
+   (format nil "vt-frame f=~D seq=~D buf=~D front=~@[~D~]->~@[~D~] dmg=~A chg=~A cli=~A req=~A"
            frame sequence buffer front-before front-after
            (format-vt-frame-box damage) (format-vt-frame-box change)
            (format-vt-frame-box client) (format-vt-frame-box required))
@@ -1134,7 +1246,10 @@ gap=~,1Fms"
                    (or draw-ms 0.0) (or wait-ms 0.0) (or gap-ms -1.0))))
    (if (eq cursor :plane)
        " cursor=plane"
-       " cursor=frame")))
+       " cursor=frame")
+   ;; Direct scanout is printed only when it happened: a run that never engaged has
+   ;; no such field, and a run that did says so on exactly the frames it did (D98).
+   (if direct " direct=t" "")))
 
 (defun write-vt-frame-line (stream line)
   "Write LINE and flush it: a log read while the compositor runs must be current."
@@ -1208,12 +1323,19 @@ the answer is NIL and the debt is painted, which is slower and always correct."
                                          :full
                                          (render:region-bounds change)))
                          (scanout (vt-output-scanout output))
-                         (present-p (or (not (and (not (eq damage :full))
+                         (present-p (or ;; Entering direct scanout presents even a
+                                        ;; frame with no damage: the screen is showing
+                                        ;; our buffer and must be given the client's.
+                                        (and (not (vt-output-direct-p output))
+                                             (vt-direct-scanout-candidate
+                                              output (headless:compositor-scene compositor)))
+                                        (not (and (not (eq damage :full))
                                                   (render:region-empty-p damage)))
                                         (let ((copied (vt-output-current-copied output)))
                                           (and copied
                                                (not (render:region-empty-p copied))))))
                          (front-before (drm:drm-scanout-front scanout))
+                         (direct-frame nil)
                          (event nil)
                          (wait-ms nil)
                          (gap-ms nil))
@@ -1226,8 +1348,11 @@ the answer is NIL and the debt is painted, which is slower and always correct."
                       ;; the memory before the flip (D71).  A no-op for pixman.
                       (render:flush-target target)
                       (let ((started (ffi:monotonic-seconds)))
-                        (setf event (vt-output-present output)
-                              wait-ms (* 1000 (- (ffi:monotonic-seconds) started)))
+                        (multiple-value-bind (presented direct-p)
+                            (vt-output-present-frame output compositor)
+                          (setf event presented
+                                direct-frame direct-p
+                                wait-ms (* 1000 (- (ffi:monotonic-seconds) started))))
                         ;; The gap is measured from the previous flip's *queue*, so
                         ;; it is the frame period and not the period plus a wait
                         ;; that the last frame's own wait already accounted for.
@@ -1275,6 +1400,7 @@ the answer is NIL and the debt is painted, which is slower and always correct."
                         :change change-box
                         :client (headless:compositor-client-damage compositor)
                         :cursor (headless:compositor-cursor-plane-p compositor)
+                        :direct direct-frame
                         :draw-ms (headless:compositor-draw-ms compositor)
                         :required (vt-output-current-required output)
                         :flip (if (eq event :lost) :lost present-p)

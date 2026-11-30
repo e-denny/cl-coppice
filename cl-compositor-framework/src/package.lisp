@@ -809,6 +809,7 @@ project keeps rather than works around.")
    #:drm-scanout-restored-state
    #:drm-scanout-descriptor-closed
    #:drm-scanout-in-formats
+   #:drm-scanout-present-framebuffer
    #:drm-scanout-modifiers
    #:drm-scanout-master-loss
    #:drm-scanout-release-refusals
@@ -1236,6 +1237,11 @@ the compositor's (D58's DRM-SCANOUT-RENDER is what draws into the buffer).")
    #:vt-output-cursor-errors
    #:vt-output-lost-frames
    #:vt-direct-scanout-candidate
+   #:vt-output-direct-buffer
+   #:vt-output-direct-framebuffer
+   #:vt-output-direct-frames
+   #:vt-output-direct-p
+   #:vt-output-present-frame
    #:vt-output-seat-closed-count
    #:vt-output-present
    ;; hotplug, as a question rather than an event (D62)

@@ -148,6 +148,23 @@ the recorded ones."
 (defmethod drm:drm-descriptor-open-p ((device recording-screen-device))
   (recording-descriptor-open device))
 
+(defmethod drm:drm-import-dmabuf ((device recording-screen-device) descriptor)
+  "A handle of our own: a client's descriptor is another process's memory, so this is
+never the handle a scanout buffer already holds (D95)."
+  (push (list :import-dmabuf descriptor) (recording-calls device))
+  (incf (recording-handle device)))
+
+(defmethod drm:drm-release-dmabuf-import ((device recording-screen-device) handle)
+  (push (list :release-import handle) (recording-calls device))
+  handle)
+
+(defmethod drm:drm-add-framebuffer2 ((device recording-screen-device)
+                                     &key width height fourcc handle pitch
+                                       (offset 0) modifier)
+  (push (list :add-framebuffer2 width height fourcc handle pitch offset modifier)
+        (recording-calls device))
+  (incf (recording-framebuffer device)))
+
 (defmethod drm:drm-plane-in-formats ((device recording-screen-device) plane-id)
   "A plane that takes XRGB8888 and ARGB8888, linear only: the table a test can reason
 about without a driver's own list, and enough to tell a supported layout from a tiled
@@ -2368,7 +2385,11 @@ be scanned directly.  The import is a placeholder: nothing here draws it."
   (let ((buffer (make-instance 'render:dmabuf-buffer
                                :width width :height height :fourcc fourcc
                                :modifier modifier :opaque-p opaque-p)))
-    (setf (render:dmabuf-buffer-imports buffer) (list (cons :fake :fake)))
+    (setf (render:dmabuf-buffer-imports buffer) (list (cons :fake :fake))
+          ;; A descriptor and its geometry, which is what a direct frame imports.
+          ;; -1 is never opened: the recording device answers the import itself.
+          (render:dmabuf-buffer-planes buffer)
+          (list (render:make-dmabuf-plane -1 0 (* 4 width) modifier)))
     (client-surface compositor buffer :x x :y y)))
 
 (defun direct-scanout-scene (output compositor)
@@ -2388,7 +2409,11 @@ plane is drawing (D83), which is the state a fullscreen client leaves the deskto
     ;; 200x150, and it is the compositor's size a client has to cover.
     (setf (vt:vt-output-width output) (cf:compositor-width compositor)
           (vt:vt-output-height output) (cf:compositor-height compositor)
-          (drm:drm-scanout-atomic-p scanout) t
+          ;; The fake card opens on the legacy path, where there is no primary plane
+          ;; object to name a client's buffer to; a real atomic open has one, and the
+          ;; direct decision is made against the plane either way.
+          (drm:drm-scanout-plane scanout)
+          (drm::%make-drm-plane :id 60 :type :primary)
           (cf.scene:scene-cursor-drawn-elsewhere-p scene) t)
     scene))
 
@@ -2418,13 +2443,86 @@ plane is drawing (D83), which is the state a fullscreen client leaves the deskto
         (ok (null (funcall candidate))
             "a buffer with alpha in it needs the compositor behind it")
         (setf (render:dmabuf-buffer-opaque-p buffer) t)
-        (setf (drm:drm-scanout-atomic-p scanout) nil)
-        (ok (null (funcall candidate))
-            "a legacy screen has no plane to point at a client's buffer")
-        (setf (drm:drm-scanout-atomic-p scanout) t)
+        (let ((plane (drm:drm-scanout-plane scanout)))
+          (setf (drm:drm-scanout-plane scanout) nil)
+          (ok (null (funcall candidate))
+              "a screen with no plane has no layout table, so nothing to promise")
+          (setf (drm:drm-scanout-plane scanout) plane))
         (setf (cf.scene:scene-cursor-drawn-elsewhere-p scene) nil)
         (ok (null (funcall candidate))
             "and a pointer the scene has to paint is a reason to composite")))))
+
+(deftest a-direct-frame-flips-the-client-s-own-framebuffer
+  ;; The frame itself: the client's memory is imported, named to the CRTC, and flipped
+  ;; to -- instead of our next scanout buffer, which is the whole point (D98).  And the
+  ;; frame after the screen goes back to the compositor paints whole, because our
+  ;; buffers stopped describing the screen the moment the plane showed someone else's.
+  (with-vt-frames (output compositor :width 200 :height 150)
+    (let ((device (vt:vt-output-device output))
+          (scanout (vt:vt-output-scanout output)))
+      (direct-scanout-scene output compositor)
+      (dmabuf-client-surface compositor 200 150)
+      ;; Presented rather than rendered: this session's renderer is pixman, which by
+      ;; design cannot draw a client's dma-buf (a session that cannot composite one
+      ;; must not advertise the protocol either, D72).  The decision and the flip are
+      ;; what this test is about, and they do not need a composite.
+      (vt:vt-output-present output)             ; the screen is ours, once
+      (ok (not (vt:vt-output-direct-p output)) "the first frame composed")
+      (multiple-value-bind (event direct-p)
+          (vt:vt-output-present-frame output compositor)
+        (declare (ignore event))
+        (ok direct-p "the frame with one fullscreen client went straight to the plane"))
+      (ok (= 1 (vt:vt-output-direct-frames output)) "counted once")
+      (ok (find :import-dmabuf (call-kinds device) :test #'eq)
+          "the client's descriptor was imported")
+      (let ((call (find-call device :add-framebuffer2)))
+        (ok call "and named as a framebuffer of its own format and pitch")
+        (when call
+          (destructuring-bind (kind width height fourcc handle pitch offset modifier)
+              call
+            (declare (ignore kind handle))
+            (ok (= 200 width) "at the client's width")
+            (ok (= #x34325258 fourcc) "in the format the client produced")
+            (ok (= 800 pitch) "with the stride its plane carries")
+            (ok (zerop offset) "from the offset it carries")
+            (ok (zerop modifier) "and the layout it carries"))))
+      (ok (null (drm:drm-scanout-front scanout))
+          "the front index is NIL: the screen is not reading one of our buffers")
+      ;; Something else appears: the screen goes back to the compositor's frames.
+      (dmabuf-client-surface compositor 40 30 :x 50 :y 60)
+      (multiple-value-bind (event direct-p) (vt:vt-output-present-frame output compositor)
+        (declare (ignore event))
+        (ok (not direct-p) "a second window ends direct scanout"))
+      (ok (null (vt:vt-output-direct-framebuffer output))
+          "and the framebuffer over the client's memory is released")
+      (ok (find :release-import (call-kinds device) :test #'eq)
+          "with the import that made it")
+      (ok (null (vt:vt-output-damage-history output))
+          "and the frame history is forgotten: our buffers stopped describing the screen")
+      ;; Not one import per frame: the buffer is named once and flipped to until the
+      ;; screen stops showing it.
+      (vt:vt-output-present-frame output compositor)
+      (ok (= 1 (count :import-dmabuf (call-kinds device)))
+          "and nothing imports again while something else is on the screen"))))
+
+(deftest a-direct-frame-says-so-in-the-frame-log
+  (with-vt-frames (output compositor :width 200 :height 150)
+    (direct-scanout-scene output compositor)
+    (dmabuf-client-surface compositor 200 150)
+    (let ((line (vt:format-vt-frame-line
+                 :frame 1 :sequence 1 :buffer 1 :front-before nil :front-after nil
+                 :damage :full :change :full :client :full :required :full
+                 :flip 0 :elapsed 1.0 :direct t)))
+      (ok (search " direct=t" line) (format nil "a direct frame says so: ~A" line))
+      (ok (search "front=->" line)
+          "and its front index reads as unknown, because the screen is not reading our buffer"))
+    (let ((line (vt:format-vt-frame-line
+                 :frame 2 :sequence 2 :buffer 1 :front-before 0 :front-after 1
+                 :damage :full :change :full :client :full :required :full
+                 :flip 0 :elapsed 1.0)))
+      (ok (not (search "direct=" line))
+          "and a composited frame carries no such field at all")
+      (ok (search "front=0->1" line) "the front index still reads as it always did"))))
 
 (deftest direct-scanout-lets-go-when-something-else-is-on-the-screen
   (with-vt-frames (output compositor :width 200 :height 150)
