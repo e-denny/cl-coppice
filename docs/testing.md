@@ -1209,6 +1209,24 @@ Preconditions the automated clauses cannot arrange for themselves:
       steady frame repainting 896 of 8,294,400 pixels, an idle frame repainting exactly the
       change it owed and the next one not flipping at all, the sentinel intact at (10,2150),
       and the CRTC and the descriptor count (`14 -> 14`) given back
+- [x] the cursor plane draws the pointer (D112-D114): `TINYWL_FRAME_LOG=/tmp/frames.log
+      ./scripts/tinywl.sh --drm --card /dev/dri/card1 --gl --stats 5
+      --launch weston-simple-egl -f -o`. **Walked 2026-11-29** on `card1`: `cursor=plane`
+      on **641 of 641 frames**, `cursorerr=0`, `cursorplane=451...602` in the stats line,
+      and **not one** `refused an atomic commit` -- the same card that refused every cursor
+      commit from D83 until D112 (1138 refusals in ten seconds, D105).  Read all three, not
+      one: `cursorerr=0` alone also describes a session whose pointer was never offered to
+      the plane, which is what D112's scale decline does, and `cursorplane=` is what tells
+      "drawing" from "not refused".  Two things this walk does **not** cover: a scale-2
+      output or a buffer-scale 2 cursor (those stay composited and log `vt: the pointer
+      would appear ... but its picture is ...` once), and a client's dma-buf pointer image
+      (`weston-simple-egl` sets an shm cursor, so the `:dmabuf` path has only ever run
+      against a recording scanout)
+- [ ] direct scanout ends where `set_fullscreen` does: `weston-simple-egl -f` stays 250x250
+      (`cli=0,0,250,250` in the frame log) because `xdg_toplevel.set_fullscreen` is still a
+      no-op, so `direct=` cannot leave zero however well the planes work.  When that lands
+      this is the walk: `direct=` climbing on a fullscreen client, the plane letting go on a
+      popup, and the client's buffer back in the scene (D97's list of refusals)
 - [x] the VT keys with a compositor holding the keyboard: `Ctrl+Alt+F1` away from
       `cl-tinywl`, `Ctrl+Alt+F2` back to it, window still open. **Walked 2026-11-27** (it
       did not work at first -- libinput grabs the keyboard, so the compositor has to bind
@@ -1274,7 +1292,8 @@ Preconditions the automated clauses cannot arrange for themselves:
       `./scripts/tinywl.sh --drm --card /dev/dri/card1
       --stats 60 --launch weston-simple-shm 2>&1 | tee /tmp/soak.log` makes the compositor write
       one line a minute -- `uptime rss fds frames partial flips sequence cables resumes consed
-      gctime` -- so the hours are a table and not an impression (D61, D62, D63 counters in one
+      gctime`, plus `direct=`, `cursorerr=` and `cursorplane=` (D113) -- so the hours are a
+      table and not an impression (D61, D62, D63 counters in one
       place, plus allocation and collector time so a growing `rss` can be told from a leak). A
       pass is a constant `fds`, `rss` returning to a plateau, `partial` close to `frames`,
       `sequence - flips` not growing, and no error or stall in the log.

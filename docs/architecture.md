@@ -151,6 +151,19 @@ frame after it is full, and the CRTC is reprogrammed if the kernel did not keep 
 suspends on 2026-11-27, fully redrawn each return), and the soak was the last item, measured at 4 h 27 min (D88). `coppice` and a nested window on a foreign compositor are still
 their plan.
 
+Phase 5's screen is atomic, and the pointer is on a plane. `cf.backend.drm` programs a mode as
+one tested atomic commit (D83) and flips by changing one property; on `card1` the modeset only
+started being accepted once it named the CRTC the connector's encoder is already bound to
+instead of an idle one (D104). The cursor plane took four `TEST_ONLY` probes to understand
+(D106-D110): the card takes a picture of 64x64 up to 256x256 and scales, so the framework now
+shows its buffer **whole** at its own size, with the pointer's image in the corner and the rest
+transparent, and declines -- answers `:scene` -- when the pointer would need a scale the buffer
+does not already carry (D112). Measured: `cursor=plane` on every frame of a run with a GPU
+client on screen (D114). What that buys the architecture is the same rule every other plane
+already obeyed: the buffer is the picture, and a plane is never asked to cut a piece out of
+one. `xdg_toplevel.set_fullscreen` is still a no-op, so direct scanout -- the other half of
+5g -- has nothing to engage on.
+
 ## 2. Packages
 
 | Package | Nickname | Contents |

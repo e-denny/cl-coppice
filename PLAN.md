@@ -578,10 +578,12 @@ unexplained rather than fixed.
   overlay planes are still listed and unassigned.
 - `zwp_linux_dmabuf_v1`: params, plane fds and modifiers, `EGL_EXT_image_dma_buf_import`
   (+`_modifiers`), format/modifier feedback, fallback to shm when import fails.
-- Hardware cursor plane with software fallback (**landed as 5f**, D83: a client's shm
-  cursor image or the built-in arrow goes to the plane, a dma-buf or turned image keeps
-  the composited pointer, and a motion the plane handles costs no frame); direct scanout
-  for fullscreen buffers when the format/modifier allows.
+- Hardware cursor plane with software fallback (**landed as 5f**, D83; **drawing on
+  card1 since 5g**, D112-D114: a client's shm cursor image or the built-in arrow goes to
+  the plane whole, a dma-buf image is sampled by it, a turned or scaled image keeps the
+  composited pointer, and a motion the plane handles costs no frame); direct scanout for
+  fullscreen buffers when the format/modifier allows (**lands with `set_fullscreen`**,
+  which is still a no-op, so no client can cover the output yet).
 - `wl_shm` gains the remaining formats and `wl_shm.release`.
 
 **Exit gate**
@@ -750,9 +752,35 @@ screen of your own with:
 
     sudo ./scripts/drm-modeset-gate.sh          # vkms, the gate's own default
     sudo CL_DRM_MODESET_CARD=/dev/dri/card1 CL_DRM_MODESET_ALLOW=1 ./scripts/drm-modeset-gate.sh
-What it deliberately does not have yet: overlay planes (typed and unassigned), async
-flips, in-fence commits, plane rotation/`zpos`/`pixel blend mode`, a dma-buf cursor image
-on the plane, and an asynchronous cursor update.
+**The cursor plane on real hardware took ten more decisions, and none of them was
+5f.**  D83's cursor plane had never once drawn a pointer on `card1`: it refused every
+commit with `EINVAL` from the day it was written, silently, and the same refusal hid the
+primary plane's first modeset failure behind it.  **D101** printed which path the screen
+took, **D102** counted and printed the pointer's refusal, **D103** printed the refused
+request, and **D104** fixed the first half by programming the CRTC the connector's encoder
+is already bound to rather than an idle one -- `screen by atomic commits` became the first
+programming line.  The pointer was still refused, so **D106-D110** bisected it with
+`TEST_ONLY` probes that commit nothing: both halves of the request refused, the plane and
+the framebuffer cleared by showing the same framebuffer on a plane that works, and finally
+a sweep of whole pictures that named the rule -- this plane takes a picture of **64x64 up to
+256x256** and scales, which made the framework's `SRC 16x16` crop of a 256x256 buffer the
+one thing wrong with it.  **D111** made the cursor calls generic functions so a recording
+scanout could answer them (the path had been untestable since D83) and immediately found a
+hidden client pointer staying on the plane; **D112** changed the commit to show the whole
+buffer at its own size and to decline a pointer it would have to scale; **D113** put
+`cursorplane=` beside `cursorerr=`; and **D114** measured it: `cursor=plane` on **641 of 641
+frames** with a GPU client on screen, no refused commit in the log.  The rule this left
+behind is worth more than the fix: every plane in this framework shows a whole buffer, and
+the cursor plane had been given an exception nobody had measured.
+
+What 5f deliberately does not have yet: overlay planes (typed and unassigned), async
+flips, in-fence commits, plane rotation/`zpos`/`pixel blend mode`, and an asynchronous
+cursor update.  The dma-buf cursor image landed in 5g (D99) and is unit-tested (D111) but
+has never been on the plane on real hardware, because `weston-simple-egl` draws its own
+cursor with shm.  A **scaled** pointer (an output at scale 2, or a client whose cursor is
+buffer-scale 2) is composited rather than scanned (D112), which D110's measurement of the
+plane's scaling makes a job rather than a wall; and the cursor buffer is still the plane's
+maximum, so 240x240 of a 256x256 picture is cleared and scanned for a 16x16 arrow.
 
 ### Phase 6 — `coppice` v1: daily driver (12-17 weeks)
 
