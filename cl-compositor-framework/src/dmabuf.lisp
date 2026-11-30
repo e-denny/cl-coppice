@@ -142,6 +142,27 @@ USED-P is set by the first create or create_immed, whatever its outcome: the pro
 says a params object can create one buffer in its lifetime, and `destroy' is the only
 thing legal afterwards."))
 
+(defparameter +drm-format-mod-vendor-amd+ #x02
+  "The vendor byte AMD's modifiers carry in bits 63:56 (drm_fourcc.h).")
+
+(defun dmabuf-modifier-planes (modifier)
+  "How many planes the layout MODIFIER describes, as far as this project can tell.
+
+DRM_FORMAT_MOD_LINEAR and DRM_FORMAT_MOD_INVALID describe one plane.  An AMD modifier says
+so itself, in its own bits: DCC needs a second, displayable surface and DCC_RETILE a third,
+pipe-aligned one (drm_fourcc.h's AMD_FMT_MOD block, measured on card1's Vulkan client --
+its DCC-RETILED XRGB8888 buffer is three planes and AddFB2 refused it while this path named
+only the first, D120).
+
+Any other vendor's modifier is taken to describe one plane.  That is the answer that
+changes nothing: a card that disagrees refuses the framebuffer, and the frame composites
+with the card's own words in the log."
+  (if (/= +drm-format-mod-vendor-amd+ (ldb (byte 8 56) modifier))
+      1
+      (cond ((logbitp 14 modifier) 3)   ; DCC_RETILE: main, displayable DCC, pipe-aligned
+            ((logbitp 13 modifier) 2)   ; DCC: main and its metadata surface
+            (t 1))))
+
 (defun dmabuf-feedback-formats (importable scanout)
   "The (FOURCC . MODIFIERS) pairs to advertise: what can be imported and what can be shown.
 
@@ -150,11 +171,14 @@ screen's primary plane in the same shape, or NIL when nothing described a plane 
 nested and headless backends, where no buffer is ever scanned and the renderer's list is
 the only true one.
 
-With a plane, the answer is the intersection, format by format and modifier by modifier.  A
-client chooses from what it is told (measured on card1: the Vulkan client picked an AMD DCC
-modifier this compositor had offered it, and the plane did not list that modifier for
-XRGB8888, so the client's buffer could never be scanned -- D117).  Advertising a layout the
-plane cannot scan is therefore not generosity, it is a promise the scanout cannot keep.
+With a plane, the answer is the intersection, format by format and modifier by modifier, and
+then the layouts this scanout can actually *name*: the framebuffer path fills one plane
+(DRM-ADD-FRAMEBUFFER2), so a modifier whose layout needs more than one is not offered until
+that path can carry them (DMABUF-MODIFIER-PLANES, D120).  A client chooses from what it is
+told: measured on card1, the Vulkan client picked an AMD DCC modifier this compositor had
+offered it -- importable, listed by the plane, and three planes deep -- and AddFB2 refused it
+with EINVAL (D117, D120).  Advertising a layout the scanout cannot show is not generosity,
+it is a promise the card cannot keep.
 
 An empty intersection falls back to the importable list and says so once: a client told
 nothing is a client that cannot draw, and a composited frame is a worse frame than no frame
@@ -168,12 +192,16 @@ at all (D118)."
                           ;; modifiers are the ones to name; a client never picks
                           ;; MOD_INVALID, and dropping the format instead would take
                           ;; away something both sides can handle.
-                          for keep = (and scannable
-                                          (if (equal modifiers
-                                                     (list +drm-format-mod-invalid+))
-                                              scannable
-                                              (intersection modifiers scannable
-                                                            :test #'=)))
+                          for candidates = (and scannable
+                                                (if (equal modifiers
+                                                           (list +drm-format-mod-invalid+))
+                                                    scannable
+                                                    (intersection modifiers scannable
+                                                                  :test #'=)))
+                          for keep = (remove-if-not
+                                      (lambda (modifier)
+                                        (= 1 (dmabuf-modifier-planes modifier)))
+                                      candidates)
                           when keep collect (cons fourcc keep))))
         (or answer
             (progn

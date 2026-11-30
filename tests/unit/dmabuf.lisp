@@ -129,6 +129,35 @@
         (ok (search "direct scanout will decline" (get-output-stream-string log))
             "and the fallback says why it is a fallback")))))
 
+(deftest a-layout-that-needs-more-than-one-plane-is-not-offered
+  ;; D120: the client's ADDFB2 was refused because its XRGB8888 buffer was DCC-RETILED --
+  ;; three planes -- and the framebuffer path names one.  A layout we cannot name is a
+  ;; promise the card cannot keep, so it is not advertised.
+  (ok (= 1 (dmabuf:dmabuf-modifier-planes 0))
+      "LINEAR describes one plane")
+  (ok (= 1 (dmabuf:dmabuf-modifier-planes dmabuf:+drm-format-mod-invalid+))
+      "MOD_INVALID describes one plane")
+  (ok (= 1 (dmabuf:dmabuf-modifier-planes #x200000000401901))
+      "an AMD modifier without DCC describes one plane (64K_S)")
+  (ok (= 2 (dmabuf:dmabuf-modifier-planes #x200000000413901))
+      "DCC needs its metadata surface")
+  (ok (= 3 (dmabuf:dmabuf-modifier-planes #x200000440517901))
+      "DCC_RETILE needs the pipe-aligned surface too -- the client's own choice")
+  (ok (= 1 (dmabuf:dmabuf-modifier-planes #x100000000000001))
+      "another vendor's modifier is taken at its word")
+  (let ((*driver-formats* (list (list #x34325258 0 #x200000000401901 #x200000440517901))))
+    (let ((importable (dmabuf:supported-formats (make-instance 'test-renderer))))
+      (ok (equal (list 0 #x200000000401901 #x200000440517901)
+                 (cdr (first importable)))
+          "the renderer imports all three")
+      (let ((answer (dmabuf:dmabuf-feedback-formats
+                     importable
+                     (list (cons #x34325258 (list 0 #x200000000401901
+                                                 #x200000440517901))))))
+        (ok (equal (list 0 #x200000000401901)
+                   (sort (copy-list (cdr (first answer))) #'<))
+            "the scanout is offered only what one framebuffer can name")))))
+
 (deftest a-renderer-with-no-import-path-offers-no-global
   (let ((*driver-formats* (list (list #x34325258 0))))
     (ok (not (null (render:renderer-dmabuf-formats (make-instance 'test-renderer))))

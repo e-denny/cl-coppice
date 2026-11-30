@@ -1238,7 +1238,10 @@ Preconditions the automated clauses cannot arrange for themselves:
       D118 the dmabuf feedback is the plane's own table, so read `direct=` and `direct=t`:
       climbing means the walk is done; still zero, read the first
       `vt: no direct scanout (kind)` line and nothing else.  `(import)` is the card refusing
-      to name the client's buffer, and its own words follow (D119)
+      to name the client's buffer, and its own words follow (D119) -- an `Invalid argument`
+      from `ADDFB2WITHMODIFIERS` meant a modifier the kernel was not told about or a layout
+      of more planes than one framebuffer named (D120), and **look at the screen** as well:
+      `direct=` proves the card took the buffer, not that it holds the right picture
 - [x] the VT keys with a compositor holding the keyboard: `Ctrl+Alt+F1` away from
       `cl-tinywl`, `Ctrl+Alt+F2` back to it, window still open. **Walked 2026-11-27** (it
       did not work at first -- libinput grabs the keyboard, so the compositor has to bind

@@ -497,6 +497,14 @@ over ownership, not a loan")))
 ;; (does this driver have the properties, does the kernel accept the request) is
 ;; clause 21's and clause 22's business.
 
+(deftest a-modifier-is-a-request-the-kernel-must-be-told-about
+  ;; D120: DRM_MODE_FB_MODIFIERS is what makes the modifier array mean anything.  Measured
+  ;; on card1: the same tiled framebuffer is EINVAL without the flag and accepted with it.
+  (ok (= 0 (drm:drm-fb2-flags nil)) "a buffer with no modifier asks for nothing")
+  (ok (= 2 (drm:drm-fb2-flags 0)) "a modifier -- even LINEAR -- asks for the modifiers flag")
+  (ok (= 2 (drm:drm-fb2-flags #x200000000401901)))
+  (ok (= drm:+drm-mode-fb-modifiers+ (drm:drm-fb2-flags #x200000000401901))))
+
 (deftest a-plane-rectangle-is-fixed-point-inside-a-whole-pixel-destination
   (ok (= 0 (drm:drm-fixed-16-16 0)) "zero is zero in 16.16")
   (ok (= #x10000 (drm:drm-fixed-16-16 1)) "one pixel is one, shifted sixteen")

@@ -340,6 +340,8 @@ own.")
    #:send-dmabuf-formats
    #:supported-formats
    #:dmabuf-feedback-formats
+   #:dmabuf-modifier-planes
+   #:+drm-format-mod-vendor-amd+
    #:format-name
    #:format-opaque-p
    #:+dmabuf-version+
@@ -764,6 +766,8 @@ project keeps rather than works around.")
    #:drm-unmap-dumb
    #:drm-add-framebuffer
    #:drm-add-framebuffer2
+   #:drm-fb2-flags
+   #:+drm-mode-fb-modifiers+
    #:drm-format-supported-p
    #:drm-parse-in-formats
    #:drm-plane-in-formats

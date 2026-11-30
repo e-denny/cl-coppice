@@ -476,6 +476,20 @@ call site."
 ;; ADDFB2's flags: the framebuffer may be used with FB_DAMAGE_CLIPS, which is a
 ;; damage report the kernel can skip a full repaint for.  Not asked for yet (D83).
 (defconstant +drm-mode-fb2-flags-none+ 0)
+;; DRM_MODE_FB_MODIFIERS: (1 << 1), and it is not optional.  drmModeAddFB2WithModifiers'
+;; modifier array only means something when this is set.  Measured on card1 with a real
+;; client buffer: the same tiled framebuffer is refused with EINVAL when the flag is
+;; absent and accepted when it is present (D120).  A driver that accepted it without the
+;; flag would scan tiled memory as linear -- a mosaic rather than an error.
+(defconstant +drm-mode-fb-modifiers+ (ash 1 1))
+
+(defun drm-fb2-flags (modifier)
+  "The flags drmModeAddFB2WithModifiers is called with for MODIFIER.
+
+DRM_MODE_FB_MODIFIERS when there is a modifier, nothing when there is not: the two are
+separate kernel paths, and a modifier without the flag is a request the kernel refuses
+(measured, card1) or, on a driver that accepted it, a mosaic."
+  (if modifier +drm-mode-fb-modifiers+ +drm-mode-fb2-flags-none+))
 
 (cffi:defcfun ("drmModeRmFB" %drm-mode-remove-fb) :int
   (fd :int) (id :uint32))
@@ -2045,7 +2059,7 @@ count framebuffers without a card (D85)."))
                   (%drm-mode-add-fb2-with-modifiers
                    (device-fd device) width height fourcc
                    handles pitches offsets modifiers id
-                   +drm-mode-fb2-flags-none+))
+                   (drm-fb2-flags modifier)))
                 (%drm-mode-add-fb2 (device-fd device) width height fourcc
                                    handles pitches offsets id
                                    +drm-mode-fb2-flags-none+))))
