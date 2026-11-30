@@ -2183,6 +2183,50 @@ check that a frame drawn into one buffer was not flipped over another."
                "the screen is given back all the same"))
       (vt:close-vt-output output))))
 
+(deftest a-switch-back-after-a-lost-flip-still-presents
+  ;; The composition no walk has produced yet: D84's race (the card is taken between
+  ;; the draw and the flip, so the frame is *lost* and the buffer history is
+  ;; forgotten) followed by D86's scenario (a client committing while the screen is
+  ;; away).  The two meet in one place -- the buffer the lost frame went into holds
+  ;; pixels nobody saw, and the very next thing that happens is the switch.
+  (with-vt-frames (output compositor :width 200 :height 150)
+    (let* ((grey #xFF202020)
+           (hot #xFF00FF00)
+           (buffer-a (make-client-buffer 100 50 grey))
+           (buffer-b (make-client-buffer 100 50 grey))
+           (surface (client-surface compositor buffer-a :x 20 :y 20))
+           (session (vt:vt-output-session output))
+           (device (vt:vt-output-device output)))
+      (cf:render-frame compositor)
+      (cf:render-frame compositor)
+      ;; A frame with something to show, so there is a flip to lose: the client
+      ;; repaints into the other buffer and commits.
+      (fill-client-buffer buffer-b #xFF404040 0 0 100 50)
+      (setf (srv:surface-current-buffer surface) buffer-b
+            (srv:surface-damage-since-frame surface) '((0 0 100 50)))
+      (cf:request-frame compositor)
+      ;; The VT switch wins the race with the flip: EACCES, a lost frame, not a crash.
+      (setf (recording-flip-error device) t
+            (recording-flip-error-errno device) ffi:+eacces+)
+      (cf:render-frame compositor)
+      (ok (= 1 (vt:vt-output-lost-frames output))
+          "one frame lost to the card going before its flip")
+      (setf (recording-flip-error device) nil)
+      (session:note-seat-disabled session)
+      (fill-client-buffer buffer-a hot 0 0 100 50)
+      (setf (srv:surface-current-buffer surface) buffer-a
+            (srv:surface-damage-since-frame surface) '((0 0 100 50)))
+      (cf:request-frame compositor)
+      (session:note-seat-enabled session)
+      (dotimes (i 3) (cf:render-frame compositor))
+      (let* ((scanout (vt:vt-output-scanout output))
+             (front (drm:drm-scanout-front scanout))
+             (shown (aref (drm::drm-scanout-buffers scanout) front)))
+        (ok (plusp (drm:drm-scanout-frames scanout))
+            "the screen is presented again after the lost flip and the switch")
+        (ok (= hot (drm:dumb-buffer-pixel shown 60 40))
+            "and what the screen shows is what the client committed")))))
+
 (deftest a-switch-back-presents-what-a-client-committed-while-the-screen-was-away
   ;; D86's open defect, as close as a fake card can come to it: the screen is taken
   ;; away with a client's frame callback pending, the client commits during the
