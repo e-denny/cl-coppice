@@ -1246,7 +1246,9 @@ Preconditions the automated clauses cannot arrange for themselves:
       `direct=t` on frame 3 with a Vulkan client's dma-buf on the plane -- and then every
       later flip refused with EINVAL (`flips=3 lost=4549`), so the screen froze on the
       client's buffer (D122).  A refused flip is now repaired with a modeset and logged with
-      the layout the screen had been showing.  **Look at the screen** as well:
+      the layout the screen had been showing; `/tmp/console18.log` is that walk **passing**:
+      one direct frame, four refusals, one modeset, then 748 flips at 30 fps with `lost=3`
+      and the client's picture on screen (D125).  **Look at the screen** as well:
       `direct=` proves the card took the buffer, not that it holds the right picture
 - [x] the VT keys with a compositor holding the keyboard: `Ctrl+Alt+F1` away from
       `cl-tinywl`, `Ctrl+Alt+F2` back to it, window still open. **Walked 2026-11-27** (it

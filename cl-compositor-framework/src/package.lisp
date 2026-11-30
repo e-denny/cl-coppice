@@ -1272,6 +1272,8 @@ the compositor's (D58's DRM-SCANOUT-RENDER is what draws into the buffer).")
    #:vt-output-direct-refusals
    #:vt-output-direct-import-note
    #:vt-output-direct-refused
+   #:vt-output-direct-retired
+   #:vt-release-retired-framebuffers
    #:vt-output-screen-recoveries
    #:vt-output-screen-loss-note
    #:vt-output-direct-layout

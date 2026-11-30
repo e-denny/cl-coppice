@@ -120,6 +120,12 @@
    (direct-buffer :initform nil :accessor vt-output-direct-buffer)
    (direct-framebuffer :initform nil :accessor vt-output-direct-framebuffer)
    (direct-import :initform nil :accessor vt-output-direct-import)
+   ;; Framebuffers (and their imports) that named a client's buffer and may still be what
+   ;; the plane is scanning: released only after a flip has replaced them.  Releasing one
+   ;; while it is on screen makes the kernel clear the plane, and then every later flip is
+   ;; EINVAL until a modeset -- measured on card1, four refusals and the cursor plane's too
+   ;; (D125).
+   (direct-retired :initform '() :accessor vt-output-direct-retired)
    ;; The dma-buf cursor (D99): the client image the plane is showing, the framebuffer
    ;; that names it and the import that made the framebuffer.  Separate from the direct
    ;; scanout slots on purpose -- the pointer and the screen can be different clients'
@@ -409,6 +415,9 @@ two are one function and why the device is closed even if the restore signalled.
   (let ((scanout (vt-output-scanout output)))
     (when (or scanout (vt-output-device output))
       (incf (vt-output-disable-count output))
+      ;; Nothing will flip again, so there is nothing to wait for: the framebuffer that
+      ;; named a client's buffer goes back now, and the one it replaced with it (D125).
+      (release-vt-direct-framebuffer output :defer nil)
       (setf (vt-output-scanout output) nil)
       (discard-frame-targets output)
       (forget-vt-frame-history output)
@@ -1045,20 +1054,45 @@ buffer."
               (setf (vt-output-direct-import-note output) (princ-to-string condition))
               nil))))))
 
-(defun release-vt-direct-framebuffer (output)
-  "Give back the framebuffer and the import that named a client's buffer.  Idempotent."
+(defun vt-release-retired-framebuffers (output)
+  "Give back every framebuffer whose flip has been replaced.  Idempotent.
+
+Called after a frame has reached the screen, because that is the first moment at which
+the framebuffer it replaced is not the one the plane is reading (D125)."
+  (let ((scanout (vt-output-scanout output)))
+    (when scanout
+      (let ((device (drm:drm-scanout-device scanout)))
+        (dolist (entry (vt-output-direct-retired output))
+          (ignore-errors (drm:drm-release-framebuffer device (car entry)))
+          (when (cdr entry)
+            (ignore-errors (drm:drm-release-dmabuf-import device (cdr entry))))))))
+  (setf (vt-output-direct-retired output) '())
+  (values))
+
+(defun release-vt-direct-framebuffer (output &key (defer t))
+  "Stop showing the client's buffer: retire its framebuffer, or give it back now.
+
+DEFER (the default) is the honest one for a running screen: the framebuffer that is
+scanning out right now cannot be released before something else is, so it is retired and
+freed after the next flip (VT-RELEASE-RETIRED-FRAMEBUFFERS).  Releasing it immediately
+is for a scanout that is closing, where no flip will come.  Idempotent."
   (let ((scanout (vt-output-scanout output)))
     (when scanout
       (let ((device (drm:drm-scanout-device scanout))
             (framebuffer (vt-output-direct-framebuffer output))
             (handle (vt-output-direct-import output)))
-        (when framebuffer
-          (ignore-errors (drm:drm-release-framebuffer device framebuffer)))
-        (when handle
-          (ignore-errors (drm:drm-release-dmabuf-import device handle))))))
+        (cond
+          ((null framebuffer))
+          (defer
+           (push (cons framebuffer handle) (vt-output-direct-retired output)))
+          (t
+           (ignore-errors (drm:drm-release-framebuffer device framebuffer))
+           (when handle
+             (ignore-errors (drm:drm-release-dmabuf-import device handle))))))))
   (setf (vt-output-direct-buffer output) nil
         (vt-output-direct-framebuffer output) nil
         (vt-output-direct-import output) nil)
+  (unless defer (vt-release-retired-framebuffers output))
   (values))
 
 (defun vt-note-direct-refusal (output reason detail)
@@ -1125,6 +1159,9 @@ accept when the frame is presented."
                 (position buffer (drm:drm-scanout-buffers scanout)))
           (incf (vt-output-screen-recoveries output))
           (forget-vt-screen-contents output)
+          ;; The modeset has put our buffer on the plane: the client's framebuffer it
+          ;; replaced can go (D125).
+          (vt-release-retired-framebuffers output)
           (srv:log-message
            :warn
            "vt: a modeset put our buffer back~@[ (the screen had shown #x~8,'0X + ~
@@ -1178,11 +1215,22 @@ answer -- repair or skip -- is said once, because a skipped repair is a decision
 
 A card that will not flip is a lost frame and, where a modeset can, a repaired screen; it is
 never the end of the session (D119, D121).  The frame is drawn and not shown, which is what
-LOST-FRAMES counts, and the card's own words are logged once."
-  (handler-case (vt-output-present output)
+LOST-FRAMES counts, and the card's own words are logged once.
+
+A frame that reaches the screen also releases the client framebuffer it replaced: that is
+the first moment at which the plane is not reading it (D125)."
+  (handler-case
+      (let ((result (vt-output-present output)))
+        (unless (eq result :lost)
+          (vt-release-retired-framebuffers output))
+        result)
     (drm:drm-error (condition)
       (if (vt-recover-screen output condition)
-          (handler-case (vt-output-present output)
+          (handler-case
+              (let ((result (vt-output-present output)))
+                (unless (eq result :lost)
+                  (vt-release-retired-framebuffers output))
+                result)
             (drm:drm-error (second-condition)
               (vt-note-screen-loss output second-condition)))
           (vt-note-screen-loss output condition)))))
@@ -1225,6 +1273,9 @@ hide in it."
                                  (vt-output-scanout output) framebuffer)))
                      (setf (vt-output-direct-p output) t)
                      (incf (vt-output-direct-frames output))
+                     ;; The framebuffer this frame replaced is off the plane now, and
+                     ;; only now (D125).
+                     (vt-release-retired-framebuffers output)
                      (values event t))
                  (drm:drm-error (condition)
                    ;; A flip of a client's buffer can be refused where a flip of ours is

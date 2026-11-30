@@ -2503,6 +2503,49 @@ plane is drawing (D83), which is the state a fullscreen client leaves the deskto
   ;; The repair: after the modeset the card takes flips again.
   (setf (recording-flip-error device) nil))
 
+(deftest an-on-screen-framebuffer-is-released-only-after-a-flip-replaces-it
+  ;; D125: releasing the framebuffer the plane is scanning makes the kernel clear the
+  ;; plane, and then every later flip is EINVAL until a modeset -- measured on card1 as
+  ;; four refusals, the cursor plane's among them.
+  (with-vt-frames (output compositor :width 200 :height 150)
+    (let* ((scene (direct-scanout-scene output compositor))
+           (surface (dmabuf-client-surface compositor 200 150))
+           (device (vt:vt-output-device output)))
+      (declare (ignore scene))
+      (multiple-value-bind (event direct-p)
+          (vt:vt-output-present-frame output compositor)
+        (ok direct-p "the client's buffer is on the plane")
+        (ok (not (eq event :lost))))
+      (let ((first (vt:vt-output-direct-framebuffer output)))
+        (ok first)
+        ;; A second buffer arrives and is named; the first is retired, not released.
+        (let ((second (vt::ensure-vt-direct-framebuffer
+                       output (dmabuf-buffer 200 150))))
+          (ok second)
+          (ok (member first (vt:vt-output-direct-retired output) :key #'car)
+              "the framebuffer being replaced is retired")
+          (ok (not (find (list :remove-framebuffer first)
+                         (recording-calls device) :test #'equal))
+              "and is not released while the plane may still be reading it"))
+        ;; A frame reaches the screen: now it can go.
+        (setf (srv:surface-current-buffer surface) (dmabuf-buffer 200 150))
+        (vt:vt-output-present-frame output compositor)
+        (let* ((calls (recording-calls device))
+               (release (position-if
+                         (lambda (call)
+                           (and (consp call)
+                                (eq (first call) :remove-framebuffer)
+                                (eql (second call) first)))
+                         calls))
+               (flip (position-if (lambda (call)
+                                    (and (consp call) (eq (first call) :flip)))
+                                  calls)))
+          (ok release "the replaced framebuffer is given back")
+          (ok (and release flip (< release flip))
+              "and the flip that replaced it came first in the card's calls")
+          (ok (null (vt:vt-output-direct-retired output))
+              "nothing is left retired"))))))
+
 (deftest a-refused-flip-is-repaired-with-a-modeset
   ;; D122: after the first direct frame, card1 refused every later commit -- the
   ;; compositor's own and the cursor plane's -- and the screen froze on the client's buffer.
