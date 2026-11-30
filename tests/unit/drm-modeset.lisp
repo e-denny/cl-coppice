@@ -2656,6 +2656,29 @@ scene's cursor.  No toplevel, because a cursor image is not a window."
     (ok (null cf.backend.drm:*atomic-commit-trail*)
         "with nothing watching, building a request allocates no trail")))
 
+(deftest a-cursor-refusal-is-bisected-into-its-two-halves
+  ;; EINVAL names no property, so the refusal is asked again in two shapes with
+  ;; TEST_ONLY, which validates and programs nothing (D106).  The line has to say
+  ;; which shape was accepted, because that is the whole answer.
+  (let ((accepted-and-refused
+         (cf.backend.drm:format-cursor-bisection 103 161 nil 22)))
+    (ok (search "plane 103" accepted-and-refused) "the plane is named")
+    (ok (search "framebuffer 161" accepted-and-refused) "and the framebuffer")
+    (ok (search "CRTC_ID+FB_ID alone accepted" accepted-and-refused)
+        (format nil "a bare pair that checks is called accepted: ~A" accepted-and-refused))
+    (ok (search "with the rectangles errno 22" accepted-and-refused)
+        "a refused full request carries the kernel's number")
+    (ok (search "the rectangles are the trigger" accepted-and-refused)
+        "and the verdict names the half to look at"))
+  (let ((both-refused (cf.backend.drm:format-cursor-bisection 103 161 22 22)))
+    (ok (search "not the rectangles alone" both-refused)
+        (format nil "two refusals clear nothing: ~A" both-refused))
+    (ok (null (search "the rectangles are the trigger" both-refused))
+        "and must not be reported as one"))
+  (let ((bare-only (cf.backend.drm:format-cursor-bisection 103 161 22 nil)))
+    (ok (search "the bare pair is refused for the size it omits" bare-only)
+        "a refused bare pair is its own case, not evidence against the rectangles")))
+
 (deftest in-formats-is-read-through-its-offsets
   ;; The blob's one awkward idea: a modifier's format mask is 64 bits wide but the
   ;; table may be longer, so each entry says where into the table its mask starts.

@@ -2391,6 +2391,9 @@ gets an idle one, because then there is nothing of its own to take."
    (cursor-uploads :initform 0 :accessor drm-scanout-cursor-uploads)
    (cursor-moves :initform 0 :accessor drm-scanout-cursor-moves)
    (cursor-shown-p :initform nil :accessor drm-scanout-cursor-shown-p)
+   ;; Whether the bisection of a refused cursor commit has been asked already (D106).
+   ;; One probe per scanout: the refusal repeats per frame, and the answer cannot.
+   (cursor-probed-p :initform nil :accessor drm-scanout-cursor-probed-p)
    (master-p :initarg :master-p :initform nil :accessor drm-scanout-master-p)
    ;; What the CRTC was doing immediately after the restore, read through GETCRTC
    ;; while this process still held the card.  It is not the same question as "what
@@ -2774,6 +2777,74 @@ on the screen would be a defect nobody would connect to a capability.
       (incf (drm-scanout-cursor-uploads scanout))
       t)))
 
+(defun drm-test-commit (device request)
+  "Commit REQUEST as TEST_ONLY and answer the kernel's errno, or NIL when it checks.
+
+TEST_ONLY runs the kernel's checks -- formats, sizes, resources -- and programs
+nothing, which is what makes it the instrument for a *refused* request: ask whether a
+shape of request would be accepted, without risking the screen it would be accepted on.
+Unlike ATOMIC-COMMIT this never signals, because here a refusal is the answer."
+  (let ((result (%drm-mode-atomic-commit (device-fd device) request +atomic-test-only+
+                                         (cffi:null-pointer))))
+    (when (minusp result)
+      (result-errno result))))
+
+(defun format-cursor-bisection (plane-id framebuffer bare full)
+  "One line saying which half of a refused cursor commit the card objects to (D105).
+
+BARE and FULL are the errnos the two TEST_ONLY probes answered, or NIL for a shape the
+card accepted.  The verdict is deliberately narrow: the bare pair names a plane and a
+framebuffer with *no size*, and a kernel may refuse that for the size it is missing
+rather than for the pair itself -- so a refused bare probe clears nothing."
+  (flet ((answer (errno)
+           (if errno
+               (format nil "errno ~D~@[ (~A)~]" errno (ignore-errors (ffi:strerror errno)))
+               "accepted"))
+         (verdict ()
+           (cond ((and (null bare) full)
+                  "the rectangles are the trigger")
+                 ((and bare (null full))
+                  "the bare pair is refused for the size it omits")
+                 (t
+                  "not the rectangles alone: the plane, the framebuffer, or the size the bare pair omits"))))
+    (format nil "vt: cursor bisection on plane ~D, framebuffer ~D: CRTC_ID+FB_ID alone ~A; with the rectangles ~A -- ~A"
+            plane-id framebuffer (answer bare) (answer full) (verdict))))
+
+(defun drm-scanout-probe-cursor-commit (scanout framebuffer x y width height
+                                                          src-width src-height)
+  "Ask the card which half of a refused cursor commit it objects to (D105).
+
+Called only after a refusal, and once per scanout (the caller sets
+DRM-SCANOUT-CURSOR-PROBED-P first), because the refusal repeats per frame and the
+answer cannot.  Two TEST_ONLY commits, the shapes the refused request decomposes into:
+
+  bare   CRTC_ID and FB_ID, no rectangles
+  full   the same, plus both rectangles -- the request that was refused
+
+Nothing programs the screen; the answer is one line naming each errno, because which
+number to change next depends on which half the driver rejects.  Signals DRM-ERROR only
+when the plane lacks a property to ask with, which the caller ignores: a probe that
+cannot ask must not cost the frame it was asked about."
+  (let* ((device (drm-scanout-device scanout))
+         (plane-id (drm-plane-id (drm-scanout-cursor-plane scanout)))
+         (crtc-id (drm-scanout-crtc-id scanout)))
+    (flet ((probe (rectangles-p)
+             (with-atomic-request (request device)
+               (atomic-set-plane device request plane-id "CRTC_ID" crtc-id)
+               (atomic-set-plane device request plane-id "FB_ID" framebuffer)
+               (when rectangles-p
+                 (atomic-set-plane-rect device request plane-id
+                                        :src-x 0 :src-y 0
+                                        :src-width src-width :src-height src-height
+                                        :crtc-x x :crtc-y y
+                                        :crtc-width width :crtc-height height))
+               (drm-test-commit device request))))
+      (let ((bare (probe nil))
+            (full (probe t)))
+        (wayland.server:log-message :warn "~A"
+                                    (format-cursor-bisection plane-id framebuffer bare full))
+        (values bare full)))))
+
 (defun drm-scanout-commit-cursor (scanout x y width height)
   "Put the cursor plane at device position (X, Y) showing WIDTH x HEIGHT pixels.
 
@@ -2804,7 +2875,17 @@ nonblocking hide straight after a nonblocking show is EBUSY, and a blocking one 
                              :crtc-width width :crtc-height height)
       ;; Blocking: see this function's docstring.  Nothing waits for a pointer, but
       ;; two unsynchronised commits on one plane are refused with EBUSY.
-      (atomic-commit device request 0))
+      (handler-case (atomic-commit device request 0)
+        (drm-error (condition)
+          ;; EINVAL names nothing, so the first refusal is bisected into its two halves
+          ;; -- once, because the refusal then repeats every frame (D106).  TEST_ONLY
+          ;; programs nothing, so the frame this commit was for is unaffected.
+          (unless (drm-scanout-cursor-probed-p scanout)
+            (setf (drm-scanout-cursor-probed-p scanout) t)
+            (ignore-errors
+              (drm-scanout-probe-cursor-commit scanout (dumb-buffer-framebuffer-id buffer)
+                                               x y width height width height)))
+          (error condition))))
     (incf (drm-scanout-cursor-moves scanout))
     (setf (drm-scanout-cursor-shown-p scanout) t)))
 
@@ -2830,7 +2911,16 @@ that shape of traffic (D83)."
                              :src-width src-width :src-height src-height
                              :crtc-x x :crtc-y y
                              :crtc-width width :crtc-height height)
-      (atomic-commit device request 0))
+      (handler-case (atomic-commit device request 0)
+        (drm-error (condition)
+          ;; Same bisection as the dumb-buffer path, with the client's framebuffer -- the
+          ;; number the probe is asking about is this one's (D106).
+          (unless (drm-scanout-cursor-probed-p scanout)
+            (setf (drm-scanout-cursor-probed-p scanout) t)
+            (ignore-errors
+              (drm-scanout-probe-cursor-commit scanout framebuffer x y width height
+                                               src-width src-height)))
+          (error condition))))
     (incf (drm-scanout-cursor-moves scanout))
     (setf (drm-scanout-cursor-shown-p scanout) t)))
 
