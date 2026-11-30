@@ -2317,15 +2317,30 @@ DRM-INVENTORY keeps, so the index is what makes the mask mean an id."
                   do (pushnew (drm-crtc-id (aref crtcs index)) ids)))))
     (nreverse ids)))
 
-(defun drm-scanout-crtc (inventory connector &key crtc-id)
-  "The CRTC to program for CONNECTOR: CRTC-ID when it is possible, otherwise a
-CRTC that is currently off, otherwise the first one this connector's encoders
-allow.
+(defun drm-connector-current-crtc (inventory connector)
+  "The CRTC CONNECTOR is attached to now, or NIL when it is attached to none.
 
-A CRTC already scanning something out is not stolen: on a card with more than one
-output, taking an idle CRTC is what keeps the other screen working.  Multi-head
-assignment (the rest of the masks, and what happens when nothing is idle) is phase
-5's problem; this is the single-output case, checked rather than assumed."
+Read through the connector's encoder, which is the only object that says which CRTC a
+connector is wired to."
+  (let* ((encoder-id (drm-connector-encoder-id connector))
+         (encoder (and encoder-id
+                       (find encoder-id (drm-inventory-encoders inventory)
+                             :key #'drm-encoder-id)))
+         (crtc-id (and encoder (drm-encoder-crtc-id encoder))))
+    (and crtc-id (plusp crtc-id) crtc-id)))
+
+(defun drm-scanout-crtc (inventory connector &key crtc-id)
+  "The CRTC to program for CONNECTOR: CRTC-ID when given, otherwise the screen the
+connector is already on, otherwise a CRTC that is currently off, otherwise the first
+one this connector's encoders allow.
+
+The screen the connector is already on wins over an idle CRTC, and it is not a theft:
+a connector's encoder names the CRTC that drives it, so that CRTC is *this* screen.
+Leaving it to program a second one strands the first, and a modeset that moves a
+connector away while its old CRTC stays active is an inconsistent atomic state -- which
+is exactly what card1 refused with EINVAL before this rule (D104).  With several
+outputs each connector takes its own CRTC this way; a connector attached to none still
+gets an idle one, because then there is nothing of its own to take."
   (let* ((possible (or (drm-connector-crtcs inventory connector)
                        (mapcar #'drm-crtc-id (drm-inventory-crtcs inventory)))))
     (when crtc-id
@@ -2333,6 +2348,9 @@ assignment (the rest of the masks, and what happens when nothing is idle) is pha
         (error "CRTC ~D cannot drive connector ~A (possible: ~{~D~^, ~})"
                crtc-id (drm-connector-name connector) possible))
       (return-from drm-scanout-crtc crtc-id))
+    (let ((current (drm-connector-current-crtc inventory connector)))
+      (when (and current (member current possible))
+        (return-from drm-scanout-crtc current)))
     (or (loop for id in possible
               for crtc = (drm-inventory-crtc inventory id)
               when (and crtc (zerop (drm-crtc-buffer-id crtc)))

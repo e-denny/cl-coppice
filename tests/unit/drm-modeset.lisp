@@ -414,11 +414,27 @@ header, which is how an unknown event looks."
          (connector (first (drm:drm-inventory-connectors inventory))))
     (ok (equal '(40) (drm:drm-connector-crtcs inventory connector)))))
 
-(deftest an-idle-crtc-is-preferred-to-one-that-is-scanning
-  ;; Taking a CRTC that already has a framebuffer is taking somebody's picture away.
+(deftest a-connector-s-screen-is-the-crtc-it-is-already-on
+  ;; A connector's encoder names the CRTC driving it, so that CRTC is *this* screen and
+  ;; taking it is not a theft.  Programming a different one instead strands the first,
+  ;; and the kernel refuses a modeset that moves a connector away while its old CRTC
+  ;; stays active -- measured on card1 as EINVAL, which is why this rule exists (D104).
   (let* ((inventory (make-inventory :crtcs (list (make-crtc :id 33 :buffer-id 44)
                                                   (make-crtc :id 40))
-                                    :encoder (make-encoder :possible-crtcs #b11)))
+                                    :encoder (make-encoder :possible-crtcs #b11
+                                                           :crtc-id 33)))
+         (connector (first (drm:drm-inventory-connectors inventory))))
+    (ok (= 33 (drm:drm-scanout-crtc inventory connector)))
+    (ok (= 33 (drm:drm-connector-current-crtc inventory connector))
+        "and the card says so through the connector's encoder")))
+
+(deftest an-idle-crtc-is-preferred-when-the-connector-is-on-none
+  ;; A connector that is attached to nothing -- a cable just plugged in -- has no screen
+  ;; of its own to take, so it gets an idle CRTC and leaves the busy ones alone.
+  (let* ((inventory (make-inventory :crtcs (list (make-crtc :id 33 :buffer-id 44)
+                                                  (make-crtc :id 40))
+                                    :encoder (make-encoder :possible-crtcs #b11
+                                                           :crtc-id 0)))
          (connector (first (drm:drm-inventory-connectors inventory))))
     (ok (= 40 (drm:drm-scanout-crtc inventory connector)))))
 

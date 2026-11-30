@@ -813,6 +813,7 @@ project keeps rather than works around.")
    #:drm-scanout-master-p
    #:drm-scanout-restored-state
    #:drm-scanout-descriptor-closed
+   #:drm-connector-current-crtc
    #:drm-scanout-in-formats
    #:drm-scanout-present-framebuffer
    #:drm-scanout-modifiers
