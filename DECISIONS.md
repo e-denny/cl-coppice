@@ -6272,7 +6272,7 @@ kernel accepted, so no modeset was *needed* and nothing had to be validated.
 
 **What changed.** The connector's encoder names the CRTC that drives it, so that CRTC is this
 screen and taking it is not theft: `DRM-CONNECTOR-CURRENT-CRTC` reads it, and
-`DRM-SCANOUT-CRT ORDERS\ the choices as explicit `CRTC-ID` > *the screen it is already on* > an
+`DRM-SCANOUT-CRTC` orders the choices as explicit `CRTC-ID` > *the screen it is already on* > an
 idle CRTC > the first possible one.  A connector attached to none -- a cable just plugged in --
 still gets an idle CRTC and leaves the busy ones alone, which is the case the old rule was for.
 
