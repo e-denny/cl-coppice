@@ -961,7 +961,7 @@ card refused to name the buffer to the plane, and its own words are the detail (
                                   (render:dmabuf-buffer-modifier buffer))))
                  ((eq buffer (vt-output-direct-refused output))
                   (values nil nil :commit
-                          "the plane refused this buffer's framebuffer when it was flipped, so it is painted"))
+                          "the plane refused this buffer's framebuffer, so it is painted"))
                  (t (values buffer item))))))))))
 
 (defun vt-direct-scanout-candidate (output scene)
