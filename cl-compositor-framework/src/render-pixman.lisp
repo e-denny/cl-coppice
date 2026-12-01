@@ -522,6 +522,81 @@ scale 2 draws it 32x32), nearest-neighbour so it stays an arrow."
           (%image-unref image))))))
 
 ;;; ---------------------------------------------------------------------------
+;;; Scaling a bitmap we own: the pointer, at the size it will be shown
+;;; ---------------------------------------------------------------------------
+;;
+;; A cursor plane shows a picture whole, at the picture's own pixel size (D110-D112):
+;; it takes 64x64 and up, and a 16x16 arrow is therefore written into a 64x64
+;; transparent picture rather than cropped out of one.  A pointer that has to appear
+;; at a *different* size from its image -- an output at scale 2, a client whose cursor
+;; is buffer-scale 2 -- is the other half of the same rule: the image is scaled here,
+;; once, into the picture, so the commit stays one buffer pixel to one device pixel.
+;;
+;; This is the reference renderer's scaling and it is deliberately inside the seam's
+;; implementation rather than behind a generic: the dma-buf pointer, which is the one
+;; image pixman cannot read, answers :SCENE and says so, so nothing here has to answer
+;; for a second implementation that does not exist yet.
+
+(defun %scale-premultiplied (source source-stride width height
+                             dest dest-width dest-height)
+  "Scale WIDTH x HEIGHT premultiplied ARGB8888 at SOURCE into DEST; returns DEST.
+
+SOURCE is a foreign pointer to the image's first pixel, SOURCE-STRIDE its row size in
+bytes.  DEST is a Lisp octet vector that receives DEST-WIDTH x DEST-HEIGHT pixels; it
+must already hold that many octets, because the caller keeps it between frames and a
+function that allocated would cons on the pointer's path.
+
+The op is SRC and not OVER: the vector may still hold the previous pointer, and a
+smaller image over a larger one has to replace it rather than blend with it -- the same
+reason the plane's buffer is cleared when the picture shrinks (D112).  Nearest
+neighbour, for COMPOSITE-BITMAP's reason: the ratio a pointer meets is an integer
+scale, and an arrow should stay an arrow."
+  (let ((needed (* 4 dest-width dest-height)))
+    (unless (>= (length dest) needed)
+      (error "the destination holds ~D octets; ~Dx~D needs ~D"
+             (length dest) dest-width dest-height needed)))
+  (unless (and (plusp width) (plusp height) (plusp dest-width) (plusp dest-height))
+    (error "a bitmap needs positive sizes, got ~Dx~D into ~Dx~D"
+           width height dest-width dest-height))
+  (let ((source-image (%create-bits +format-a8r8g8b8+ width height source source-stride)))
+    (when (cffi:null-pointer-p source-image)
+      (error "pixman_image_create_bits failed for a ~Dx~D source" width height))
+    (unwind-protect
+         (cffi:with-pointer-to-vector-data (dest-pointer dest)
+           (let ((dest-image (%create-bits +format-a8r8g8b8+ dest-width dest-height
+                                           dest-pointer (* 4 dest-width))))
+             (when (cffi:null-pointer-p dest-image)
+               (error "pixman_image_create_bits failed for a ~Dx~D destination"
+                      dest-width dest-height))
+             (unwind-protect
+                  (progn
+                    (%set-image-transform source-image width height dest-width dest-height 0)
+                    (%composite32 +op-src+ source-image (cffi:null-pointer) dest-image
+                                  0 0 0 0 0 0 dest-width dest-height))
+               (%image-unref dest-image))))
+      (%image-unref source-image)))
+  dest)
+
+(defun scale-premultiplied-bitmap (source width height dest dest-width dest-height)
+  "Scale premultiplied ARGB8888 SOURCE octets into DEST octets; returns DEST.
+
+What the built-in arrow needs: its pixels are an octet vector already, and an output
+at scale 2 shows the 16x16 arrow at 32x32."
+  (unless (>= (length source) (* 4 width height))
+    (error "the source holds ~D octets; ~Dx~D needs ~D"
+           (length source) width height (* 4 width height)))
+  (cffi:with-pointer-to-vector-data (pointer source)
+    (%scale-premultiplied pointer (* 4 width) width height dest dest-width dest-height)))
+
+(defun scale-premultiplied-bitmap-rows (source stride width height
+                                        dest dest-width dest-height)
+  "Scale premultiplied ARGB8888 rows at SOURCE into DEST octets; returns DEST.
+
+What a client's shared-memory cursor needs: its image is a subrectangle of a pool with
+the driver's stride, so the rows are read through STRIDE and written packed."
+  (%scale-premultiplied source stride width height dest dest-width dest-height))
+
+;;; ---------------------------------------------------------------------------
 ;;; Installing the reference renderer
 ;;; ---------------------------------------------------------------------------
 ;;

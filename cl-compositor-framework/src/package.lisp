@@ -163,7 +163,9 @@ wl_shm buffers, which are read in place: no copy, no texture, no upload.")
    #:pixman-target
    #:pixman-format-for-shm
    #:op-for-shm-format
-   #:fill-boxes-with))
+   #:fill-boxes-with
+   #:scale-premultiplied-bitmap
+   #:scale-premultiplied-bitmap-rows))
 
 (defpackage #:cf.render.gles2
   (:use #:cl)
@@ -886,6 +888,8 @@ project keeps rather than works around.")
    #:drm-scanout-cursor-buffer
    #:drm-scanout-cursor-available-p
    #:drm-scanout-cursor-size
+   #:drm-scanout-cursor-picture-max
+   #:drm-scanout-cursor-buffer-changes
    #:drm-scanout-cursor-uploads
    #:drm-scanout-cursor-moves
    #:drm-scanout-cursor-shown-p
@@ -902,6 +906,11 @@ project keeps rather than works around.")
    #:format-cursor-scale-probe
    #:drm-cursor-plane-rect
    #:drm-cursor-buffer-fits-p
+   #:drm-cursor-picture-size
+   #:drm-cursor-capability-size
+   #:+cursor-picture-floor+
+   #:drm-scanout-ensure-cursor-picture
+   #:drm-scanout-ensure-cursor-buffer
    #:drm-scanout-upload-cursor
    #:drm-scanout-upload-cursor-rows
    #:drm-scanout-commit-cursor

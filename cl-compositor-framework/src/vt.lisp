@@ -94,11 +94,14 @@
    ;; (`cursor=frame' in the frame log), and the question a hardware run asks is
    ;; whether that was one transient refusal or every motion (D83).
    (cursor-errors :initform 0 :accessor vt-output-cursor-errors)
-   ;; Whether a scaled pointer has been explained already.  A pointer that needs a scale
-   ;; the plane cannot apply is painted, and that is a decision rather than a refusal --
-   ;; but a decision nobody can read is the state D102 called a counter nobody reads
-   ;; (D112).
-   (cursor-scaled-p :initform nil :accessor vt-output-cursor-scaled-p)
+   ;; Whether the reason a pointer stays with the frame -- rather than being shown by
+   ;; the plane -- has been explained already.  A pointer the plane cannot be given is
+   ;; a decision rather than a refusal, but a decision nobody can read is the state
+   ;; D102 called a counter nobody reads (D112, D127).
+   (cursor-explained-p :initform nil :accessor vt-output-cursor-explained-p)
+   ;; The octet vector a pointer is scaled into when its image is not the size it
+   ;; appears at.  Kept and grown, because the pointer path runs per motion (D127).
+   (cursor-scratch :initform nil :accessor vt-output-cursor-scratch)
    ;; Frames that were drawn and never reached the screen because the card stopped
    ;; being ours between the draw and the flip -- a VT switch, in practice, which the
    ;; kernel does before the seat says so (D84).  A counter rather than a log line for
@@ -1508,86 +1511,147 @@ if even hiding fails, the next motion tries again."
                          (drm:drm-scanout-hide-cursor scanout))))
       :scene)))
 
+(defun vt-cursor-scratch (output width height)
+  "A premultiplied ARGB8888 vector with room for a WIDTH x HEIGHT pointer.
+
+Kept on the output and grown, never shrunk: a pointer is scaled into it when its image
+is not the size it appears at, and that is a per-motion path, so a vector allocated per
+call would cons per motion (docs/memory-and-rendering.md §11)."
+  (let* ((needed (* 4 width height))
+         (scratch (vt-output-cursor-scratch output)))
+    (if (and scratch (>= (length scratch) needed))
+        scratch
+        (setf (vt-output-cursor-scratch output)
+              (make-array needed :element-type '(unsigned-byte 8))))))
+
 (defun vt-output-cursor-plane-update (output compositor)
   "The commits VT-OUTPUT-SYNC-CURSOR makes, able to signal a DRM-ERROR."
   (let ((scanout (vt-output-scanout output)))
-    (if (null scanout)
-        :scene
-        (if (not (drm:drm-scanout-cursor-available-p scanout))
-            :scene
-            (let ((scale (headless:compositor-scale compositor))
-                  (cursor (scene:scene-cursor (headless:compositor-scene compositor))))
-              (multiple-value-bind (kind first second third fourth fifth sixth seventh)
-                  (vt-cursor-image compositor)
-                (labels ((scaled-away-p (device-width device-height width height)
-                         ;; The plane shows a picture whole, at its own pixel size (D112), so a
-                         ;; pointer whose device size is not its image size would appear at the
-                         ;; wrong scale.  The scene scales it correctly, and the decision is said
-                         ;; once: "the pointer is always composited" with no reason is what D102
-                         ;; had to fix.
-                         (let ((wrong (not (and (= device-width width)
-                                                (= device-height height)))))
-                           (when (and wrong (not (vt-output-cursor-scaled-p output)))
-                             (setf (vt-output-cursor-scaled-p output) t)
-                             (srv:log-message
-                              :info "vt: the pointer would appear ~Dx~D but its picture is ~Dx~D, so it is painted: the plane shows a picture whole (D112)"
-                              device-width device-height width height))
-                           wrong))
-                       (show (width height buffer-scale hotspot-x hotspot-y upload)
-                         (unless (drm:drm-cursor-buffer-fits-p scanout width height)
-                           (return-from vt-output-cursor-plane-update :scene))
-                         (multiple-value-bind (device-x device-y device-width device-height)
-                             (drm:drm-cursor-plane-rect (scene:node-x cursor)
-                                                        (scene:node-y cursor)
-                                                        hotspot-x hotspot-y
-                                                        width height
-                                                        :scale scale
-                                                        :buffer-scale buffer-scale)
-                           (when (scaled-away-p device-width device-height width height)
-                             (return-from vt-output-cursor-plane-update :scene))
-                           (unless (funcall upload)
-                             (return-from vt-output-cursor-plane-update :scene))
-                           (if (drm:drm-scanout-commit-cursor scanout device-x device-y
-                                                              device-width device-height)
-                               :plane
-                               :scene))))
-                  (case kind
-                    (:buffer
-                     ;; first = pointer, second = stride, third/fourth = width/height,
-                     ;; fifth = the client's buffer scale, sixth/seventh = the hotspot.
-                     (show third fourth fifth sixth seventh
-                           (lambda ()
+    (cond
+      ((null scanout)
+       :scene)
+      ((not (drm:drm-scanout-cursor-available-p scanout))
+       :scene)
+      (t
+       (let ((scale (headless:compositor-scale compositor))
+             (cursor (scene:scene-cursor (headless:compositor-scene compositor))))
+         (multiple-value-bind (kind first second third fourth fifth sixth seventh)
+             (vt-cursor-image compositor)
+           (labels
+               ((painted-once (line &rest arguments)
+                  ;; A pointer the plane keeps is a decision, not a refusal, and a
+                  ;; decision nobody can read is what D102 had to fix.  Once per run:
+                  ;; the reason repeats every motion.
+                  (unless (vt-output-cursor-explained-p output)
+                    (setf (vt-output-cursor-explained-p output) t)
+                    (apply #'srv:log-message :info line arguments)))
+                (place (image-width image-height buffer-scale hotspot-x hotspot-y upload)
+                  ;; IMAGE-WIDTH x IMAGE-HEIGHT are the image's own pixels.  The picture
+                  ;; is the smallest whole buffer this plane takes that holds the size
+                  ;; the pointer must *appear* at, and UPLOAD fills it -- scaled when
+                  ;; the two differ, direct when they do not (D127).
+                  (unless (drm:drm-cursor-buffer-fits-p scanout image-width image-height)
+                    (return-from vt-output-cursor-plane-update :scene))
+                  (multiple-value-bind (device-x device-y device-width device-height)
+                      (drm:drm-cursor-plane-rect (scene:node-x cursor)
+                                                 (scene:node-y cursor)
+                                                 hotspot-x hotspot-y
+                                                 image-width image-height
+                                                 :scale scale
+                                                 :buffer-scale buffer-scale)
+                    (let ((picture (drm:drm-cursor-picture-size scanout
+                                                                device-width device-height)))
+                      ;; No picture means the pointer is larger than the plane's largest
+                      ;; one: the scene draws it, and a plane nobody can see is worse
+                      ;; than a painted pointer (D83).
+                      (unless (and picture
+                                   (drm:drm-cursor-buffer-fits-p scanout picture picture))
+                        (return-from vt-output-cursor-plane-update :scene))
+                      (unless (and (drm:drm-scanout-ensure-cursor-picture scanout picture picture)
+                                   (funcall upload device-width device-height))
+                        (return-from vt-output-cursor-plane-update :scene))
+                      (if (drm:drm-scanout-commit-cursor scanout device-x device-y
+                                                        picture picture)
+                          :plane
+                          :scene)))))
+             (case kind
+               (:buffer
+                ;; first = pointer, second = stride, third/fourth = width/height,
+                ;; fifth = the client's buffer scale, sixth/seventh = the hotspot.
+                (place third fourth fifth sixth seventh
+                       (lambda (device-width device-height)
+                         (if (and (= device-width third) (= device-height fourth))
+                             ;; The common case, unchanged: the image is the size it
+                             ;; appears at, so its rows go straight into the picture.
                              (drm:drm-scanout-upload-cursor-rows
-                              scanout first second third fourth))))
-                    (:octets
-                     ;; first = octets, second/third = width/height, fourth = scale,
-                     ;; fifth/sixth = the hotspot (always 0,0 for the arrow).
-                     (show second third fourth fifth sixth
-                           (lambda ()
-                             (drm:drm-scanout-upload-cursor scanout first second third))))
-                    (:dmabuf
-                     ;; first = the client's buffer, second/third = its pixel size,
-                     ;; fourth = its buffer scale, fifth/sixth = the hotspot.  No
-                     ;; upload: the plane samples the client's memory (D99).
-                     (let ((framebuffer (ensure-vt-cursor-framebuffer output first)))
-                       (unless (and framebuffer
-                                    (drm:drm-cursor-buffer-fits-p scanout second third))
-                         (return-from vt-output-cursor-plane-update :scene))
-                       (multiple-value-bind (device-x device-y device-width device-height)
-                           (drm:drm-cursor-plane-rect (scene:node-x cursor)
-                                                      (scene:node-y cursor)
-                                                      fifth sixth second third
-                                                      :scale scale
-                                                      :buffer-scale fourth)
-                         (when (scaled-away-p device-width device-height second third)
-                           (return-from vt-output-cursor-plane-update :scene))
-                         (drm:drm-scanout-commit-cursor-framebuffer
-                          scanout framebuffer device-x device-y device-width device-height
-                          second third))
-                       :plane))
-                    (t
-                     (drm:drm-scanout-hide-cursor scanout)
-                     :plane)))))))))
+                              scanout first second third fourth)
+                             (let ((scratch (vt-cursor-scratch output
+                                                               device-width device-height)))
+                               (pix:scale-premultiplied-bitmap-rows
+                                first second third fourth
+                                scratch device-width device-height)
+                               (drm:drm-scanout-upload-cursor
+                                scanout scratch device-width device-height))))))
+               (:octets
+                ;; first = octets, second/third = width/height, fourth = scale,
+                ;; fifth/sixth = the hotspot (always 0,0 for the arrow).
+                (place second third fourth fifth sixth
+                       (lambda (device-width device-height)
+                         (if (and (= device-width second) (= device-height third))
+                             (drm:drm-scanout-upload-cursor scanout first second third)
+                             (let ((scratch (vt-cursor-scratch output
+                                                               device-width device-height)))
+                               (pix:scale-premultiplied-bitmap
+                                first second third scratch device-width device-height)
+                               (drm:drm-scanout-upload-cursor
+                                scanout scratch device-width device-height))))))
+               (:dmabuf
+                ;; first = the client's buffer, second/third = its pixel size,
+                ;; fourth = its buffer scale, fifth/sixth = the hotspot.  No upload:
+                ;; the plane samples the client's memory (D99).  What it cannot do is
+                ;; *pad* that picture, so the size it appears at has to be one the
+                ;; plane takes whole: at least 64x64 and no more than its own
+                ;; capability (D110, D127).
+                (let ((framebuffer (ensure-vt-cursor-framebuffer output first)))
+                  (unless (and framebuffer
+                               (drm:drm-cursor-buffer-fits-p scanout second third))
+                    (return-from vt-output-cursor-plane-update :scene))
+                  (multiple-value-bind (device-x device-y device-width device-height)
+                      (drm:drm-cursor-plane-rect (scene:node-x cursor)
+                                                 (scene:node-y cursor)
+                                                 fifth sixth second third
+                                                 :scale scale
+                                                 :buffer-scale fourth)
+                    (let ((max (or (drm:drm-scanout-cursor-picture-max scanout)
+                                   drm:+cursor-picture-floor+)))
+                      (unless (and (>= device-width drm:+cursor-picture-floor+)
+                                   (>= device-height drm:+cursor-picture-floor+)
+                                   (<= device-width max)
+                                   (<= device-height max))
+                        ;; A GPU image is not ours to scale -- pixman reads no dma-buf --
+                        ;; and a size outside the plane's own rule is one this card has
+                        ;; been measured to refuse, so the frame paints it and the run
+                        ;; says why.  Not a refusal: nothing was asked.
+                        ;;
+                        ;; Inside those bounds the picture is the client's own size,
+                        ;; which is why it is offered as-is rather than on D127's ladder
+                        ;; of 64/128/256: the ladder is for pictures *we* choose (and
+                        ;; therefore choose from the sizes that were measured), while
+                        ;; this one is a size the client chose.  If the card refuses it
+                        ;; the refusal is counted, and the pointer is painted from then
+                        ;; on (D102, D121).
+                        (painted-once
+                         "vt: the pointer is ~Dx~D on screen and this plane takes ~Dx~D up to ~Dx~D, so it is painted: a GPU pointer image is not scaled here (D127)"
+                         device-width device-height
+                         drm:+cursor-picture-floor+ drm:+cursor-picture-floor+ max max)
+                        (return-from vt-output-cursor-plane-update :scene)))
+                    (drm:drm-scanout-commit-cursor-framebuffer
+                     scanout framebuffer device-x device-y device-width device-height
+                     second third))
+                  :plane))
+               (t
+                (drm:drm-scanout-hide-cursor scanout)
+                :plane)))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; One line per frame, for a flicker that has to be read from the console

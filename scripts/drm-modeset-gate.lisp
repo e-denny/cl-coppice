@@ -257,16 +257,22 @@ that will draw frames."
                                       (cf.backend.drm:drm-plane-id cursor)
                                       cursor-width cursor-height)
                                ;; An opaque 8x8 image: what a client's cursor is, in
-                               ;; miniature.  Upload, put it down, take it away.
+                               ;; miniature.  The plane's buffer is the smallest whole
+                               ;; picture it takes -- 64x64 on card1, measured by D110
+                               ;; -- and the image sits in its corner, so the commit is
+                               ;; one buffer pixel to one device pixel (D112, D127).
                                (let ((image (make-array (* 8 8 4)
                                                         :element-type '(unsigned-byte 8)
                                                         :initial-element #xFF)))
+                                 (check (cf.backend.drm:drm-scanout-ensure-cursor-picture
+                                         scanout 64 64)
+                                        "the pointer's picture is a 64x64 buffer")
                                  (check (cf.backend.drm:drm-scanout-upload-cursor
                                          scanout image 8 8)
                                         "an 8x8 ARGB image fit the plane's buffer")
-                                 (cf.backend.drm:drm-scanout-commit-cursor scanout 8 8 8 8)
+                                 (cf.backend.drm:drm-scanout-commit-cursor scanout 8 8 64 64)
                                  (check (cf.backend.drm:drm-scanout-cursor-shown-p scanout)
-                                        "the pointer is on the plane at (8,8), 8x8")
+                                        "the pointer is on the plane at (8,8), in a 64x64 picture")
                                  (check (and (= 1 (cf.backend.drm:drm-scanout-cursor-uploads scanout))
                                              (= 1 (cf.backend.drm:drm-scanout-cursor-moves scanout)))
                                         "one upload and one move were counted")

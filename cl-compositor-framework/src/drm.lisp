@@ -2400,6 +2400,12 @@ gets an idle one, because then there is nothing of its own to take."
    ;; The CRTC's cursor plane and what draws the pointer on it (D83).
    (cursor-plane :initarg :cursor-plane :initform nil :reader drm-scanout-cursor-plane)
    (cursor-buffer :initform nil :accessor drm-scanout-cursor-buffer)
+   ;; The largest square picture this plane takes, read from the driver's own
+   ;; capability once at open: the ladder a pointer's picture is chosen from (D127).
+   ;; A slot because the question is asked per pointer change, and an ioctl per
+   ;; pointer change is a syscall per motion for an answer that cannot change.
+   (cursor-picture-max :initarg :cursor-picture-max :initform nil
+                       :accessor drm-scanout-cursor-picture-max)
    ;; Evidence for the frame log and the gate: how many times the plane was given a
    ;; new picture, how many times it was moved, and whether it is showing (D83).
    (cursor-uploads :initform 0 :accessor drm-scanout-cursor-uploads)
@@ -2419,6 +2425,10 @@ gets an idle one, because then there is nothing of its own to take."
    ;; written and once whenever the picture shrinks.  A count rather than a flag because
    ;; "the tail was cleared" and "the buffer was made ready" are different facts (D112).
    (cursor-clears :initform 0 :accessor drm-scanout-cursor-clears)
+   ;; How many times the plane's buffer was replaced because the pointer needed a
+   ;; different picture size.  Right-sizing a pointer is only a saving if it does not
+   ;; churn, so the number is in the statistics line and a run is the evidence (D127).
+   (cursor-buffer-changes :initform 0 :accessor drm-scanout-cursor-buffer-changes)
    (master-p :initarg :master-p :initform nil :accessor drm-scanout-master-p)
    ;; What the CRTC was doing immediately after the restore, read through GETCRTC
    ;; while this process still held the card.  It is not the same question as "what
@@ -2603,6 +2613,10 @@ path, because driving it is the same shape of commit."
                           :in-formats screen-formats
                           :modifiers screen-modifiers
                           :cursor-plane cursor-plane
+                          :cursor-picture-max (and cursor-plane
+                                                  (multiple-value-bind (width height)
+                                                      (drm-cursor-capability-size device)
+                                                    (min width height)))
                           :master-p (drm-device-master-p device)))
       ;; A failed open: undo what was done, newest first, without letting one
       ;; failure hide the next.  On success OPENED is true and the scanout owns
@@ -2708,29 +2722,108 @@ because the import's lifetime is the client's buffer's, not one frame's."
   (and (drm-scanout-atomic-p scanout)
        (not (null (drm-scanout-cursor-plane scanout)))))
 
-(defun drm-scanout-cursor-size (scanout)
-  "The cursor plane's picture size: the driver's capability, or 64x64.
+(defun drm-cursor-capability-size (device)
+  "The cursor plane's picture size as the driver names it: DRM_CAP_CURSOR_WIDTH/HEIGHT.
 
 The capability is a *maximum*, and every driver that has a cursor plane at all
-documents one.  A driver that answers zero gets the size every cursor theme uses."
-  (let ((fd (device-fd (drm-scanout-device scanout))))
+documents one.  A driver that answers zero gets the size every cursor theme uses.
+Capped at 256: pictures above that were never measured on any card here (D110)."
+  (let ((fd (device-fd device)))
     (values (let ((width (capability fd +cap-cursor-width+)))
               (if (plusp width) (min width 256) 64))
             (let ((height (capability fd +cap-cursor-height+)))
               (if (plusp height) (min height 256) 64)))))
 
-(defun drm-scanout-ensure-cursor-buffer (scanout)
-  "The cursor plane's buffer, created on first use: ARGB8888, at the plane's size.
+(defun drm-scanout-cursor-size (scanout)
+  "The cursor plane's picture size: the driver's capability, or 64x64."
+  (drm-cursor-capability-size (drm-scanout-device scanout)))
 
-Created lazily because most sessions never need it twice: a compositor with a
-cursor theme uploads once and then moves a rectangle."
-  (or (drm-scanout-cursor-buffer scanout)
-      (multiple-value-bind (width height) (drm-scanout-cursor-size scanout)
-        (let ((buffer (drm-create-dumb (drm-scanout-device scanout) width height
-                                       :depth 32)))
-          (drm-map-dumb (drm-scanout-device scanout) buffer)
-          (drm-add-framebuffer (drm-scanout-device scanout) buffer)
-          (setf (drm-scanout-cursor-buffer scanout) buffer)))))
+(defconstant +cursor-picture-floor+ 64
+  "The smallest whole picture a cursor plane here is offered: 64x64 (D110).
+
+Measured on card1: whole pictures of 16x16 and 32x32 were refused EINVAL and 64x64 was
+accepted, so a pointer smaller than this cannot be *shown* -- it can only be padded into
+a picture of this size with transparent pixels around it, which is what D112 did at the
+plane's maximum and what D127 does at the smallest size that works.")
+
+(defun drm-cursor-picture-size (scanout image-width image-height)
+  "The smallest picture this plane takes that holds a WIDTH x HEIGHT image; NIL if none.
+
+A picture is a square on the ladder 64, 128, 256 -- the three sizes D110 measured as
+accepted -- and never larger than the plane's own capability.  Sizes between them are
+not asked about: the ladder is the evidence, and a driver that accepts 100x100 but not
+128x128 does not exist in any measurement here.
+
+NIL means this image cannot be shown by the plane at all: it is larger than the plane's
+largest picture, or the plane's capability is below the floor, which is a plane whose
+rules nobody has measured."
+  (let ((max (or (drm-scanout-cursor-picture-max scanout) +cursor-picture-floor+)))
+    (when (and (plusp image-width) (plusp image-height)
+               (<= image-width max) (<= image-height max))
+      (loop for size = +cursor-picture-floor+ then (* 2 size)
+            while (<= size max)
+            when (and (>= size image-width) (>= size image-height))
+              return size))))
+
+(defun drm-scanout-ensure-cursor-buffer (scanout &key size)
+  "The cursor plane's buffer: ARGB8888, created on first use at SIZE (a square).
+
+SIZE defaults to the plane's maximum square -- the smaller of the two capabilities, since
+every picture here is a square -- which is what a caller that has not thought about
+pictures gets; the pointer path asks for the smallest picture that holds the image
+(DRM-CURSOR-PICTURE-SIZE), which is 64x64 for every pointer a theme has at scale 1.
+A buffer of the wrong size is destroyed and made again -- DUMB buffers cannot be
+resized -- so the caller that wants a different size says so once per pointer change
+and DRM-SCANOUT-CURSOR-BUFFER-CHANGES counts it.
+
+A *fresh* buffer has to be cleared before anything is written into it: the plane shows
+the whole picture (D112) and a new dumb buffer is not promised to be zero."
+  (let* ((size (or size
+                   (multiple-value-bind (width height) (drm-scanout-cursor-size scanout)
+                     (min width height))))
+         (buffer (drm-scanout-cursor-buffer scanout)))
+    (when (and buffer
+               (= (dumb-buffer-width buffer) size)
+               (= (dumb-buffer-height buffer) size))
+      (return-from drm-scanout-ensure-cursor-buffer buffer))
+    (when buffer
+      (drm-destroy-dumb (drm-scanout-device scanout) buffer)
+      (setf (drm-scanout-cursor-buffer scanout) nil))
+    (let ((new (drm-create-dumb (drm-scanout-device scanout) size size :depth 32)))
+      (drm-map-dumb (drm-scanout-device scanout) new)
+      (drm-add-framebuffer (drm-scanout-device scanout) new)
+      (setf (drm-scanout-cursor-buffer scanout) new
+            (drm-scanout-cursor-cleared-p scanout) nil
+            (drm-scanout-cursor-written-width scanout) 0
+            (drm-scanout-cursor-written-height scanout) 0)
+      new)))
+
+(defgeneric drm-scanout-ensure-cursor-picture (scanout width height)
+  (:documentation
+   "Make the plane's buffer a WIDTH x HEIGHT picture; true when it now is.
+
+A generic function so that a scanout which records its kernel calls can answer it --
+and so a test can say what a plane does without a card, which is D111's seam used for
+the buffer the pointer's picture lives in."))
+
+(defmethod drm-scanout-ensure-cursor-picture ((scanout drm-scanout) width height)
+  "Make the plane's buffer a WIDTH x HEIGHT picture, replacing a different size.
+
+The old buffer is *hidden* before it is destroyed, and hiding is what keeps a released
+framebuffer from being the one a plane is reading: for the primary plane that mistake
+cleared the CRTC and refused every commit after it (D125).  One plane down the rule is
+the same and the cost is smaller -- the next upload shows the pointer again in the same
+call."
+  (let ((buffer (drm-scanout-cursor-buffer scanout)))
+    (when (and buffer
+               (= (dumb-buffer-width buffer) width)
+               (= (dumb-buffer-height buffer) height))
+      (return-from drm-scanout-ensure-cursor-picture t))
+    (when buffer
+      (ignore-errors (drm-scanout-hide-cursor scanout)))
+    (drm-scanout-ensure-cursor-buffer scanout :size width)
+    (incf (drm-scanout-cursor-buffer-changes scanout))
+    t))
 
 (defun drm-cursor-plane-rect (x y hotspot-x hotspot-y width height
                               &key (scale 1) (buffer-scale 1))
@@ -2798,16 +2891,29 @@ no clear -- the new pixels cover the old ones and the rest is already transparen
         (drm-scanout-cursor-written-height scanout) height)
   (values))
 
+(defun drm-cursor-picture-for-upload (scanout width height)
+  "The buffer a WIDTH x HEIGHT pointer image is written into; NIL when it cannot be.
+
+Called by both uploads so that no caller has to know the picture rule: the smallest
+picture the plane takes *and* holds the image, with the plane's buffer made that size
+if it is not already.  A caller that has already said what picture it wants (the VT
+backend, which may want one larger than the image so the pointer has somewhere to
+shrink into) gets its own answer back unchanged -- the ladder is a function of the
+size, so asking twice is one answer."
+  (let ((size (drm-cursor-picture-size scanout width height)))
+    (when (and size (drm-scanout-ensure-cursor-picture scanout size size))
+      (drm-scanout-cursor-buffer scanout))))
+
 (defmethod drm-scanout-upload-cursor-rows ((scanout drm-scanout) pointer stride width height)
   "Copy WIDTH x HEIGHT ARGB8888 pixels at POINTER, STRIDE bytes apart, to the plane.
 
 The client's mapping is not ours to repack: a cursor surface may be a subrectangle of
 a pool and its stride the driver's, so the rows are copied one at a time through
 both strides.  Returns true when the image fit the plane's buffer."
-  (let* ((buffer (drm-scanout-ensure-cursor-buffer scanout))
-         (buffer-width (dumb-buffer-width buffer))
-         (buffer-height (dumb-buffer-height buffer)))
-    (when (and (<= width buffer-width) (<= height buffer-height))
+  (let* ((buffer (drm-cursor-picture-for-upload scanout width height))
+         (buffer-width (and buffer (dumb-buffer-width buffer)))
+         (buffer-height (and buffer (dumb-buffer-height buffer))))
+    (when (and buffer (<= width buffer-width) (<= height buffer-height))
       (let ((pitch (dumb-buffer-pitch buffer))
             (mapping (dumb-buffer-pointer buffer)))
         (dotimes (row height)
@@ -2831,10 +2937,10 @@ Returns true when it fit.  An image larger than the plane's buffer is refused ra
 than clipped: the caller has a software cursor that can draw it, and half a pointer
 on the screen would be a defect nobody would connect to a capability.
 "
-  (let* ((buffer (drm-scanout-ensure-cursor-buffer scanout))
-         (buffer-width (dumb-buffer-width buffer))
-         (buffer-height (dumb-buffer-height buffer)))
-    (when (and (<= width buffer-width) (<= height buffer-height))
+  (let* ((buffer (drm-cursor-picture-for-upload scanout width height))
+         (buffer-width (and buffer (dumb-buffer-width buffer)))
+         (buffer-height (and buffer (dumb-buffer-height buffer))))
+    (when (and buffer (<= width buffer-width) (<= height buffer-height))
       (let ((pitch (dumb-buffer-pitch buffer))
             (mapping (dumb-buffer-pointer buffer))
             (data (if (typep octets '(simple-array (unsigned-byte 8) (*)))
@@ -3104,16 +3210,15 @@ can answer it, which is the only way this path is testable without a card (D111)
 The picture is the **whole buffer**, sampled from (0,0) and shown at the buffer's own
 size, one buffer pixel to one device pixel.  That is the shape this card demands: its
 cursor plane takes pictures of 64x64 and up and refuses a subrectangle of a larger one
-(D110), so a 16x16 arrow reaches the screen as a 16x16 arrow in the corner of a 256x256
-buffer whose other pixels are transparent -- the buffer becomes the pointer, instead of
-the pointer being cropped out of the buffer.
+(D110), so the plane's buffer is made the picture's size and the pointer's image is
+written into its corner -- the buffer becomes the pointer, instead of the pointer being
+cropped out of the buffer (D112).
 
-WIDTH and HEIGHT are the size the pointer should *appear* at.  They are the caller's
-check, not the rectangle's: showing the whole buffer scales the picture by whatever the
-buffer's size and the caller's size disagree by, so a scaled pointer (an output at
-scale 2, a client whose cursor is buffer-scale 2) is answered NIL here and painted by
-the scene instead -- the scene scales it correctly, and a picture at the wrong size on
-screen is worse than a composited one.  When they agree this is exactly 1:1.
+WIDTH and HEIGHT are the picture's size, which is the buffer's: the caller has already
+scaled the pointer into the buffer (D127), so the two numbers agree and the commit is
+exactly 1:1.  They are the caller's check rather than the rectangle's -- a commit for a
+picture the buffer is not would be the plane scaling by an amount nobody asked for --
+so a mismatch answers NIL and the scene paints the pointer instead.
 
 Returns true when the plane is showing the pointer, NIL when it declined to.
 
@@ -3138,9 +3243,10 @@ nonblocking hide straight after a nonblocking show is EBUSY, and a blocking one 
          ;; What the buffer actually holds, which is the size the picture appears at.
          (image-width (drm-scanout-cursor-written-width scanout))
          (image-height (drm-scanout-cursor-written-height scanout)))
-    (unless (and (plusp image-width) (= width image-width) (= height image-height))
-      ;; Nothing uploaded yet, or a scale the plane would apply that nobody asked for:
-      ;; both are the scene's business, and neither is worth a commit (D112).
+    (unless (and (plusp image-width)
+                 (= width buffer-width) (= height buffer-height))
+      ;; Nothing uploaded yet, or a picture the buffer is not: both are the scene's
+      ;; business, and neither is worth a commit (D112, D127).
       (return-from drm-scanout-commit-cursor nil))
     (with-atomic-request (request device)
       (atomic-set-plane device request plane-id "CRTC_ID" (drm-scanout-crtc-id scanout))

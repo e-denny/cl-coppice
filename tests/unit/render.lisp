@@ -226,6 +226,53 @@ no buffer, no surface and no protocol: just the transform and the pixels."
       (render:destroy-target target))))
 
 ;;; ---------------------------------------------------------------------------
+;;; Scaling a pointer into its picture
+;;; ---------------------------------------------------------------------------
+
+(deftest a-pointer-image-is-scaled-into-a-buffer-and-not-onto-a-target
+  ;; D127's scaler exists because a cursor plane shows a picture whole: a pointer that
+  ;; has to appear at a size other than its image's is scaled into an octet vector,
+  ;; which is then copied into the plane's buffer.  Two properties matter that the
+  ;; target path never has to think about -- the whole destination is *replaced* (the
+  ;; vector is reused between motions), and rows are read through the source's stride
+  ;; (a client's cursor image is a subrectangle of a pool).
+  (flet ((octets (&rest values)
+           (let ((octets (make-array (* 4 (length values))
+                                     :element-type '(unsigned-byte 8))))
+             (loop for value in values
+                   for index from 0
+                   do (setf (aref octets (* 4 index)) (ldb (byte 8 0) value)
+                            (aref octets (+ 1 (* 4 index))) (ldb (byte 8 8) value)
+                            (aref octets (+ 2 (* 4 index))) (ldb (byte 8 16) value)
+                            (aref octets (+ 3 (* 4 index))) (ldb (byte 8 24) value)))
+             octets))
+         (pixel (octets index)
+           (logior (aref octets (* 4 index))
+                   (ash (aref octets (+ 1 (* 4 index))) 8)
+                   (ash (aref octets (+ 2 (* 4 index))) 16)
+                   (ash (aref octets (+ 3 (* 4 index))) 24))))
+    (let ((expected '(#xFFFF0000 #xFFFF0000 #xFF00FF00 #xFF00FF00
+                      #xFFFF0000 #xFFFF0000 #xFF00FF00 #xFF00FF00
+                      #xFF0000FF #xFF0000FF #xFFFFFFFF #xFFFFFFFF
+                      #xFF0000FF #xFF0000FF #xFFFFFFFF #xFFFFFFFF)))
+      (let ((dest (make-array 64 :element-type '(unsigned-byte 8) :initial-element #x55)))
+        (pix:scale-premultiplied-bitmap
+         (octets #xFFFF0000 #xFF00FF00 #xFF0000FF #xFFFFFFFF) 2 2 dest 4 4)
+        (ok (equal expected (loop for index below 16 collect (pixel dest index)))
+            "each source pixel became a 2x2 block, and the vector's old contents are gone"))
+      ;; The same image, with each row padded to 8 pixels: the padding is not pixels,
+      ;; and a scaler that read it as such would show the junk as a third column.
+      (let ((padded (octets #xFFFF0000 #xFF00FF00 #xDEADBEEF #xDEADBEEF
+                            #xFF0000FF #xFFFFFFFF #xDEADBEEF #xDEADBEEF))
+            (dest (make-array 64 :element-type '(unsigned-byte 8) :initial-element 0)))
+        (cffi:with-pointer-to-vector-data (pointer padded)
+          (pix:scale-premultiplied-bitmap-rows pointer (* 4 4) 2 2 dest 4 4))
+        (ok (equal expected (loop for index below 16 collect (pixel dest index)))
+            "rows are read through the source's stride, so a padded image scales as itself")
+        (ok (not (find #xDEADBEEF (loop for index below 16 collect (pixel dest index))))
+            "and not one pixel of the padding reached the picture")))))
+
+;;; ---------------------------------------------------------------------------
 ;;; Scale: layout coordinates, device pixels
 ;;; ---------------------------------------------------------------------------
 

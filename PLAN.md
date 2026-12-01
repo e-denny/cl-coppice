@@ -258,7 +258,9 @@ backend's two buffers, which damage the parent surface with what they painted (D
 clause 19 is a real client at buffer scale 1 and 2 on scale-1 and scale-2 outputs, with
 transforms 90 and 180, plus the invariant that an incrementally painted frame equals a full
 repaint pixel for pixel. What is still open: fractional scale (`wp-fractional-scale`, phase 5),
-`wp_viewport`, damage *buffer* coordinates (v4), and a themed cursor per scale (phase 5).
+`wp_viewport`, damage *buffer* coordinates (v4), and a themed cursor per scale -- the
+*scale* half landed in 5h (D127: a pointer is pre-scaled into the plane's picture), the
+*theme* half is `cursor-shape-v1` in phase 6.
 
 ### Phase 3 — `cl-tinywl`, nested (3-4 weeks)
 
@@ -782,9 +784,25 @@ flips, in-fence commits, plane rotation/`zpos`/`pixel blend mode`, and an asynch
 cursor update.  The dma-buf cursor image landed in 5g (D99) and is unit-tested (D111) but
 has never been on the plane on real hardware, because `weston-simple-egl` draws its own
 cursor with shm.  A **scaled** pointer (an output at scale 2, or a client whose cursor is
-buffer-scale 2) is composited rather than scanned (D112), which D110's measurement of the
-plane's scaling makes a job rather than a wall; and the cursor buffer is still the plane's
-maximum, so 240x240 of a 256x256 picture is cleared and scanned for a 16x16 arrow.
+buffer-scale 2) was composited rather than scanned (D112), which D110's measurement of the
+plane's scaling made a job rather than a wall; and the cursor buffer was still the plane's
+maximum, so 240x240 of a 256x256 picture was cleared and scanned for a 16x16 arrow.
+
+**5h** closed both of those (D127).  A pointer's picture is now the smallest square on the
+ladder D110 measured -- 64x64, 128x128, 256x256 -- that holds the size the pointer appears
+at, so a theme arrow commits a 64x64 picture instead of the plane's 256x256 maximum, and
+the image is *scaled into* that picture (`cf.render.pixman`'s `scale-premultiplied-bitmap`,
+SRC not OVER, nearest neighbour, through the source's own stride) so the commit stays one
+buffer pixel to one device pixel: an output at scale 2 and a buffer-scale-2 client pointer
+now reach the plane, which was D112's deliberate gap.  A GPU pointer image is the one
+thing this cannot do -- pixman reads no dma-buf -- so the size it appears at has to be
+inside the plane's own rule (64x64 and up); outside it the frame paints the pointer, the
+reason is said once, and `cursorerr=` stays zero because nothing was refused.  The stats
+line gained `cursorbuf=`: the number of times the plane's buffer was replaced, so a run
+says whether right-sizing holds still.  A replaced buffer is hidden before it is
+destroyed (D125's rule, one plane down).  Evidence is 609 unit tests and the recording
+scanout D111 built; the card's own answer is the next hardware run, `cursor=plane` on a
+scale-2 output with `cursorbuf=` flat.
 
 ### Phase 6 — `coppice` v1: daily driver (12-17 weeks)
 

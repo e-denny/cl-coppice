@@ -382,6 +382,12 @@ explicitly authorized step (it maps a window on the user's desktop).
       from a client's shm image or the built-in arrow, positioned with the hotspot
       subtracted before scaling, hidden with `FB_ID` 0, and a pointer motion that costs a
       plane commit instead of a frame (`cursor=plane` in the frame log)
+- [x] a pointer at any scale on the plane, in the smallest picture the plane takes (5h,
+      D127): the image is pre-scaled into a 64x64/128x128/256x256 picture (D110's ladder)
+      so the commit stays 1:1, a 16x16 arrow stops being committed as 256x256, a
+      buffer-scale-2 or scale-2-output pointer reaches the plane instead of the frame
+      (which was D112's deliberate gap), and a GPU pointer image outside the plane's rule
+      is painted with a reason said once and `cursorbuf=` counting buffer replacements
 - [ ] overlay planes: the third kind is listed and typed, and nothing assigns one yet, so
       a fullscreen client still goes through the compositor's frame (direct scanout below
       is the other half of that question)

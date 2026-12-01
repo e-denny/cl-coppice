@@ -3170,12 +3170,14 @@ scene's cursor.  No toplevel, because a cursor image is not a window."
 
 (defclass recording-cursor-scanout (drm:drm-scanout)
   ((plane-calls :initform '() :accessor cursor-plane-calls)
-   (commit-error :initarg :commit-error :initform nil :accessor cursor-commit-error))
+   (commit-error :initarg :commit-error :initform nil :accessor cursor-commit-error)
+   (picture :initform nil :accessor cursor-plane-picture))
   (:documentation
-   "A scanout with a cursor plane whose five plane calls are recorded instead of made.
+   "A scanout with a cursor plane whose six plane calls are recorded instead of made.
 
 COMMIT-ERROR makes the next commit refuse the way a card with a rule this framework
-does not know refuses: EINVAL, and nothing named."))
+does not know refuses: EINVAL, and nothing named.  PICTURE is the buffer size the
+pointer has been given, the way a real scanout remembers its dumb buffer (D127)."))
 
 (defmethod drm:drm-scanout-upload-cursor-rows ((scanout recording-cursor-scanout)
                                                pointer stride width height)
@@ -3195,17 +3197,28 @@ does not know refuses: EINVAL, and nothing named."))
   (incf (drm:drm-scanout-cursor-uploads scanout))
   t)
 
+(defmethod drm:drm-scanout-ensure-cursor-picture ((scanout recording-cursor-scanout)
+                                                  width height)
+  (unless (equal (list width height) (cursor-plane-picture scanout))
+    (push (list :picture width height) (cursor-plane-calls scanout))
+    (setf (cursor-plane-picture scanout) (list width height))
+    (incf (drm:drm-scanout-cursor-buffer-changes scanout)))
+  t)
+
 (defmethod drm:drm-scanout-commit-cursor ((scanout recording-cursor-scanout)
                                           x y width height)
   (push (list :commit x y width height) (cursor-plane-calls scanout))
   (when (cursor-commit-error scanout)
     (error 'drm:drm-error :operation :mode-atomic-commit
                           :errno 22 :path "fake"))
-  ;; The real method shows the buffer whole, so it answers NIL unless the pointer's
-  ;; device size is the picture's (D112).  A fake that always said yes would assert
-  ;; nothing about the rule.
-  (unless (and (= width (drm:drm-scanout-cursor-written-width scanout))
-               (= height (drm:drm-scanout-cursor-written-height scanout)))
+  ;; The real method shows the buffer whole, so it answers NIL unless the picture the
+  ;; caller names is the buffer's.  The fake cannot ask its own dim dumb buffer, so it
+  ;; asks what it was given: a commit for a picture nothing was made for, or a picture
+  ;; below the plane's floor, is the shape the card refuses (D110, D127).
+  (unless (and (drm:drm-scanout-cursor-written-width scanout)
+               (equal (list width height) (cursor-plane-picture scanout))
+               (>= width drm:+cursor-picture-floor+)
+               (>= height drm:+cursor-picture-floor+))
     (return-from drm:drm-scanout-commit-cursor nil))
   (incf (drm:drm-scanout-cursor-moves scanout))
   (setf (drm:drm-scanout-cursor-shown-p scanout) t)
@@ -3277,8 +3290,12 @@ it was opened -- a fake teardown would be a test that never closes a card."
   ;; The path D83 wrote and never ran: the scene's own arrow is octets, so it is
   ;; uploaded and the plane is placed where the hotspot says -- not at the pointer's
   ;; corner, which is the difference a person sees as a pointer that does not point.
+  ;; The picture is the *smallest whole one this plane takes* (D127): the 16x16 arrow
+  ;; sits in a 64x64 transparent picture, so the plane shows a legal size and the
+  ;; pointer appears at its own.
   (with-vt-frames (output compositor :width 200 :height 150)
     (with-cursor-plane (output scanout)
+      (setf (drm:drm-scanout-cursor-picture-max scanout) 256)
       (let* ((scene (headless:compositor-scene compositor))
              (node (cf.scene:scene-cursor scene)))
         (cf:inject-pointer-motion compositor 50 40)
@@ -3302,6 +3319,9 @@ it was opened -- a fake teardown would be a test that never closes a card."
               (declare (ignore kind))
               (ok (= 50 x) "which starts at the pointer, since the arrow's hotspot is 0,0")
               (ok (= 40 y) "vertically too")
+              (ok (and (= 64 width) (= 64 height))
+                  (format nil "as the smallest whole picture the plane takes, ~Dx~D -- ~
+not the 256x256 maximum nor the 16x16 image (D127)" width height))
               (ok (= 1 (count-cursor-plane-calls scanout :commit))
                   "one commit: the plane is moved, not restated")
               (ok (= 1 (count-cursor-plane-calls scanout :upload))
@@ -3389,11 +3409,17 @@ it was opened -- a fake teardown would be a test that never closes a card."
 (deftest a-dma-buf-pointer-is-named-to-the-plane-and-not-copied
   ;; D99's gap: the :PLANE path for a client's pointer had never been executed.  What
   ;; it must show is what that decision was about -- no upload, the client's framebuffer
-  ;; id, and both rectangles the image's own size when there is no scale to apply.
+  ;; id, and both rectangles the size the pointer appears at.
+  ;;
+  ;; The image is 64x64 because that is the smallest picture this plane takes (D110): a
+  ;; dma-buf picture is not ours to pad, so a GPU pointer smaller than the floor has
+  ;; nowhere legal to go and the frame paints it (the last case below).
   (with-vt-frames (output compositor :width 200 :height 150)
     (with-cursor-plane (output scanout)
+      (setf (drm:drm-scanout-cursor-picture-max scanout) 256)
       (let* ((device (vt:vt-output-device output))
-             (buffer (dmabuf-buffer 24 24 :fourcc #x34325241 :modifier 0)))
+             (scene (headless:compositor-scene compositor))
+             (buffer (dmabuf-buffer 64 64 :fourcc #x34325241 :modifier 0)))
         (cursor-image-surface compositor buffer :scale 1 :hotspot-x 3 :hotspot-y 4)
         (cf:inject-pointer-motion compositor 50 40)
         (reset-cursor-plane-calls scanout)
@@ -3406,27 +3432,48 @@ it was opened -- a fake teardown would be a test that never closes a card."
           (when commit
             (destructuring-bind (kind framebuffer x y width height src-width src-height)
                 commit
-              (declare (ignore kind width height))
+              (declare (ignore kind))
               (ok (plusp framebuffer) "with an id the card assigned")
               (ok (= 47 x) "positioned at the pointer less the hotspot (50 - 3)")
               (ok (= 36 y) "and vertically (40 - 4)")
-              (ok (and (= 24 src-width) (= 24 src-height))
-                  "sampled at the image's own 24x24: the plane is given no crop")))
+              (ok (and (= 64 src-width) (= 64 src-height))
+                  "sampled at the image's own 64x64: the plane is given no crop")
+              (ok (and (= 64 width) (= 64 height))
+                  "and shown at that size, one buffer pixel to one device pixel")))
           (vt::vt-output-sync-cursor output compositor)
           (ok (= 1 (length (find-calls device :import-dmabuf)))
               (format nil "the descriptor was imported once, not once a frame: ~S"
                       (find-calls device :import-dmabuf))))
         ;; A client whose cursor is buffer-scale 2 sends an image twice the size it
-        ;; should appear at.  The plane shows a picture whole (D112), so this pointer is
-        ;; painted -- and the run says why, once.
+        ;; should appear at: 128x128 appearing at 64x64.  The plane scales, and D110
+        ;; measured exactly that shape accepted, so the pointer stays on the plane
+        ;; instead of being painted (D127).
         (reset-cursor-plane-calls scanout)
-        (setf (srv:surface-buffer-scale
-               (cf.scene:scene-cursor-surface (headless:compositor-scene compositor))) 2)
+        (cursor-image-surface compositor (dmabuf-buffer 128 128 :fourcc #x34325241)
+                              :scale 2 :hotspot-x 3 :hotspot-y 4)
+        (ok (eq :plane (vt::vt-output-sync-cursor output compositor))
+            "a buffer-scale 2 pointer is scaled by the plane, which D110 measured it doing")
+        (let ((commit (cursor-plane-call scanout :commit-framebuffer)))
+          (ok (not (null commit)) "and it is the client's framebuffer that is shown")
+          (when commit
+            (destructuring-bind (kind framebuffer x y width height src-width src-height)
+                commit
+              (declare (ignore kind framebuffer x y))
+              (ok (= 64 width) "at the 64x64 it should appear at")
+              (ok (= 128 src-width) "sampled from its own 128x128")
+              (ok (= 128 src-height) "in both axes"))))
+        ;; A GPU pointer image below the plane's floor: the picture is not ours to pad
+        ;; and the plane refuses a picture that small (D110), so the frame paints the
+        ;; pointer -- and the run says why, once, without counting a refusal that never
+        ;; happened.
+        (reset-cursor-plane-calls scanout)
+        (cursor-image-surface compositor (dmabuf-buffer 24 24) :scale 1
+                              :hotspot-x 0 :hotspot-y 0)
         (ok (eq :scene (vt::vt-output-sync-cursor output compositor))
-            "a buffer-scale 2 pointer is painted rather than shown at half size")
+            "a 24x24 GPU pointer is painted: the plane takes 64x64 and up")
         (ok (null (cursor-plane-call scanout :commit-framebuffer))
             "and no rectangle was committed for it")
-        (ok (vt::vt-output-cursor-scaled-p output) "the reason is recorded once")
+        (ok (vt::vt-output-cursor-explained-p output) "the reason is recorded once")
         (ok (zerop (vt::vt-output-cursor-errors output))
             "and it is not counted as a refusal: nothing was refused")))))
 
@@ -3453,3 +3500,96 @@ it was opened -- a fake teardown would be a test that never closes a card."
     (drm:drm-note-cursor-image scanout 16 16)
     (ok (= 2 (drm:drm-scanout-cursor-clears scanout))
         "the same image again is not another clear: nothing was left uncovered")))
+
+(deftest the-picture-a-pointer-is-put-in-is-the-smallest-one-the-plane-takes
+  ;; D110 measured the rule -- 64x64 accepted, 32x32 and 16x16 refused -- and D127 turns
+  ;; it into a ladder: a pointer is padded into 64, 128 or 256, whichever is the first
+  ;; that holds the size it appears at.  Those three are the sizes that were measured;
+  ;; a driver that accepts something in between is a measurement nobody has made.
+  (let ((scanout (make-instance 'recording-cursor-scanout
+                                :device nil :crtc-id 0 :connector nil :mode nil
+                                :buffers (vector))))
+    (setf (drm:drm-scanout-cursor-picture-max scanout) 256)
+    (ok (= 64 (drm:drm-cursor-picture-size scanout 16 16)) "a 16x16 arrow needs 64x64")
+    (ok (= 64 (drm:drm-cursor-picture-size scanout 64 64)) "a 64x64 image is exactly it")
+    (ok (= 128 (drm:drm-cursor-picture-size scanout 65 65)) "one pixel more needs 128x128")
+    (ok (= 128 (drm:drm-cursor-picture-size scanout 100 30))
+        "and the square holds both axes, since squares are what was measured")
+    (ok (= 256 (drm:drm-cursor-picture-size scanout 256 256)) "the plane's own maximum")
+    (ok (null (drm:drm-cursor-picture-size scanout 257 64))
+        "an image larger than the largest picture has none, so it is painted"))
+  (let ((scanout (make-instance 'recording-cursor-scanout
+                                :device nil :crtc-id 0 :connector nil :mode nil
+                                :buffers (vector))))
+    (setf (drm:drm-scanout-cursor-picture-max scanout) 64)
+    (ok (= 64 (drm:drm-cursor-picture-size scanout 64 64))
+        "on a plane whose maximum is the floor, that is the only picture")
+    (ok (null (drm:drm-cursor-picture-size scanout 100 100))
+        "and a pointer needing more has nowhere to go")))
+
+(deftest a-pointer-that-has-to-be-scaled-is-scaled-into-its-picture
+  ;; D112's other half: a pointer whose device size is not its image's size used to be
+  ;; painted, because the plane shows a picture whole.  Now the image is scaled into the
+  ;; picture, so the commit stays one buffer pixel to one device pixel and the plane
+  ;; keeps the pointer (D127).
+  (with-vt-frames (output compositor :width 200 :height 150)
+    (with-cursor-plane (output scanout)
+      (setf (drm:drm-scanout-cursor-picture-max scanout) 256)
+      (let ((buffer (make-client-buffer 24 24 #xFF3366CC)))
+        ;; A client's cursor at buffer scale 2: 24x24 pixels that mean 12x12 layout
+        ;; pixels, so at an output scale of 1 it appears 12x12.
+        (cursor-image-surface compositor buffer :scale 2 :hotspot-x 2 :hotspot-y 3)
+        (cf:inject-pointer-motion compositor 50 40)
+        (reset-cursor-plane-calls scanout)
+        (ok (eq :plane (vt::vt-output-sync-cursor output compositor))
+            "a buffer-scale 2 pointer reaches the plane instead of being painted")
+        (let ((upload (cursor-plane-call scanout :upload)))
+          (ok (not (null upload)) "its pixels were scaled and copied, not copied straight")
+          (when upload
+            (destructuring-bind (kind width height) upload
+              (declare (ignore kind))
+              (ok (and (= 12 width) (= 12 height))
+                  (format nil "at the 12x12 it should appear at, not the image's 24x24 (~Dx~D)"
+                          width height))))
+          (ok (null (cursor-plane-call scanout :upload-rows))
+              "the direct row copy is not the path a scaled pointer takes"))
+        (let ((commit (cursor-plane-call scanout :commit)))
+          (ok (not (null commit)) "and the plane was given a rectangle")
+          (when commit
+            (destructuring-bind (kind x y width height) commit
+              (declare (ignore kind))
+              (ok (and (= 48 x) (= 37 y))
+                  "placed at the pointer less the hotspot (50-2, 40-3)")
+              (ok (and (= 64 width) (= 64 height))
+                  (format nil "in the smallest picture the plane takes, ~Dx~D"
+                          width height)))))
+        (ok (equal '(64 64) (cursor-plane-picture scanout))
+            "and the picture it was written into is the 64x64 buffer")
+        (ok (= 1 (drm:drm-scanout-cursor-buffer-changes scanout))
+            "one buffer, made for the arrow the motion before this call left there")
+        (ok (drm:drm-scanout-cursor-shown-p scanout) "the plane is showing it")
+        (ok (not (vt::vt-output-cursor-explained-p output))
+            "nothing was explained away: this pointer is on the plane")))))
+
+(deftest a-pointer-buffer-is-replaced-only-when-its-picture-changes
+  ;; Right-sizing a pointer is a saving only if it does not churn: a 64x64 picture is
+  ;; made once for every theme cursor at scale 1, and remade only when a pointer needs a
+  ;; bigger one.
+  (let ((scanout (make-instance 'recording-cursor-scanout
+                                :device nil :crtc-id 0 :connector nil :mode nil
+                                :buffers (vector))))
+    (setf (drm:drm-scanout-cursor-picture-max scanout) 256)
+    (ok (drm:drm-scanout-ensure-cursor-picture scanout 64 64)
+        "the first pointer makes its picture")
+    (ok (= 1 (drm:drm-scanout-cursor-buffer-changes scanout))
+        "and the replacement is counted")
+    (drm:drm-scanout-ensure-cursor-picture scanout 64 64)
+    (ok (= 1 (drm:drm-scanout-cursor-buffer-changes scanout))
+        "a second pointer the same size replaces nothing")
+    (drm:drm-scanout-ensure-cursor-picture scanout 128 128)
+    (ok (= 2 (drm:drm-scanout-cursor-buffer-changes scanout))
+        "a bigger picture replaces the buffer once")
+    (ok (equal '((:picture 64 64) (:picture 128 128))
+               (remove-if-not (lambda (call) (eq (cursor-plane-call-kind call) :picture))
+                              (reverse (cursor-plane-calls scanout))))
+        "and the run can read both pictures out of the log")))
