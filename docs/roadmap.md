@@ -415,9 +415,12 @@ explicitly authorized step (it maps a window on the user's desktop).
 - [x] a repair copy capped at a megapixel (5m, D132): the pixels come out of a
       write-combined scanout mapping, so a full-screen repair measured ~300 ms of a cycle
       where painting it costs ~16 ms; above the ceiling the frame paints the debt
-- [ ] per-buffer accumulated damage instead of a two-frame history: an empty pointer-only
-      frame still evicts the other buffer, so a drag keeps owing `req=full` and pays a full
-      paint per resize step -- the cause D132 capped the cost of
+- [x] per-buffer accumulated damage instead of a two-frame history (5n, D133): a frame that
+      paints nothing does not flip, the front buffer does not move, and the other buffer
+      falls three frames behind while having missed one band -- `req=full` on 5 of the
+      seventh walk's 6 `chg=empty` full repaints, at buffer ages 3, 4, 5, 3 and 105; each
+      buffer now owes the union of the changes since it was last drawn, an empty frame
+      adds nothing, and a band is owed as a band and copied
 - [ ] a dma-buf pointer through that path too: the legacy ioctl takes a handle, and what it
       does with a tiled one is a measurement, not a guess -- today a GPU pointer image is
       still committed the blocking way

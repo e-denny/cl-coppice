@@ -848,8 +848,22 @@ D130's `hotmax=`, which was added to rule the poll *out*.
 `draw=0.0ms cpy=8294400`: a full-screen repair copy, and a scanout buffer's mapping is
 write-combined, so 33 MB of uncached reads costs ~300 ms where painting the same pixels
 costs ~16 ms.  A debt above a megapixel is now painted instead of copied; below it D74's
-copy is unchanged.  The *cause* of the big debts -- an empty pointer-only frame still
-advancing the two-frame damage history -- is recorded as the next slice.
+copy is unchanged.  The *cause* of the big debts is 5n.
+
+**5n** replaced the two-frame damage history with a debt per buffer (D133).  D132 left the
+cause visible and mis-named it: the log's full repaints did not come from frames that
+changed everything but from frames that presented nothing.  A frame that paints nothing
+does not flip, and a flip is what moves the front buffer, so the same buffer is drawn again
+and the other one falls *three* frames behind even though it missed one band -- five of the
+six `chg=empty req=full` frames in the seventh walk belong to buffers aged 3, 4, 5, 3 and
+105.  A buffer now owes the union of the changes of every frame after the one its pixels
+were brought up to date with; an empty frame adds nothing, a wholesale change marks the
+others unknown, and nothing is evicted, so there is no depth to outrun and the question no
+longer needs a frame number.  Both backends carry the same arithmetic (the nested one had
+it twice); a frame now allocates no region, and a debt that is a band is answered as a band
+and repaired by D74's copy.  What is *not* fixed is the alternation itself: the front
+buffer still does not move on a frame that presents nothing, which is now harmless but is
+why the buffer can be drawn twice in a row.
 
 ### Phase 6 — `coppice` v1: daily driver (12-17 weeks)
 

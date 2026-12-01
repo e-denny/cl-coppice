@@ -470,65 +470,80 @@ culling bug shows up here as a difference, not as a story about performance."
 (defun make-test-backend (&key (width 100) (height 80))
   "A nested backend with no display, for the damage arithmetic alone.
 
-SLOT-REPAINT-REGION and RECORD-FRAME-DAMAGE read only the slots and the history, so
-the arithmetic can be checked without a parent, a socket or a frame."
+SLOT-REPAINT-REGION and RECORD-FRAME-DAMAGE read only the slots, so the arithmetic can
+be checked without a parent, a socket or a frame."
   (make-instance 'cf.backend.nested::nested-backend
                  :display nil :compositor nil :width width :height height))
+
+(defun make-test-slot (backend frame)
+  "A slot BACKEND knows about, whose pixels were brought up to FRAME."
+  (let ((slot (cf.backend.nested::make-buffer-slot :frame frame)))
+    (push slot (cf.backend.nested::nested-buffers backend))
+    slot))
 
 (deftest a-buffer-nobody-has-seen-is-painted-whole
   (let ((backend (make-test-backend))
         (slot (cf.backend.nested::make-buffer-slot)))
-    (ok (eq :full (cf.backend.nested::slot-repaint-region backend slot 1))
+    (ok (eq :full (cf.backend.nested::slot-repaint-region slot))
         "a buffer the parent has never seen has nothing to trust")))
 
-(deftest a-buffer-repaints-the-frames-it-missed
+(deftest a-buffer-owes-the-frames-it-missed
   ;; Two slots alternate: a slot drawn at frame 1 is used again at frame 3, so it
-  ;; missed frame 2 -- and only frame 2's damage has to be painted into it.
+  ;; missed frame 2 -- and owes only frame 2's damage.
   (let* ((backend (make-test-backend))
-         (a (cf.backend.nested::make-buffer-slot :repaint (render:make-region)))
-         (b (cf.backend.nested::make-buffer-slot :repaint (render:make-region)))
+         (a (make-test-slot backend 1))
+         (b (make-test-slot backend 2))
          (damage (render:make-region)))
-    (setf (cf.backend.nested::buffer-slot-frame a) 1)
-    (setf (cf.backend.nested::buffer-slot-frame b) 2)
+    (declare (ignore b))
     (render:region-add damage 10 10 5 5)
     (cf.backend.nested::record-frame-damage backend 2 damage)
-    (let ((region (cf.backend.nested::slot-repaint-region backend a 3)))
+    (let ((region (cf.backend.nested::slot-repaint-region a)))
       (ok (not (eq :full region)) "an age-2 buffer is repainted, not painted whole")
       (ok (equal '(10 10 5 5) (render:region-bounds region))
           (format nil "and the region is the damage of the frame it missed: ~S"
                   (render:region-bounds region))))
-    (ok (eq :full (cf.backend.nested::slot-repaint-region backend a 4))
-        "a buffer three frames old is painted whole")))
+    (ok (null (render:region-bounds (cf.backend.nested::slot-repaint-region a)))
+        "and answering it clears the debt")))
+
+(deftest an-empty-frame-adds-nothing-to-a-slot-debt
+  ;; A frame that painted nothing still took a frame number; under a two-frame history it
+  ;; also evicted an entry, so a slot that missed a real change was repainted whole (D133).
+  (let* ((backend (make-test-backend))
+         (a (make-test-slot backend 1))
+         (damage (render:make-region))
+         (empty (render:make-region)))
+    (render:region-add damage 20 20 5 5)
+    (cf.backend.nested::record-frame-damage backend 2 damage)
+    (loop for frame from 3 to 9
+          do (cf.backend.nested::record-frame-damage backend frame empty))
+    (let ((region (cf.backend.nested::slot-repaint-region a)))
+      (ok (not (eq :full region)) "seven empty frames do not make a slot whole")
+      (ok (equal '(20 20 5 5) (render:region-bounds region))
+          "and the damage it missed is still owed"))))
 
 (deftest a-frame-that-painted-everything-makes-the-next-slot-whole
-  ;; A resize paints everything; the slot that missed it cannot be told that only
-  ;; part of its contents is stale, so it is repainted whole.
+  ;; A resize paints everything; a slot that missed it cannot be told that only part of
+  ;; its contents is stale, so it is repainted whole.
   (let* ((backend (make-test-backend))
-         (a (cf.backend.nested::make-buffer-slot :repaint (render:make-region))))
-    (setf (cf.backend.nested::buffer-slot-frame a) 1)
+         (a (make-test-slot backend 1)))
     (cf.backend.nested::record-frame-damage backend 2 nil)   ; :full, recorded as NIL
-    (ok (eq :full (cf.backend.nested::slot-repaint-region backend a 3))
-        "a missed full frame makes the buffer whole")))
+    (ok (eq :full (cf.backend.nested::slot-repaint-region a))
+        "a missed full frame makes the buffer whole")
+    (ok (null (render:region-bounds (cf.backend.nested::slot-repaint-region a)))
+        "and answering it restarts the debt empty")))
 
-(deftest a-frame-nobody-recorded-makes-the-next-slot-whole
+(deftest a-slot-drawn-in-a-frame-owes-nothing-from-it
   (let* ((backend (make-test-backend))
-         (a (cf.backend.nested::make-buffer-slot :repaint (render:make-region))))
-    (setf (cf.backend.nested::buffer-slot-frame a) 1)
-    (ok (eq :full (cf.backend.nested::slot-repaint-region backend a 3))
-        "an age-2 buffer whose missing frame has no entry is painted whole")))
-
-(deftest the-history-keeps-two-frames-and-no-more
-  (let ((backend (make-test-backend))
-        (damage (render:make-region)))
-    (render:region-add damage 0 0 100 80)
-    (dotimes (frame 5)
-      (cf.backend.nested::record-frame-damage backend (1+ frame) damage))
-    (ok (= 2 (length (cf.backend.nested::nested-damage-history backend)))
-        "five frames in, the history holds the last two")
-    (ok (equal '(5 4) (mapcar #'car (cf.backend.nested::nested-damage-history backend)))
-        "newest first")
-    (ok (= 2 (length (cf.backend.nested::nested-history-regions backend)))
-        "and it reuses two regions rather than allocating one per frame")))
+         (a (make-test-slot backend 3))
+         (b (make-test-slot backend 2))
+         (damage (render:make-region)))
+    (render:region-add damage 3 3 3 3)
+    (cf.backend.nested::record-frame-damage backend 3 damage)
+    (ok (null (render:region-bounds (cf.backend.nested::slot-repaint-region a)))
+        "a change in the frame the slot holds is not a change it missed")
+    (ok (equal '(3 3 3 3)
+               (render:region-bounds (cf.backend.nested::slot-repaint-region b)))
+        "while the slot that missed it owes it")))
 
 (deftest scene-render-draws-the-whole-target
   "The convenience entry point: no damage argument means \"draw what is there\".

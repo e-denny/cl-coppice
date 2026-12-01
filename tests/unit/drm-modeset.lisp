@@ -1123,55 +1123,116 @@ always pads, so a target built from width x 4 would shear (D58)."))
   "A VT output with nothing behind it: the history functions read only its slots."
   (make-instance 'vt:vt-output :session nil :path "nowhere"))
 
+(defun make-damage-buffer (output name frame)
+  "NAME, known to OUTPUT as a buffer whose pixels were brought up to FRAME."
+  (setf (gethash name (vt::vt-output-buffer-frames output)) frame)
+  name)
+
 (deftest a-screen-nobody-has-painted-is-painted-whole
   (let ((output (make-damage-output)))
-    (ok (eq :full (vt:vt-buffer-repaint-region output 'buffer-a 1))
+    (ok (eq :full (vt:vt-buffer-repaint-region output 'buffer-a))
         "a buffer the card has never been given has nothing to trust")))
 
-(deftest a-buffer-repaints-the-frames-it-missed
+(deftest a-buffer-owes-the-frames-it-missed
   ;; Two buffers alternate, so a buffer drawn at frame 1 is used again at frame 3 and
-  ;; missed exactly frame 2 -- and only frame 2's change has to be painted into it.
+  ;; missed exactly frame 2: it owes that frame's change, and no more.
   (let* ((output (make-damage-output))
          (damage (render:make-region)))
     (render:region-add damage 10 10 5 5)
-    (setf (gethash 'buffer-a (vt::vt-output-buffer-frames output)) 1)
+    (make-damage-buffer output 'buffer-a 1)
     (vt:record-vt-frame-damage output 2 damage)
-    (let ((region (vt:vt-buffer-repaint-region output 'buffer-a 3)))
+    (let ((region (vt:vt-buffer-repaint-region output 'buffer-a)))
       (ok (not (eq :full region)) "an age-2 buffer is repainted, not painted whole")
       (ok (equal '(10 10 5 5) (render:region-bounds region))
           (format nil "and the region is the change of the frame it missed: ~S"
                   (render:region-bounds region))))
-    (ok (eq :full (vt:vt-buffer-repaint-region output 'buffer-a 4))
-        "a buffer three frames old is painted whole")))
+    (ok (null (render:region-bounds
+               (vt:vt-buffer-repaint-region output 'buffer-a)))
+        "and answering it clears the debt: the frame that takes it paints it")))
+
+(deftest an-empty-frame-adds-nothing-to-a-debt
+  ;; The measurement this replaces (D133): a frame that changed nothing -- a pointer the
+  ;; plane draws, say -- still took a frame number, and under a two-frame history it also
+  ;; evicted an entry, so the buffer that missed a real change three frames ago was
+  ;; painted whole.  With an accumulated debt an empty frame contributes nothing and
+  ;; forgets nothing.
+  (let* ((output (make-damage-output))
+         (change (render:make-region))
+         (empty (render:make-region)))
+    (render:region-add change 40 40 8 8)
+    (make-damage-buffer output 'buffer-a 1)
+    (vt:record-vt-frame-damage output 2 change)          ; the buffer misses this
+    (loop for frame from 3 to 8
+          do (vt:record-vt-frame-damage output frame empty))  ; five empty frames
+    (let ((region (vt:vt-buffer-repaint-region output 'buffer-a)))
+      (ok (not (eq :full region))
+          "five empty frames do not make a buffer whole")
+      (ok (equal '(40 40 8 8) (render:region-bounds region))
+          "and the change it missed is still owed, frame 2's rectangles"))))
+
+(deftest a-debt-is-the-union-of-every-frame-missed
+  (let* ((output (make-damage-output))
+         (first (render:make-region))
+         (second (render:make-region)))
+    (render:region-add first 0 0 10 10)
+    (render:region-add second 50 50 10 10)
+    (make-damage-buffer output 'buffer-a 1)
+    (vt:record-vt-frame-damage output 2 first)
+    (vt:record-vt-frame-damage output 3 second)
+    (vt:record-vt-frame-damage output 4 (render:make-region))
+    (ok (= 2 (length (render:region-rectangles
+                      (let ((region (vt:vt-buffer-repaint-region output 'buffer-a)))
+                        (if (eq :full region) nil region)))))
+        "the debt holds one rectangle per box that changed, however many frames ago")))
 
 (deftest a-frame-that-changed-everything-makes-the-next-buffer-whole
-  (let ((output (make-damage-output)))
-    (setf (gethash 'buffer-a (vt::vt-output-buffer-frames output)) 1)
-    (vt:record-vt-frame-damage output 2 nil)     ; :full, recorded as NIL
-    (ok (eq :full (vt:vt-buffer-repaint-region output 'buffer-a 3))
-        "a missed wholesale repaint makes the buffer whole")))
+  (let* ((output (make-damage-output))
+         (some-change (render:make-region)))
+    (render:region-add some-change 4 4 4 4)
+    (make-damage-buffer output 'buffer-a 1)
+    (vt:record-vt-frame-damage output 2 some-change)
+    (vt:record-vt-frame-damage output 3 nil)     ; :full, recorded as NIL
+    (ok (eq :full (vt:vt-buffer-repaint-region output 'buffer-a))
+        "a missed wholesale repaint makes the buffer whole")
+    (ok (null (render:region-bounds
+               (vt:vt-buffer-repaint-region output 'buffer-a)))
+        "and answering it restarts the debt empty, because the frame paints it")))
 
-(deftest a-frame-nobody-recorded-makes-the-next-buffer-whole
-  (let ((output (make-damage-output)))
-    (setf (gethash 'buffer-a (vt::vt-output-buffer-frames output)) 1)
-    (ok (eq :full (vt:vt-buffer-repaint-region output 'buffer-a 3))
-        "an age-2 buffer whose missing frame has no entry is painted whole")))
+(deftest a-buffer-drawn-in-a-frame-owes-nothing-from-it
+  ;; The preparer records the buffer's frame before the presenter records the change, so
+  ;; the frame that brought a buffer up to date is not one of the frames it missed.
+  (let* ((output (make-damage-output))
+         (change (render:make-region)))
+    (render:region-add change 7 7 7 7)
+    ;; Both buffers are known before frame 3 is recorded: a buffer the card has never
+    ;; been given is not one the frame is newer than, it is one to paint whole.
+    (make-damage-buffer output 'buffer-a 3)
+    (make-damage-buffer output 'buffer-b 2)
+    (vt:record-vt-frame-damage output 3 change)
+    (ok (equal '(7 7 7 7) (render:region-bounds
+                           (vt:vt-buffer-repaint-region output 'buffer-b)))
+        "the buffer that missed the frame owes its change")
+    (ok (null (render:region-bounds
+               (vt:vt-buffer-repaint-region output 'buffer-a)))
+        "and the buffer drawn in it owes nothing from it")))
 
-(deftest the-damage-history-keeps-two-frames-and-no-more
-  (let ((output (make-damage-output))
-        (damage (render:make-region)))
-    (render:region-add damage 0 0 100 80)
-    (dotimes (frame 5)
-      (vt:record-vt-frame-damage output (1+ frame) damage))
-    (ok (= 2 (length (vt:vt-output-damage-history output)))
-        "five frames in, the history holds the last two")
-    (ok (equal '(5 4) (mapcar #'car (vt:vt-output-damage-history output)))
-        "newest first")
-    (ok (= 2 (length (vt::vt-output-history-regions output)))
-        "and the pair of regions is reused, so recording a frame allocates nothing")
-    (ok (eq (nth (mod 5 2) (vt::vt-output-history-regions output))
-            (cdr (first (vt:vt-output-damage-history output))))
-        "frame 5 uses region (5 mod 2) of the pair, not a fresh one")))
+(deftest the-debt-reuses-two-regions-per-buffer
+  ;; A frame is answered once per buffer, and the region handed out is the one the debt
+  ;; was accumulated in: the answer alternates between the pair rather than allocating.
+  (let* ((output (make-damage-output))
+         (change (render:make-region)))
+    (render:region-add change 1 1 2 2)
+    (make-damage-buffer output 'buffer-a 1)
+    (vt:record-vt-frame-damage output 2 change)
+    (let ((first (vt:vt-buffer-repaint-region output 'buffer-a)))
+      (vt:record-vt-frame-damage output 3 change)
+      (let ((second (vt:vt-buffer-repaint-region output 'buffer-a)))
+        (ok (not (eq first second)) "two answers are two regions, not one reused")
+        (vt:record-vt-frame-damage output 4 change)
+        (ok (eq first (vt:vt-buffer-repaint-region output 'buffer-a))
+            "and the third answer is the first region again, so nothing is consed")
+        (ok (equal '(1 1 2 2) (render:region-bounds first))
+            "which holds this frame's accumulated change, not the last answer's")))))
 
 ;;; The frame, through the compositor's seam, into real memory.
 
@@ -1294,6 +1355,43 @@ descriptor back."
                                                   (drm:dumb-buffer-pixel buffer-b px py))))))
               "and the copied pixels are the pixels the other buffer held"))))))
 
+(deftest a-skipped-flip-does-not-make-the-other-buffer-whole
+  ;; The frame-log signature this replaces (D133, from /tmp/cursor-scale2h.log):
+  ;;
+  ;;   f=577 buf=0 ... chg=356,180,1612,1126 req=empty px=1815112 flip=ud=...
+  ;;   f=578 buf=1 ... chg=empty          req=full  px=full     flip=ud=...
+  ;;
+  ;; A frame that paints nothing does not flip, so the front buffer does not move and
+  ;; the *same* buffer is drawn again (577 after 576); the other buffer is then three
+  ;; frames from its last paint even though it missed one real change, and a two-frame
+  ;; history cannot say what that change was.  An accumulated debt can, and pays it by
+  ;; copying the band instead of painting 4K.
+  (with-vt-frames (output compositor :width 200 :height 150)
+    (cf:inject-pointer-motion compositor 20 20)
+    (cf:render-frame compositor)              ; 1: full, into A
+    (cf:render-frame compositor)              ; 2: B, the pointer band copied from A
+    (let ((before (drm:drm-scanout-frames (vt:vt-output-scanout output))))
+      (cf:render-frame compositor)            ; 3: A, nothing changed: no flip
+      (ok (null (vt::vt-output-current-required output))
+          "a frame with nothing to show owes nothing")
+      (let ((flips (drm:drm-scanout-frames (vt:vt-output-scanout output))))
+        (ok (= before flips) "and does not flip, so the front buffer stays")
+        (cf:inject-pointer-motion compositor 60 60)
+        (cf:render-frame compositor)          ; 4: A again, painting the new band
+        (let ((band (cf:output-damage-bounds compositor)))
+          (cf:render-frame compositor)        ; 5: B, three frames since it was drawn
+          (ok (not (eq :full (vt::vt-output-current-required output)))
+              "a buffer three frames old is not painted whole for that alone")
+          (let ((required (vt::vt-output-current-required output))
+                (copied (headless:compositor-frame-copy compositor)))
+            (ok (equal band required)
+                (format nil "it owes the one change it missed: ~S, not ~S" required band))
+            (ok (and copied (equal band (render:region-bounds copied)))
+                (format nil "and the band is copied from the other buffer: ~S"
+                        (and copied (render:region-bounds copied))))
+            (ok (null (cf:output-damage-bounds compositor))
+                "so the frame paints nothing at all")))))))
+
 (deftest a-frame-line-says-what-it-copied-instead-of-painting
   ;; A debt repaired by copying the other scanout buffer is work the frame did
   ;; without reading a client (D74), so the line names it apart from PX: a run of
@@ -1390,8 +1488,9 @@ descriptor back."
 
 (deftest a-frame-with-nothing-to-show-does-not-flip
   ;; A flip costs a vblank's wait and paints no pixels, so a frame whose damage is
-  ;; empty presents nothing -- but it is still a frame in the history, or the next
-  ;; buffer would be repainted whole for no reason (D50's arithmetic, D61's input).
+  ;; empty presents nothing -- but it is still a frame: it takes a number, and it adds
+  ;; nothing to any buffer's debt, which is exactly why a debt is accumulated rather
+  ;; than read out of a two-frame history (D50, D133).
   (with-vt-frames (output compositor :width 200 :height 150)
     (cf:render-frame compositor)
     (cf:render-frame compositor)
@@ -1400,7 +1499,7 @@ descriptor back."
       (ok (= flips (drm:drm-scanout-frames (vt:vt-output-scanout output)))
           "an unchanged frame is drawn, not flipped")
       (ok (= 3 (vt:vt-output-frame-sequence output))
-          "but it took a frame number, so the history knows it happened"))))
+          "but it took a frame number and forgot nothing"))))
 
 (deftest a-vt-switch-forgets-every-buffer
   (with-vt-frames (output compositor :width 200 :height 150)
@@ -1413,8 +1512,8 @@ descriptor back."
     (session:dispatch-session (vt:vt-output-session output))
     (ok (zerop (hash-table-count (vt::vt-output-buffer-frames output)))
         "a disable destroys the buffers, so nothing is claimed about them")
-    (ok (null (vt:vt-output-damage-history output))
-        "and the history goes with them")
+    (ok (zerop (hash-table-count (vt::vt-output-buffer-repaints output)))
+        "and so do the debts they owned")
     (session:dispatch-session (vt:vt-output-session output))
     (ok (zerop (vt:vt-output-frame-sequence output))
         "the sequence starts again with the new scanout")))
@@ -2913,8 +3012,8 @@ scene's cursor.  No toplevel, because a cursor image is not a window."
           "and the framebuffer over the client's memory is released")
       (ok (find :release-import (call-kinds device) :test #'eq)
           "with the import that made it")
-      (ok (null (vt:vt-output-damage-history output))
-          "and the frame history is forgotten: our buffers stopped describing the screen")
+      (ok (zerop (hash-table-count (vt::vt-output-buffer-repaints output)))
+          "and the debts are forgotten: our buffers stopped describing the screen")
       ;; Not one import per frame: the buffer is named once and flipped to until the
       ;; screen stops showing it.
       (vt:vt-output-present-frame output compositor)

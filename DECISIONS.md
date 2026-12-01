@@ -7904,3 +7904,90 @@ D61's mechanism and deserves its own tests.  Until then a resize step costs one 
 price that depends on the memory they come from.  The measurement that found this was
 `draw=0.0ms` next to a 352 ms cycle: a frame that drew nothing and took a third of a second
 is a frame that did something else, and the only other thing it does is copy.
+
+## D133 -- A buffer owes the frames it missed, because two frames are not the limit
+
+**Date:** 2026-12-01
+**Status:** changed and tested: **619 tests, 0 failed**; `tinywl-parity` passes (headless
+and nested, two real clients); `drm-gate` 55 checks; `gate.sh` 27 passed 2 skipped;
+`check-loads` and purity clean.  **Not measured on card1**: the change is a smaller paint,
+not a different one, and the run that would show it (`req=full` after a skipped flip) is
+the eighth walk, which needs a VT console.  What the seventh walk's log already says is
+below.
+**Slice:** the cause D132 capped the cost of -- phase 5's damage-accumulation item
+
+D132 left one known waste: a resize step cost a full repaint of 4K, ~16 ms, because the
+two-frame damage history had lost the change the other buffer needed.  The seventh walk
+(`/tmp/cursor-scale2h.log`, 811 frames, pixman, scale 2) has the shape of it, and it is not
+quite what D132 recorded.  Of 811 frames, 10 read `req=full`; six of those ten read
+`chg=empty`, and five of those six are a buffer more than two frames from its last paint --
+ages 105, 4, 5, 3 and 3 -- so the debt was not a frame that changed everything but a buffer
+that stayed away too long.  (The sixth is frame 2, the second buffer's first paint.)  Two
+of them, 578 and 582, are consecutive resize steps:
+
+    f=576 seq=576 buf=0 front=1->1 dmg=empty chg=empty req=empty flip=none
+    f=577 seq=577 buf=0 front=1->0 dmg=356,180,1612,1126 ... req=empty px=1815112
+    f=578 seq=578 buf=1 front=0->1 dmg=full  chg=empty req=full px=full
+
+    f=579 seq=579 buf=0 front=1->1 dmg=empty chg=empty req=empty flip=none
+    f=580 seq=580 buf=0 front=1->1 dmg=empty chg=empty req=empty flip=none
+    f=581 seq=581 buf=0 front=1->0 dmg=356,180,1630,1126 ... req=empty px=1835380
+    f=582 seq=582 buf=1 front=0->1 dmg=full  chg=empty req=full px=full
+
+**A frame that paints nothing does not flip, and a flip is what moves the front buffer**,
+so `DRM-SCANOUT-NEXT-BUFFER` hands back the *same* buffer for the empty frames and for the
+change that follows them (577, 581).  The other buffer is then three frames from its last
+paint while only one of those frames changed anything -- and between frames 474 and 577
+that buffer was not drawn at all, so at 578 it was 105 frames old and owed one band.  D61's
+history of the last two changes cannot answer a question about a frame three back, let
+alone a hundred.  A renderer with nothing to draw is not rare: it is what a pointer moving over
+the cursor plane and a client that has not committed looks like, so a drag produces them
+between resize steps.
+
+**What changed.**  The history is gone.  Each scanout buffer keeps a *debt*: the union of
+the changes of every frame after the one its pixels were brought up to date with.
+`RECORD-VT-FRAME-DAMAGE` adds a frame's change to every buffer the frame is newer than, an
+empty change adds nothing, and a wholesale change (`:FULL`, recorded as NIL) marks those
+buffers' pixels unknown.  `VT-BUFFER-REPAINT-REGION` answers that debt and resets it --
+answering is what makes the frame responsible for it -- so the answer no longer depends on
+a frame number at all: `NEXT-FRAME` is gone from the argument list, and the "more than two
+frames behind" and "the history does not cover it" branches are gone with it.
+
+The answer is a region the buffer owns: `VT-BUFFER-DEBT` holds two, `pending` (what is
+owed) and `answered` (what the last answer handed out, which the caller may still be
+drawing from), and an answer clears and swaps them.  A pair per buffer is allocated on
+first use and never per frame, which is the property D50 and D61 both insisted on.  The
+nested backend's arithmetic is the same arithmetic (`BUFFER-DEBT`, `SLOT-REPAINT-REGION`,
+`RECORD-FRAME-DAMAGE`), because leaving one backend on a two-frame history would make the
+same slice mean two things; its slots are made again on a resize, so the debts go with
+them.
+
+**Evidence.**  619 tests, 0 failed -- the three new ones are the arithmetic (`an empty
+frame adds nothing to a debt`, `a debt is the union of every frame missed`, `the debt
+reuses two regions per buffer`) and one is the log above replayed through a real
+compositor: `a-skipped-flip-does-not-make-the-other-buffer-whole` renders two frames, then
+a frame with nothing to show (which does not flip), then a change into the same buffer, and
+asserts that the next frame -- three frames since it was drawn -- answers the band it
+missed and copies it rather than painting whole.  Under D61's arithmetic that frame
+answered `:full`; the test was written expecting the log, so it fails on the old code for
+the reason the log shows.
+
+**What this does not do.**  It does not make a debt cheap, only correct and as small as the
+changes: a buffer that missed a 4K repaint still owes 4K, and a debt above a megapixel is
+still painted rather than copied (D132).  It does not touch direction, which is still
+"paint into the buffer the display is not reading, and flip when the pixels changed"; a
+frame that presents nothing still leaves the front buffer where it was, so the *same*
+buffer can be drawn twice in a row -- which is now harmless, but the alternation is not
+repaired.  It gives no answer for a buffer that missed a frame whose change nobody
+recorded, because the debt is accumulated by the one presenter call per frame that is the
+only recorder: if a future backend prepared frames without presenting them, the debt would
+be silently short.  The nested half is covered by the parity gate and its unit tests, not
+by a card run, since the nested backend never touches a card.
+
+**The lesson.**  A history of the last *n* frames is a claim about how far apart a buffer's
+paints can be, and that claim is the thing that broke: not the depth, but the premise.
+Accumulating the debt removes the premise instead of widening the window, and the question
+"what did this buffer miss?" stops needing a frame number.  The second lesson is about
+where the bug was visible: two frames of log (`flip=none` then `req=full`) said more than
+the statistics line could, because the statistics line had already averaged the frame
+away.

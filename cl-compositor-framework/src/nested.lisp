@@ -52,13 +52,23 @@
   (buffer nil)                    ; wayland.client:client-buffer
   (target nil)                    ; pixman target over the buffer's pixels
   (free-p t)
-  ;; The frame this slot's pixels belong to, or NIL for a buffer the parent has
-  ;; never seen.  It is the whole of the buffer-age bookkeeping: two slots and a
-  ;; frame number are enough to know how old a buffer is (D50).
+  ;; The frame this slot's pixels were brought up to date with, or NIL for a buffer
+  ;; the parent has never seen (D50).
   (frame nil)
-  ;; The region this slot has to repaint before it can be presented again, reused
-  ;; per slot so a frame allocates nothing (D48).
-  (repaint nil))
+  ;; What this slot owes, accumulated frame by frame rather than derived from a
+  ;; two-frame history, and the region its last answer handed out (D133).
+  (debt nil))
+
+(defstruct (buffer-debt (:constructor make-buffer-debt))
+  "What one parent buffer owes (D133); the nested twin of VT-BUFFER-DEBT.
+
+PENDING is the union of the damage of the frames this slot missed, or FULL-P when a
+frame that painted everything is one of them.  ANSWERED is the region the last
+SLOT-REPAINT-REGION handed out, which the caller may still be drawing from: the two are
+swapped when the answer is given, so a frame allocates nothing."
+  (pending (render:make-region))
+  (answered (render:make-region))
+  (full-p nil))
 
 (defclass nested-backend ()
   ((display :initarg :display :reader nested-display)
@@ -78,12 +88,6 @@
    (pool :initform nil :accessor nested-pool)
    (buffers :initform nil :accessor nested-buffers)
    (current :initform nil :accessor nested-current)
-   ;; The damage the last two frames painted, newest first, as ((FRAME . REGION)
-   ;; ...).  With two buffers, a slot's contents are at most two frames old, so
-   ;; two entries are exactly what "what has this buffer missed?" needs (D50).
-   (damage-history :initform nil :accessor nested-damage-history)
-   ;; Two regions the history reuses, so recording a frame allocates nothing.
-   (history-regions :initform nil :accessor nested-history-regions)
    ;; The frame number every prepare consumes, whether or not the frame reaches
    ;; the parent: a frame that painted nothing still advances the sequence, or a
    ;; slot taken for it could never be told apart from the one before (D50).
@@ -293,7 +297,6 @@ times the output scale.  At scale 1 that is the same rectangle it always was."
                                                 :stride stride :format 0))
              (slot (make-buffer-slot
                     :buffer buffer
-                    :repaint (render:make-region)
                     :target (render:make-target-over-pointer
                              (wc:client-buffer-pointer buffer) width height
                              :stride stride))))
@@ -328,11 +331,10 @@ buffer in `nested-current' is ours again by the time this runs."
           (nested-height backend) height)
     (dolist (slot (nested-buffers backend))
       (ignore-errors (wc:destroy-client-buffer (buffer-slot-buffer slot))))
+    ;; The new buffers hold nothing anyone has seen, and their debts go with the
+    ;; old slots: a slot is made again by CREATE-BUFFERS (D50, D133).
     (setf (nested-buffers backend) nil
-          (nested-current backend) nil
-          ;; The new buffers hold nothing anyone has seen, and the old damage
-          ;; describes pixels that no longer exist (D50).
-          (nested-damage-history backend) nil)
+          (nested-current backend) nil)
     (when (nested-pool backend)
       (ignore-errors (wc:destroy-client-pool (nested-pool backend)))
       (setf (nested-pool backend) nil))
@@ -471,59 +473,65 @@ test's injection."
 ;;; Drawing and presenting
 ;;; ---------------------------------------------------------------------------
 
-(defun slot-repaint-region (backend slot next-frame)
-  "What SLOT's buffer has to repaint before frame NEXT-FRAME can be shown.
+(defun slot-debt (slot)
+  "SLOT's debt, made on first use."
+  (or (buffer-slot-debt slot)
+      (setf (buffer-slot-debt slot) (make-buffer-debt))))
 
-A buffer the parent has never seen is painted whole.  Otherwise the answer is the
-damage of every frame this slot missed -- and *unknown* damage counts as whole: a
-frame painted everything (a new buffer, a resize) is recorded as :full, so a slot
-that missed it must repaint everything too.  Two frames is the limit of the
-history, which is the limit of what two buffers can be apart (D50)."
-  (let ((last (buffer-slot-frame slot)))
-    (cond
-      ((null last) :full)
-      ((> (- next-frame last) 2) :full)
-      (t
-       (let* ((missed (- next-frame last 1))
-              (entries (remove-if (lambda (entry) (<= (car entry) last))
-                                  (nested-damage-history backend))))
-         (cond
-           ;; The history has to cover every frame between LAST and NEXT, or
-           ;; there is a frame whose damage nobody kept.
-           ((< (length entries) missed) :full)
-           ((some (lambda (entry) (null (cdr entry))) entries) :full)
-           (t
-            (let ((region (buffer-slot-repaint slot)))
-              (render:region-clear region)
-              (dolist (entry entries)
-                (render:region-union region region (cdr entry)))
-              region))))))))
+(defun slot-repaint-region (slot)
+  "What SLOT's buffer has to repaint before a frame can be shown from it.
+
+A buffer the parent has never seen is painted whole, and so is one whose pixels are
+unknown: a frame that painted everything (a new buffer, a resize) while this slot was not
+the one being drawn.
+
+Otherwise the answer is the union of the damage of every frame this slot missed,
+accumulated per slot as the frames are recorded -- so a frame that painted nothing adds
+nothing, and a debt never goes stale for being old (D133).  Answering resets the debt: the
+region returned is exactly what the frame now being prepared is responsible for.  It
+belongs to the backend and is reused for that slot, so a caller must draw before the next
+prepare."
+  (if (null (buffer-slot-frame slot))
+      :full
+      (let* ((debt (slot-debt slot))
+             (answered (buffer-debt-answered debt)))
+        (if (buffer-debt-full-p debt)
+            ;; The frame taking this answer repaints the slot whole, so the debt
+            ;; restarts empty -- in PENDING, which no caller is reading.
+            (progn (setf (buffer-debt-full-p debt) nil)
+                   (render:region-clear (buffer-debt-pending debt))
+                   :full)
+            (let ((pending (buffer-debt-pending debt)))
+              (render:region-clear answered)
+              (setf (buffer-debt-pending debt) answered
+                    (buffer-debt-answered debt) pending)
+              pending)))))
 
 (defun record-frame-damage (backend frame damage)
   "Remember what FRAME painted: DAMAGE (a region) or NIL for \"everything\".
 
-The history is the last two frames and no more: with two buffers, a slot can only
-be two frames behind, so anything older is a full repaint by definition.  The
-regions come from a fixed pair -- frame N uses region N mod 2, which is the entry
-that is about to fall off the end -- so recording a frame allocates nothing (D50)."
-  (let ((pool (or (nested-history-regions backend)
-                  (setf (nested-history-regions backend)
-                        (list (render:make-region) (render:make-region)))))
-        (entry nil))
-    (if (null damage)
-        (setf entry (cons frame nil))
-        (let ((region (nth (mod frame 2) pool)))
-          (render:region-copy region damage)
-          (setf entry (cons frame region))))
-    ;; Newest first, never more than two: frames arrive in order, so this is a
-    ;; push and a truncation, not a sort.  SUBSEQ would be out of bounds on a
-    ;; shorter list, which is exactly the first two frames.
-    (setf (nested-damage-history backend)
-          (let ((entries (cons entry (nested-damage-history backend))))
-            (if (cddr entries)
-                (list (first entries) (second entries))
-                entries)))
-    nil))
+Every slot the frame is newer than owes it: the union of its debt and DAMAGE, or "pixels
+unknown" when DAMAGE is NIL.  A slot drawn *in* FRAME owes nothing -- the paint that frame
+made brought its pixels up to date -- which is why PREPARE-NESTED-FRAME records the slot's
+frame number before PRESENT-NESTED-FRAME gets here.
+
+DAMAGE is what the frame painted against the frame before, and an empty frame adds
+nothing: that is the point of a debt accumulated per slot rather than a two-frame history,
+which an empty frame would evict an entry from (D133)."
+  (dolist (slot (nested-buffers backend))
+    (let ((held (buffer-slot-frame slot)))
+      (when (and held (< held frame))
+        (let ((debt (slot-debt slot)))
+          (cond
+            ((null damage)
+             (setf (buffer-debt-full-p debt) t))
+            ((or (buffer-debt-full-p debt)
+                 (render:region-empty-p damage)))
+            (t
+             (render:region-union (buffer-debt-pending debt)
+                                  (buffer-debt-pending debt)
+                                  damage)))))))
+  nil)
 
 (defun prepare-nested-frame (backend)
   "The target for this frame, and the least it must repaint; NIL when it cannot draw.
@@ -545,7 +553,7 @@ compositor merges with what changed since its last frame (D48, D50)."
           (nested-current backend) slot)
     (let ((next-frame (1+ (nested-sequence backend))))
       (prog1 (values (buffer-slot-target slot)
-                     (slot-repaint-region backend slot next-frame))
+                     (slot-repaint-region slot))
         (setf (nested-sequence backend) next-frame)
         ;; The frame this buffer will be, decided before it is drawn so that the
         ;; presenter's history and the next prepare agree about age.

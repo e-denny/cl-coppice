@@ -1329,13 +1329,12 @@ the compositor's (D58's DRM-SCANOUT-RENDER is what draws into the buffer).")
    #:+vt-repair-copy-ceiling+
    #:render-vt-output
    #:present-vt-output
-   ;; what each buffer may still be trusted to hold (D61)
+   ;; what each buffer may still be trusted to hold (D61, D133)
    #:vt-buffer-repaint-region
    #:record-vt-frame-damage
    #:forget-vt-frame-history
    #:vt-output-frame-sequence
    #:vt-output-current-frame
-   #:vt-output-damage-history
    ;; one line per frame, for a flicker read from the console (TINYWL_FRAME_LOG)
    #:vt-output-frame-log
    #:format-vt-frame-line

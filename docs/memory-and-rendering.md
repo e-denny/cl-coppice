@@ -405,8 +405,10 @@ it. The consequences worth knowing:
   the window in the parent flickers or stays half-drawn (D38).
 - **Damage is what the frame painted.** The presenter is given the frame's damage (a region
   in device pixels, or `:full`) and sends it to the parent as `wl_surface.damage` rectangles in
-  surface coordinates. A buffer the parent has not seen, or one older than two frames, is
-  damaged whole; anything else is the union of the frames it missed (D50).
+  surface coordinates. A slot the parent has not seen, or one whose pixels are unknown because a
+  frame painted everything while it was not being drawn, is damaged whole; anything else is the
+  union of the frames it missed, accumulated per slot so an empty frame adds nothing (D50,
+  D133).
 - **A frame with no pixels sends nothing.** The presenter is still called, so the slot is
   returned and the frame is recorded, but nothing is attached or committed: an unchanged buffer
   is already what the parent shows. Skipping that call entirely used to deadlock the session by

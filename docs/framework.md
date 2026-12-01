@@ -265,11 +265,13 @@ Four things are worth knowing about it.
 * **The frame hooks are the compositor seam, and each scanout buffer keeps its own damage.** The
   preparer answers a target over the buffer the next flip will show, at the driver's pitch (D58),
   and the least that buffer may still be trusted to keep: a buffer the card has never been given
-  is whole, and so is one more than two frames old, but a buffer drawn two frames ago owes only
-  the change of the frame it missed. The presenter flips and waits for the kernel's completion,
-  records the *compositor's* change for the other buffer (never the merged region -- that would
-  record a buffer's first paint as a screen-wide change and make every following frame full,
-  D61), and does not flip at all when nothing changed. Drawing and presenting stay separate, and
+  is whole, and so is one whose pixels are unknown because a wholesale change happened while it
+  was not being drawn; otherwise it owes the union of the changes of every frame since its
+  pixels were last brought up to date, accumulated frame by frame, so an empty frame adds
+  nothing and no debt goes stale for being old (D61, D133). The presenter flips and waits for
+  the kernel's completion, records the *compositor's* change for the other buffers (never the
+  merged region -- that would record a buffer's first paint as a screen-wide change and make
+  every following frame full, D61), and does not flip at all when nothing changed. Drawing and presenting stay separate, and
   one frame is one vblank.
 * **A resume is a gap between two clocks.** Nothing here is told that the machine slept:
   `PrepareForSleep` is D-Bus and there is no D-Bus client (as there is no udev, D62), and

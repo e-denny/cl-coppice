@@ -62,23 +62,21 @@
    ;; Monotonic seconds of the first logged frame: the log is read next to a person
    ;; watching a screen, and "it flashed just now" needs a timestamp to meet.
    (frame-log-start :initform nil :accessor vt-output-frame-log-start)
-   ;; Frames, and what each of the two buffers may still be trusted to hold.  With
-   ;; two buffers a buffer is at most two frames behind, so a buffer's age is the
-   ;; number of frames it missed and the history needs those and no more (D50, D61).
-   ;; SEQUENCE counts frames prepared, whether or not they reached the card -- a
-   ;; frame that painted nothing still happened, and the history has to be able to
-   ;; say so.  BUFFER-FRAMES is which frame's pixels each buffer holds, so "what did
-   ;; this buffer miss?" is a subtraction.  DAMAGE-HISTORY is the change of the last
-   ;; two frames, newest first; HISTORY-REGIONS is the pair it reuses, so recording
-   ;; a frame allocates nothing.
+   ;; Frames, and what each buffer may still be trusted to hold.  SEQUENCE counts
+   ;; frames prepared, whether or not they reached the card -- a frame that painted
+   ;; nothing still happened, and a buffer drawn in it is up to date even though
+   ;; nothing changed.  BUFFER-FRAMES is the frame each buffer's pixels were last
+   ;; brought up to date with, so "is this frame newer than that buffer?" is a
+   ;; comparison.  BUFFER-REPAINTS is what each buffer owes: the union of the changes
+   ;; of every frame after that one, accumulated frame by frame rather than derived
+   ;; from a shared two-frame history, so a frame that changed nothing adds nothing
+   ;; and an old frame is never forgotten (D61, D133).
    (sequence :initform 0 :accessor vt-output-frame-sequence)
    (current-frame :initform nil :accessor vt-output-current-frame)
    (buffer-frames :initform (make-hash-table :test #'eq)
                   :reader vt-output-buffer-frames)
    (buffer-repaints :initform (make-hash-table :test #'eq)
                     :reader vt-output-buffer-repaints)
-   (damage-history :initform nil :accessor vt-output-damage-history)
-   (history-regions :initform nil :accessor vt-output-history-regions)
    (width :initform 0 :accessor vt-output-width)
    (height :initform 0 :accessor vt-output-height)
    ;; The hooks, kept so CLOSE-VT-OUTPUT can remove the two it added.
@@ -386,8 +384,7 @@ has painted, which is :FULL and not a stale claim about pixels."
   (let ((scanout (vt-output-scanout output)))
     (when scanout
       (drm:drm-scanout-forget-cursor-screen scanout)))
-  (setf (vt-output-damage-history output) nil
-        (vt-output-frame-sequence output) 0
+  (setf (vt-output-frame-sequence output) 0
         (vt-output-current-frame output) nil
         (vt-output-current-buffer output) nil
         (vt-output-current-required output) nil
@@ -408,12 +405,10 @@ display never took.  The buffer history no longer describes the screen, so it is
 forgotten: the next frame paints whole and presents, which is the same answer a resume
 gets and for the same reason (D63).
 
-Only the two buffer tables and the two-frame change history go: the frame sequence and
-the current frame are this session's count of what it *prepared*, and a session that
-lost a frame did prepare it."
+Only the two buffer tables go: the frame sequence and the current frame are this
+session's count of what it *prepared*, and a session that lost a frame did prepare it."
   (clrhash (vt-output-buffer-frames output))
   (clrhash (vt-output-buffer-repaints output))
-  (setf (vt-output-damage-history output) nil)
   (values))
 
 (defun disable-vt-output (output)
@@ -732,54 +727,88 @@ before the mapping and the descriptor are: DISABLE-VT-OUTPUT does that, in that 
 ;;; What each buffer may still be trusted to hold
 ;;; ---------------------------------------------------------------------------
 ;;
-;; A frame is drawn into a buffer the display is not reading, so with two buffers a
-;; frame's pixels are either the last frame's or the one before last: a buffer is at
-;; most two frames behind, and "what did this buffer miss?" has an answer (D50).
+;; A frame is drawn into a buffer the display is not reading, so what a buffer holds is
+;; as old as the last frame drawn into it, and the frames in between are the ones it
+;; missed.  D61 assumed the gap was one: two buffers alternate by construction
+;; (DRM-SCANOUT-NEXT-BUFFER is the buffer the display is not reading, D65), so a buffer
+;; drawn at frame N is drawn again at N + 2, and a history of the last two changes covers
+;; everything it missed.
 ;;
-;; The arithmetic is the nested backend's; the *input* to it is the difference, and
-;; that difference is the whole of this slice.  What goes into the history is what
-;; changed on the screen -- what a frame painted relative to the frame before -- and
-;; never what a buffer had to repaint because it was whole.  Those look alike until
-;; a buffer's first paint: recording that frame as "everything changed" makes every
-;; buffer that missed it whole, which makes the next frame's paint whole, which is
-;; recorded as "everything changed" again.  A two-buffer scanout alternates buffers
-;; by construction (DRM-SCANOUT-NEXT-BUFFER is the buffer the display is not
-;; reading, D65), so that loop would never end and the whole output would be
+;; The assumption fails whenever a frame presents nothing.  A frame that paints nothing
+;; does not flip, a flip is what moves the front buffer, so the *same* buffer is drawn
+;; again and the other one falls three frames behind -- and on card1, after a stretch of
+;; frames that presented nothing, a buffer was 105 frames old and owed one band
+;; (/tmp/cursor-scale2h.log, frames 474-578; the run's four other `req=full' frames with
+;; nothing changed are buffers aged 4, 5, 3 and 3).  A two-frame history cannot say what a
+;; frame three back changed, so such a buffer was painted whole -- the ~16 ms repaint D132
+;; capped the cost of and nothing addressed the frequency of.
+;;
+;; So the debt is accumulated per buffer rather than derived from a shared history: a
+;; buffer owes the union of the changes of every frame after the one its pixels were
+;; brought up to date with, an empty frame contributes nothing, and a wholesale change
+;; (recorded as :FULL) makes every other buffer whole because all of its pixels were
+;; replaced.  Nothing is evicted, so there is no depth limit -- and no frame number is
+;; needed to ask the question, only to know whether a frame is newer than a buffer (D133).
+;;
+;; What goes into a debt is what changed on the screen -- what a frame painted relative
+;; to the frame before -- and never what a buffer had to repaint because it was whole.
+;; Those look alike until a buffer's first paint: recording that frame as "everything
+;; changed" makes every buffer that missed it whole, which makes the next frame's paint
+;; whole, which is recorded as "everything changed" again.  A two-buffer scanout
+;; alternates buffers by construction (DRM-SCANOUT-NEXT-BUFFER is the buffer the display
+;; is not reading, D65), so that loop would never end and the whole output would be
 ;; repainted every frame (D61).
 
-(defun vt-buffer-repaint-region (output buffer next-frame)
-  "What BUFFER has to repaint before frame NEXT-FRAME can be shown from it.
+(defstruct (vt-buffer-debt (:constructor make-vt-buffer-debt))
+  "What one scanout buffer owes (D133).
 
-A buffer the card has never been given is painted whole; so is one more than two
-frames behind, because the history keeps two entries and would otherwise have to
-invent the rest.  Otherwise the answer is the union of the change of every frame
-this buffer missed -- and a frame recorded as :FULL (a stacking change, the first
-frame) makes any buffer that missed it whole, because after a wholesale repaint
-that buffer's pixels are unknown rather than partly known.
+PENDING is the union of the changes of the frames this buffer missed, or FULL-P when a
+frame that changed everything is one of them.  ANSWERED is the region the last
+VT-BUFFER-REPAINT-REGION handed out, which the caller may still be drawing from: the two
+are swapped when the answer is given, so the answer is a region this buffer owns and a
+frame allocates nothing."
+  (pending (render:make-region))
+  (answered (render:make-region))
+  (full-p nil))
 
-The returned region belongs to OUTPUT and is reused for that buffer, so a caller
-must either merge it into its own region or draw before the next prepare."
-  (let ((last (gethash buffer (vt-output-buffer-frames output))))
-    (cond
-      ((null last) :full)
-      ((> (- next-frame last) 2) :full)
-      (t
-       (let* ((missed (- next-frame last 1))
-              (entries (remove-if (lambda (entry) (<= (car entry) last))
-                                  (vt-output-damage-history output))))
-         (cond
-           ;; The history has to cover every frame between LAST and NEXT, or there
-           ;; is a frame whose change nobody kept.
-           ((< (length entries) missed) :full)
-           ((some (lambda (entry) (null (cdr entry))) entries) :full)
-           (t
-            (let ((region (or (gethash buffer (vt-output-buffer-repaints output))
-                              (setf (gethash buffer (vt-output-buffer-repaints output))
-                                    (render:make-region)))))
-              (render:region-clear region)
-              (dolist (entry entries)
-                (render:region-union region region (cdr entry)))
-              region))))))))
+(defun vt-buffer-debt (output buffer)
+  "BUFFER's debt, made on first use."
+  (or (gethash buffer (vt-output-buffer-repaints output))
+      (setf (gethash buffer (vt-output-buffer-repaints output))
+            (make-vt-buffer-debt))))
+
+(defun vt-buffer-repaint-region (output buffer)
+  "What BUFFER has to repaint before a frame can be shown from it.
+
+A buffer the card has never been given is painted whole, and so is one whose pixels are
+unknown: a frame that changed everything (the first frame, a stacking change, a resume)
+while this buffer was not the one being drawn.
+
+Otherwise the answer is the union of the changes of every frame this buffer missed,
+accumulated per buffer as the frames are recorded -- so a frame that changed nothing adds
+nothing, and a debt never goes stale for being old (D133).  Answering resets the debt:
+the region returned is exactly what the frame now being prepared is responsible for,
+whether it paints it or repairs it by copying.
+
+The returned region belongs to OUTPUT and is reused for that buffer, so a caller must
+either merge it into its own region or draw before the next prepare."
+  (cond
+    ((null (gethash buffer (vt-output-buffer-frames output))) :full)
+    (t
+     (let* ((debt (vt-buffer-debt output buffer))
+            (answered (vt-buffer-debt-answered debt)))
+       (if (vt-buffer-debt-full-p debt)
+           ;; The frame that takes this answer paints the buffer whole, so the debt
+           ;; restarts empty -- in PENDING, which no caller is reading: ANSWERED is
+           ;; the region an answer hands out.
+           (progn (setf (vt-buffer-debt-full-p debt) nil)
+                  (render:region-clear (vt-buffer-debt-pending debt))
+                  :full)
+           (let ((pending (vt-buffer-debt-pending debt)))
+             (render:region-clear answered)
+             (setf (vt-buffer-debt-pending debt) answered
+                   (vt-buffer-debt-answered debt) pending)
+             pending))))))
 
 (defparameter +vt-repair-copy-ceiling+ (* 1024 1024)
   "Pixels above which a repair is *painted* instead of copied (D132).
@@ -858,28 +887,29 @@ exactly the frame it holds."
 (defun record-vt-frame-damage (output frame change)
   "Remember what FRAME changed on the screen: CHANGE, or NIL for `everything'.
 
-The history is the last two changes and no more: with two buffers a buffer can only
-be two frames behind, so anything older is a full repaint by definition.  The
-regions come from a fixed pair -- frame N uses region N mod 2, which is the entry
-about to fall off the end -- so recording a frame allocates nothing."
-  (let ((pool (or (vt-output-history-regions output)
-                  (setf (vt-output-history-regions output)
-                        (list (render:make-region) (render:make-region)))))
-        (entry nil))
-    (if (null change)
-        (setf entry (cons frame nil))
-        (let ((region (nth (mod frame 2) pool)))
-          (render:region-copy region change)
-          (setf entry (cons frame region))))
-    ;; Newest first, never more than two: frames arrive in order, so this is a push
-    ;; and a truncation, not a sort.  CDDR is out of bounds on a shorter list, which
-    ;; is exactly the first two frames.
-    (setf (vt-output-damage-history output)
-          (let ((entries (cons entry (vt-output-damage-history output))))
-            (if (cddr entries)
-                (list (first entries) (second entries))
-                entries)))
-    nil))
+Every buffer the frame is newer than owes it: the union of its debt and CHANGE, or
+\"pixels unknown\" when CHANGE is NIL.  A buffer drawn *in* FRAME owes nothing -- the paint
+that frame made brought its pixels up to date -- which is why the preparer records the
+buffer's frame number before the presenter gets here.
+
+CHANGE is what changed on the screen, never what a buffer repainted because it was whole
+(D61).  An empty CHANGE adds nothing, and that is the whole point of a debt being
+accumulated rather than a history being kept: the frame still happened, and no frame
+around it is evicted for it (D133)."
+  (maphash (lambda (buffer held)
+             (when (< held frame)
+               (let ((debt (vt-buffer-debt output buffer)))
+                 (cond
+                   ((null change)
+                    (setf (vt-buffer-debt-full-p debt) t))
+                   ((or (vt-buffer-debt-full-p debt)
+                        (render:region-empty-p change)))
+                   (t
+                    (render:region-union (vt-buffer-debt-pending debt)
+                                         (vt-buffer-debt-pending debt)
+                                         change))))))
+           (vt-output-buffer-frames output))
+  nil)
 
 (defun render-vt-output (output scene &key damage (background #xFF000000))
   "Draw SCENE into the buffer the next flip will show; return that buffer.
@@ -1806,13 +1836,14 @@ CF's compositor seam (docs/framework.md §2): the preparer answers which target 
 frame draws into and the least that buffer can be trusted to keep, and the presenter
 is told after the pixels are in it, so drawing and flipping stay in that order (D58).
 
-The second answer is not :FULL every time: each buffer keeps its own damage history
-(VT-BUFFER-REPAINT-REGION), so a buffer that was drawn two frames ago needs the change
-of the frame it missed, and the compositor merges that with what changed since its own
-last frame.  The presenter records the *compositor's* change -- not the merged region
--- because that is what the other buffer will owe when it comes round (D61); a frame
-with nothing to show does not flip at all, since a flip costs a vblank's wait and
-paints no pixels (D50).
+The second answer is not :FULL every time: each buffer keeps its own debt
+(VT-BUFFER-REPAINT-REGION), the union of the changes of every frame after the one its
+pixels were brought up to date with, and the compositor merges that with what changed
+since its own last frame.  The presenter records the *compositor's* change -- not the
+merged region -- because that is what the other buffer will owe when it comes round
+(D61); a frame with nothing to show does not flip at all, since a flip costs a vblank's
+wait and paints no pixels (D50), and because the debt is accumulated rather than
+remembered for two frames, such a frame also costs no buffer its history (D133).
 
 The third value is a *repairer*, and it exists because the repair depends on a question
 the preparer cannot answer: what will this frame paint?  The buffer the display is not
@@ -1832,10 +1863,10 @@ the answer is NIL and the debt is painted, which is slower and always correct."
               (when scanout
                 (let* ((buffer (drm:drm-scanout-next-buffer scanout))
                        (next-frame (1+ (vt-output-frame-sequence output)))
-                       ;; Asked before this buffer's recorded frame moves: the answer
-                       ;; is "what has it missed", and after the SETF it would
-                       ;; always be "nothing".
-                       (required (vt-buffer-repaint-region output buffer next-frame)))
+                       ;; Asked before this buffer's recorded frame moves: a buffer
+                       ;; the card has never been given has to answer :full, and after
+                       ;; the SETF it would look like one that has been drawn.
+                       (required (vt-buffer-repaint-region output buffer)))
                   ;; The frame number is consumed before the draw and recorded on the
                   ;; buffer before the present, so the history and the next prepare
                   ;; agree about this buffer's age even when nothing is flipped.

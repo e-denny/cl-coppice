@@ -417,10 +417,9 @@ Phase 2b (rendering) adds the nineteenth:
     isolate: region union/intersect/subtract/translate, the eight transform matrices as numbers,
     a scaled bitmap's blocks, a 64x32 buffer at scale 2 being a 32x16 *window* to hit testing,
     the damage a moved node reports, an opaque window uncovering what it hid, the blend of a
-    premultiplied translucent rectangle, and the nested backend's buffer-age arithmetic (a slot
-    nobody has seen, a slot that missed one frame, one that missed a full frame, one whose
-    missing frame was never recorded, and a history that keeps two frames and reuses two
-    regions).  Four of the thirty are phase 5a's (D69), and they are what make the renderer
+    premultiplied translucent rectangle, and the nested backend's debt arithmetic (a slot nobody
+    has seen, a slot that missed a frame, one that missed a full frame, one drawn in the frame
+    whose damage is recorded, and a run of empty frames adding nothing to what it owes).  Four of the thirty are phase 5a's (D69), and they are what make the renderer
     interface an interface rather than a rename: an unnamed target comes from the reference
     renderer and knows its own geometry; a second renderer, **defined in the test file** with
     nothing imported from the pixman renderer, sees every drawing call reach its own method in
