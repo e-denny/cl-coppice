@@ -837,6 +837,13 @@ remembers the size and sends it once per reactor cycle, or the frame, which is t
 clock D128 put the plane's commit on; the state array is taken at send time, so a focus
 change cannot ship a size a drag has already replaced (the parity gate found exactly that).
 
+**5l** removed the loop's last measured stall (D131): the once-a-second cable poll asked
+`drmModeGetConnector`, which makes the kernel re-read the monitor's EDID, and on `card1`
+that took **185 of a 198 ms cycle** -- a fifth of a second, once a second, inside the loop
+that draws every frame.  The poll now asks for the *current* state
+(`drmModeGetConnectorCurrent`) and programming a screen still probes.  The number came from
+D130's `hotmax=`, which was added to rule the poll *out*.
+
 ### Phase 6 — `coppice` v1: daily driver (12-17 weeks)
 
 Reduced from 14-20 by D14: the IPC message layer, its schemas and its conformance tests are

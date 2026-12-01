@@ -97,6 +97,9 @@ name one of them: an id that is not there is memory a dead process freed (D83)."
 (defclass recording-screen-device (drm:drm-device)
   ((calls :initform '() :accessor recording-calls)
    (inventory :initarg :inventory :initform nil :accessor recording-inventory)
+   ;; The PROBE argument the last DRM-INVENTORY asked with: the hotplug poll must ask
+   ;; for the current state, not a monitor re-read (D131).
+   (inventory-probe :initform nil :accessor recording-inventory-probe)
    (master :initform nil :accessor recording-master)
    (master-error :initarg :master-error :initform nil :accessor recording-master-error)
    (events :initarg :events :initform '() :accessor recording-events)
@@ -196,7 +199,8 @@ one the table never mentions (D96)."
   (incf (recording-property-reads device))
   (list (cons 1 60) (cons 2 7)))
 
-(defmethod drm:drm-inventory ((device recording-screen-device))
+(defmethod drm:drm-inventory ((device recording-screen-device) &key (probe t))
+  (setf (recording-inventory-probe device) probe)
   (recording-inventory device))
 
 (defmethod drm:drm-program-crtc ((device recording-screen-device)
@@ -3776,3 +3780,16 @@ once per frame: ~S" (cursor-plane-calls scanout)))
         (format nil "the line names the refusal: ~A" line))
     (ok (search "atomic commit from now on" line)
         "and what the pointer costs from then on")))
+
+(deftest the-hotplug-poll-asks-for-the-current-state-and-not-a-probe
+  ;; D131: `drmModeGetConnector' makes the kernel re-read the monitor's EDID, which cost
+  ;; 185 ms inside the compositor's loop once a second -- measured as hotmax= on card1.
+  ;; The poll asks for the current state instead; programming a screen still probes.
+  (let* ((inventory (make-inventory))
+         (device (new-screen-device :inventory inventory)))
+    (drm:drm-hotplug-key device)
+    (ok (null (recording-inventory-probe device))
+        "the hotplug poll does not make the kernel re-read the monitor")
+    (drm:drm-inventory device)
+    (ok (eq t (recording-inventory-probe device))
+        "an enumeration that may program the screen still probes")))

@@ -407,6 +407,13 @@ call site."
 (cffi:defcfun ("drmModeGetConnector" %drm-mode-get-connector) :pointer
   (fd :int) (connector-id :uint32))
 
+;; The same question without the probe (D131).  `drmModeGetConnector' forces the kernel
+;; to re-read the monitor's EDID over I2C, which on this card takes up to 185 ms -- a
+;; stall in the compositor's own loop, once per poll, in the middle of a drag.
+;; `drmModeGetConnectorCurrent' answers from the state the kernel already has.
+(cffi:defcfun ("drmModeGetConnectorCurrent" %drm-mode-get-connector-current) :pointer
+  (fd :int) (connector-id :uint32))
+
 (cffi:defcfun ("drmModeFreeConnector" %drm-mode-free-connector) :void
   (connector :pointer))
 
@@ -1057,9 +1064,15 @@ without a constant that might itself be wrong."
   (loop for index below count
         collect (cffi:mem-aref pointer :uint32 index)))
 
-(defun read-connector (fd id)
-  "One connector as a DRM-CONNECTOR, or NIL if it went away while we looked."
-  (let ((connector (%drm-mode-get-connector fd id)))
+(defun read-connector (fd id &key (probe t))
+  "One connector as a DRM-CONNECTOR, or NIL if it went away while we looked.
+
+PROBE asks the kernel to re-read the monitor (EDID over I2C), which is what a caller that
+is about to *program* a screen wants and what a once-a-second hotplug poll must not pay:
+the cached state answers "is the cable still there" just as well (D131)."
+  (let ((connector (if probe
+                       (%drm-mode-get-connector fd id)
+                       (%drm-mode-get-connector-current fd id))))
     (when (cffi:null-pointer-p connector)
       (return-from read-connector nil))
     (unwind-protect
@@ -1126,8 +1139,11 @@ without a constant that might itself be wrong."
                                  0)))))
       (%drm-mode-free-crtc crtc))))
 
-(defun read-inventory (device)
-  "Enumerate DEVICE.  Signals DRM-ERROR when the resource query fails."
+(defun read-inventory (device &key (probe t))
+  "Enumerate DEVICE.  Signals DRM-ERROR when the resource query fails.
+
+PROBE is passed to every connector: true for a caller that will program the screen, NIL
+for the hotplug poll (D131)."
   (let ((resources (%drm-mode-get-resources (device-fd device))))
     (when (cffi:null-pointer-p resources)
       (drm-failed 'drm-mode-get-resources :path (drm-device-path device)))
@@ -1141,7 +1157,7 @@ without a constant that might itself be wrong."
               :crtcs (loop for id in (uint32-list (slot 'crtcs) (slot 'count-crtcs))
                            collect (read-crtc fd id))
               :connectors (loop for id in (uint32-list (slot 'connectors) (slot 'count-connectors))
-                                for connector = (read-connector fd id)
+                                for connector = (read-connector fd id :probe probe)
                                 when connector collect connector)
               :encoders (loop for id in (uint32-list (slot 'encoders) (slot 'count-encoders))
                               for encoder = (read-encoder fd id)
@@ -1898,8 +1914,13 @@ infinite loop."
 ;; have been given, without a card, a kernel, or root (D7: generic functions where
 ;; wlroots has vtables).
 
-(defgeneric drm-inventory (device)
-  (:documentation "Enumerate DEVICE.  Returns a DRM-INVENTORY of Lisp values."))
+(defgeneric drm-inventory (device &key probe)
+  (:documentation
+   "Enumerate DEVICE.  Returns a DRM-INVENTORY of Lisp values.
+
+PROBE says whether the kernel may re-read each monitor's EDID.  It defaults to true --
+the right answer for a caller about to program a screen -- and the hotplug poll passes
+NIL, because a probe on this card costs up to 185 ms inside the compositor's loop (D131)."))
 
 (defgeneric drm-claim-dumb (device width height bits-per-pixel)
   (:documentation "CREATE_DUMB.  Returns (values handle pitch size-bytes)."))
@@ -3753,15 +3774,19 @@ back from the mapping before they ever reach a display."
 ;;; The kernel calls
 ;;; ---------------------------------------------------------------------------
 
-(defmethod drm-inventory ((device drm-device))
-  (read-inventory device))
+(defmethod drm-inventory ((device drm-device) &key (probe t))
+  (read-inventory device :probe probe))
 
 (defun drm-hotplug-key (device)
-  "What is plugged into DEVICE now, from a fresh enumeration.
+  "What is plugged into DEVICE now, from a fresh enumeration that does not probe.
 
 Read-only, and allowed without master, which is what makes it usable as a poll while
-a compositor is presenting on the card."
-  (drm-inventory-hotplug-key (drm-inventory device)))
+a compositor is presenting on the card.  The poll asks for the *current* connector state
+rather than forcing a probe: a probe is an EDID read over I2C, measured at up to 185 ms on
+this card, and this runs once a second inside the loop every frame is drawn in (D131).
+The state is still the kernel's own -- it probes at hotplug and at open -- so a cable that
+moved is a different key, which is the only question a poll asks."
+  (drm-inventory-hotplug-key (drm-inventory device :probe nil)))
 
 (defmethod drm-claim-dumb ((device drm-device) width height bits-per-pixel)
   (cffi:with-foreign-objects ((handle :uint32) (pitch :uint32) (size :uint64))

@@ -80,6 +80,7 @@ kernel-call contract (D54)."))
 (defclass recording-drm-device (drm:drm-device)
   ((calls :initform '() :accessor recording-calls)
    (inventory :initarg :inventory :initform nil :accessor recording-inventory)
+   (inventory-probe :initform nil :accessor recording-inventory-probe)
    (handle :initarg :handle :initform 7 :accessor recording-handle)
    (pitch :initarg :pitch :initform 64 :accessor recording-pitch)
    (size :initarg :size :initform 256 :accessor recording-size)
@@ -92,7 +93,8 @@ The pitch and size are the driver's answers, and they are the caller's to
 choose: that is the point of the seam -- a padded pitch is a real case and a
 unit test can create it."))
 
-(defmethod drm:drm-inventory ((device recording-drm-device))
+(defmethod drm:drm-inventory ((device recording-drm-device) &key (probe t))
+  (setf (recording-inventory-probe device) probe)
   (recording-inventory device))
 
 (defmethod drm:drm-claim-dumb ((device recording-drm-device) width height bits-per-pixel)

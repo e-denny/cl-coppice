@@ -402,6 +402,9 @@ explicitly authorized step (it maps a window on the user's desktop).
       of allocations a second and caught up with the hand only after it stopped;
       `REQUEST-CONFIGURE` sends the newest size at the end of the cycle, and
       `TOPLEVEL-WANTED-SIZE` keeps a focus change from undoing a pending resize
+- [x] the hotplug poll asks for the current connector state, not a probe (5l, D131): a
+      monitor re-read is an EDID read over I2C and measured 185 ms of a 198 ms cycle on
+      card1; `hotmax=` in the statistics line is what named it
 - [ ] a dma-buf pointer through that path too: the legacy ioctl takes a handle, and what it
       does with a tiled one is a measurement, not a guess -- today a GPU pointer image is
       still committed the blocking way
