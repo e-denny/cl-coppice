@@ -818,6 +818,17 @@ the **asynchronous** cursor update -- D83's leftover: the legacy cursor ioctls o
 commit with `NONBLOCK` and a completion event, so the plane can update without the loop
 waiting at all.
 
+**5j** made the pointer asynchronous (D129), which 5i's first walk demanded: 437 frames
+with **no flips at all** and 23 cycles a second on a 30 Hz panel is a loop whose rate is the
+pointer's commit, and everything on it -- the window position during a drag, a configure, a
+resize -- ran at 23 Hz.  The pointer is now shown by the legacy `drmModeSetCursor` /
+`drmModeMoveCursor` pair, which is asynchronous by design; the blocking atomic commit is the
+fallback, chosen once and recorded, and the remembered picture and position make a frame
+that changes nothing send nothing.  What the screen was told is forgotten when a VT switch
+re-programs it.  Still open: a **dma-buf** pointer uses the blocking path (its tiled-handle
+question is its own measurement), and the rest of D83's list -- async flips, in-fence
+commits, overlay planes.
+
 ### Phase 6 — `coppice` v1: daily driver (12-17 weeks)
 
 Reduced from 14-20 by D14: the IPC message layer, its schemas and its conformance tests are

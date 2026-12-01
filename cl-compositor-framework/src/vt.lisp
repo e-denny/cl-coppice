@@ -379,6 +379,13 @@ no longer exists: a re-enable gets fresh buffers, and a fresh buffer is one nobo
 has painted, which is :FULL and not a stale claim about pixels."
   (clrhash (vt-output-buffer-frames output))
   (clrhash (vt-output-buffer-repaints output))
+  ;; The cursor plane's own state is not ours across a switch: the next commit has to
+  ;; set its picture and its position rather than trust what it remembered, and a card
+  ;; that refused the asynchronous ioctls while somebody else owned the screen is asked
+  ;; again (D129).
+  (let ((scanout (vt-output-scanout output)))
+    (when scanout
+      (drm:drm-scanout-forget-cursor-screen scanout)))
   (setf (vt-output-damage-history output) nil
         (vt-output-frame-sequence output) 0
         (vt-output-current-frame output) nil

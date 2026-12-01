@@ -895,6 +895,19 @@ project keeps rather than works around.")
    #:drm-scanout-cursor-slow-commits
    #:drm-note-cursor-commit-time
    #:format-cursor-commit-wait
+   #:format-cursor-legacy-refusal
+   #:drm-scanout-set-cursor-bo
+   #:drm-scanout-move-cursor
+   #:drm-scanout-commit-cursor-atomic
+   #:drm-cursor-hide-atomic
+   #:drm-scanout-forget-cursor-screen
+   #:drm-scanout-cursor-legacy-handle
+   #:drm-scanout-cursor-legacy-width
+   #:drm-scanout-cursor-legacy-height
+   #:drm-scanout-cursor-legacy-x
+   #:drm-scanout-cursor-legacy-y
+   #:drm-scanout-cursor-legacy-failed-p
+   #:drm-scanout-cursor-legacy-failure
    #:+cursor-commit-slow-seconds+
    #:drm-scanout-cursor-uploads
    #:drm-scanout-cursor-moves

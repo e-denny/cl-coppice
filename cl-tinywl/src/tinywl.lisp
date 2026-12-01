@@ -946,7 +946,10 @@ CURSORPLANE is how many times the cursor plane was given the pointer: a run with
 plane pointer and a run whose pointer is painted both answer cursorerr=0, so the pair is
 what says the plane is *drawing* the pointer rather than merely not refusing to (D113).
 
-CURSORWAIT is the longest a single cursor commit took, in milliseconds (D128).  A blocking
+CURSORWAIT is the longest a single cursor commit took, in milliseconds (D128); the scanout
+keeps seconds, and the multiplication happens here so the line says what a person reads
+(the first version passed seconds to a formatter printing milliseconds, so a 5.3 ms commit
+read as `cursorwait=0.0ms` -- a unit bug that hid the very number the line exists for).  A blocking
 atomic commit finishes at the vblank that shows it, so a number near a frame period is the
 card telling the compositor what a pointer update costs; the input loop's cadence is what
 pays it, which is why the pointer is committed once per frame and not once per motion.
@@ -1012,7 +1015,9 @@ Nothing said which path a run took until this line existed (D101)."
      :cursor-errors (and output (vt:vt-output-cursor-errors output))
      :cursor-moves (and scanout (cf.backend.drm:drm-scanout-cursor-moves scanout))
      :cursor-buffers (and scanout (cf.backend.drm:drm-scanout-cursor-buffer-changes scanout))
-     :cursor-wait (and scanout (cf.backend.drm:drm-scanout-cursor-commit-max-seconds scanout))
+     :cursor-wait (and scanout
+                        (* 1000.0
+                           (cf.backend.drm:drm-scanout-cursor-commit-max-seconds scanout)))
      :seat (and seat (seat:session-open-device-count seat))
      :input (and input (hash-table-count (cf:input-driver-open-fds input)))
      :consed (self-consed-mb)

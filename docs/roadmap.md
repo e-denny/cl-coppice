@@ -392,9 +392,14 @@ explicitly authorized step (it maps a window on the user's desktop).
       atomic commit completes at the vblank that shows it, so per-motion commits starved
       the input loop (libinput: 581 ms behind); one commit per reactor cycle, at the
       position the burst ended on, `cursorwait=` in the statistics line
-- [ ] an **asynchronous** cursor update (D83's leftover): the legacy
-      `drmModeSetCursor`/`drmModeMoveCursor` path, or an atomic commit with `NONBLOCK` and
-      a completion event, so the plane can update without the loop waiting
+- [x] an **asynchronous** cursor update (5j, D129): the legacy
+      `drmModeSetCursor`/`drmModeMoveCursor` pair, with the blocking atomic commit as the
+      fallback chosen once and recorded; a frame that asks for the position the plane
+      already has sends nothing, `cursor-moves` counts only sends, and the remembered state
+      is forgotten when a VT switch re-programs the screen
+- [ ] a dma-buf pointer through that path too: the legacy ioctl takes a handle, and what it
+      does with a tiled one is a measurement, not a guess -- today a GPU pointer image is
+      still committed the blocking way
 - [ ] overlay planes: the third kind is listed and typed, and nothing assigns one yet, so
       a fullscreen client still goes through the compositor's frame (direct scanout below
       is the other half of that question)

@@ -510,6 +510,20 @@ separate kernel paths, and a modifier without the flag is a request the kernel r
   (fd :int) (crtc-id :uint32) (framebuffer-id :uint32)
   (flags :uint32) (user-data :pointer))
 
+;; The legacy cursor ioctls, which are the asynchronous pair (D129).
+;;
+;; They exist for exactly one reason: a pointer that follows a hand cannot wait for a
+;; vblank in the ioctl that moves it.  The kernel translates both into the same plane
+;; update the atomic request makes, with `legacy_cursor_update' set, so the driver is
+;; allowed to apply them without the synchronous tail a blocking atomic commit has.
+;; A handle of 0 turns the plane off.
+(cffi:defcfun ("drmModeSetCursor" %drm-mode-set-cursor) :int
+  (fd :int) (crtc-id :uint32) (handle :uint32)
+  (width :uint32) (height :uint32))
+
+(cffi:defcfun ("drmModeMoveCursor" %drm-mode-move-cursor) :int
+  (fd :int) (crtc-id :uint32) (x :int) (y :int))
+
 ;;; ---------------------------------------------------------------------------
 ;;; The atomic path's entry points (D83)
 ;;; ---------------------------------------------------------------------------
@@ -2433,6 +2447,17 @@ gets an idle one, because then there is nothing of its own to take."
    ;; the card made us wait for.  A blocking atomic commit finishes at the vblank that
    ;; shows it, so on card1 a commit is ~16 ms -- which is fine once a frame and fatal
    ;; once a motion event (D128).  Numbers, because the lag is otherwise a feeling.
+   ;; What the legacy cursor ioctls last showed, so a commit that changes nothing sends
+   ;; nothing, and whether they refused (a card that will not take them keeps the
+   ;; atomic path, and says so once).  HANDLE, WIDTH and HEIGHT are the picture the
+   ;; plane is scanning; X and Y are where it is, in device pixels (D129).
+   (cursor-legacy-handle :initform nil :accessor drm-scanout-cursor-legacy-handle)
+   (cursor-legacy-width :initform 0 :accessor drm-scanout-cursor-legacy-width)
+   (cursor-legacy-height :initform 0 :accessor drm-scanout-cursor-legacy-height)
+   (cursor-legacy-x :initform nil :accessor drm-scanout-cursor-legacy-x)
+   (cursor-legacy-y :initform nil :accessor drm-scanout-cursor-legacy-y)
+   (cursor-legacy-failed-p :initform nil :accessor drm-scanout-cursor-legacy-failed-p)
+   (cursor-legacy-failure :initform nil :accessor drm-scanout-cursor-legacy-failure)
    (cursor-commit-seconds :initform 0 :accessor drm-scanout-cursor-commit-seconds)
    (cursor-commit-max-seconds :initform 0 :accessor drm-scanout-cursor-commit-max-seconds)
    (cursor-slow-commits :initform 0 :accessor drm-scanout-cursor-slow-commits)
@@ -3235,6 +3260,110 @@ pace of the input loop -- once per frame is the cadence (D128)"
       (wayland.server:log-message :warn "~A" (format-cursor-commit-wait seconds))))
   (values seconds))
 
+(defun format-cursor-legacy-refusal (condition)
+  "One line saying the legacy cursor ioctls were refused and the atomic path is now it.
+
+A card that answers EINVAL or ENOSYS to `drmModeSetCursor` is a card whose pointer moves
+by atomic commits only; saying so once is the difference between that and a pointer that
+silently waits for a vblank per motion (D129)."
+  (format nil "vt: the legacy cursor ioctls were refused (~A); the pointer moves by atomic ~
+commit from now on, which costs a vblank per commit (D128, D129)" condition))
+
+(defgeneric drm-scanout-set-cursor-bo (scanout handle width height)
+  (:documentation
+   "Show HANDLE as the cursor plane's picture at WIDTH x HEIGHT, through the legacy
+`drmModeSetCursor`, which is asynchronous.  HANDLE 0 hides the pointer.  A generic
+function so a recording scanout can answer it (D111)."))
+
+(defgeneric drm-scanout-move-cursor (scanout x y)
+  (:documentation
+   "Move the cursor plane to (X, Y) in device pixels, through the legacy
+`drmModeMoveCursor`, which is asynchronous.  A generic function so a recording scanout
+can answer it (D111)."))
+
+(defmethod drm-scanout-set-cursor-bo ((scanout drm-scanout) handle width height)
+  (let ((result (%drm-mode-set-cursor (device-fd (drm-scanout-device scanout))
+                                      (drm-scanout-crtc-id scanout)
+                                      handle width height)))
+    (when (minusp result)
+      (drm-failed 'set-cursor :errno (result-errno result)))
+    t))
+
+(defmethod drm-scanout-move-cursor ((scanout drm-scanout) x y)
+  (let ((result (%drm-mode-move-cursor (device-fd (drm-scanout-device scanout))
+                                       (drm-scanout-crtc-id scanout)
+                                       x y)))
+    (when (minusp result)
+      (drm-failed 'move-cursor :errno (result-errno result)))
+    t))
+
+(defun drm-cursor-commit-legacy (scanout buffer width height x y)
+  "Show BUFFER as the pointer at (X, Y) through the asynchronous ioctls; true when shown.
+
+Two calls at most, and each only when it changes something: a `set` when the picture the
+plane scans is a different handle or size, and a `move` when the position differs from
+the last one accepted.  The position is kept in device pixels after the hotspot has been
+subtracted, which is what the ioctl takes.
+
+A refusal is not fatal and does not repeat: the fact is recorded on the scanout
+(`cursor-legacy-failed-p`), the run says why once, and every later commit goes to the
+atomic path -- which is slower and always correct (D129).
+
+Answers two values: whether the plane is showing what was asked, and whether anything
+had to be *sent* to make that true.  A frame that asks for the position the plane is
+already at sends nothing, and the caller does not count it as a move."
+  (handler-case
+      (let ((handle (dumb-buffer-handle buffer))
+            (sent nil))
+        (unless (and (eql handle (drm-scanout-cursor-legacy-handle scanout))
+                     (= width (drm-scanout-cursor-legacy-width scanout))
+                     (= height (drm-scanout-cursor-legacy-height scanout)))
+          (drm-scanout-set-cursor-bo scanout handle width height)
+          (setf (drm-scanout-cursor-legacy-handle scanout) handle
+                (drm-scanout-cursor-legacy-width scanout) width
+                (drm-scanout-cursor-legacy-height scanout) height
+                ;; A new picture may land the plane where the kernel last put it; the
+                ;; position is asked for again, which is one cheap ioctl.
+                (drm-scanout-cursor-legacy-x scanout) nil
+                (drm-scanout-cursor-legacy-y scanout) nil
+                sent t))
+        (unless (and (eql x (drm-scanout-cursor-legacy-x scanout))
+                     (eql y (drm-scanout-cursor-legacy-y scanout)))
+          (drm-scanout-move-cursor scanout x y)
+          (setf (drm-scanout-cursor-legacy-x scanout) x
+                (drm-scanout-cursor-legacy-y scanout) y
+                sent t))
+        (values t sent))
+    (drm-error (condition)
+      (setf (drm-scanout-cursor-legacy-failed-p scanout) t
+            (drm-scanout-cursor-legacy-failure scanout) condition)
+      (wayland.server:log-message :warn "~A" (format-cursor-legacy-refusal condition))
+      nil)))
+
+(defun drm-scanout-forget-cursor-screen (scanout)
+  "Forget what the cursor plane was last told, because the screen was programmed again.
+
+Called when the seat gives the screen back or takes it again: the plane's state is not
+ours across a switch, so the next commit must `set` and `move` rather than trust what it
+remembered -- and a card that refused the legacy ioctls while somebody else owned the
+screen is asked again (D129)."
+  (setf (drm-scanout-cursor-legacy-handle scanout) nil
+        (drm-scanout-cursor-legacy-width scanout) 0
+        (drm-scanout-cursor-legacy-height scanout) 0
+        (drm-scanout-cursor-legacy-x scanout) nil
+        (drm-scanout-cursor-legacy-y scanout) nil
+        (drm-scanout-cursor-legacy-failed-p scanout) nil
+        (drm-scanout-cursor-legacy-failure scanout) nil)
+  (values))
+
+(defgeneric drm-scanout-commit-cursor-atomic (scanout buffer width height x y)
+  (:documentation
+   "Show BUFFER as the pointer at (X, Y) through one *blocking* atomic commit.
+
+The fallback, and the shape D112 measured: the whole buffer, one buffer pixel to one
+device pixel.  A generic function because the choice between this and the legacy ioctls
+is exactly what a test has to be able to see without a card (D111, D129)."))
+
 (defgeneric drm-scanout-commit-cursor (scanout x y)
   (:documentation
    "Put the cursor plane at (X, Y) showing the plane's own buffer, whole.  A generic
@@ -3270,31 +3399,55 @@ cropped out of the buffer (D112).  The caller sizes the buffer before it uploads
 (DRM-SCANOUT-ENSURE-CURSOR-PICTURE) and this method only reads it, because a commit
 that *chose* a size would be a second answer to the same question.
 
-Returns true when the plane is showing the pointer, NIL when there is nothing to show.
+Which path: the **legacy cursor ioctls**, which are asynchronous, and the blocking
+atomic commit only when the card refuses them (D129).  That choice is not an
+optimisation -- a blocking commit completes at the vblank that shows it, so a pointer
+driven by one sets the pace of the whole loop; 23 cycles a second on a 30 Hz screen is
+what "the window is jagged" looks like (D128).
+
+Returns true when the plane is showing the pointer, NIL when there is nothing to show."
+  (multiple-value-bind (buffer buffer-width buffer-height)
+      (drm-cursor-commit-picture scanout)
+    (unless buffer
+      ;; Nothing uploaded yet: the scene's business, and not worth a commit (D112).
+      (return-from drm-scanout-commit-cursor nil))
+    (let ((shown nil)
+          (sent nil))
+      (if (drm-scanout-cursor-legacy-failed-p scanout)
+          ;; The card refused the asynchronous pair already: the fallback is the path.
+          (setf sent (drm-scanout-commit-cursor-atomic scanout buffer buffer-width
+                                                        buffer-height x y)
+                shown sent)
+          (multiple-value-setq (shown sent)
+            (drm-cursor-commit-legacy scanout buffer buffer-width buffer-height x y)))
+      ;; A refusal on *this* frame falls back on this frame too, so the pointer is on
+      ;; the screen either way; the next frame will not ask the legacy pair again.
+      (when (and (not shown) (drm-scanout-cursor-legacy-failed-p scanout))
+        (setf sent (drm-scanout-commit-cursor-atomic scanout buffer buffer-width
+                                                      buffer-height x y)
+              shown sent))
+      (when shown
+        ;; A frame that asks for where the plane already is sends nothing, and is not
+        ;; counted as a move: the number says the pointer was *given*, not re-stated.
+        (when sent
+          (incf (drm-scanout-cursor-moves scanout)))
+        (setf (drm-scanout-cursor-shown-p scanout) t)
+        t))))
+
+(defmethod drm-scanout-commit-cursor-atomic ((scanout drm-scanout) buffer buffer-width buffer-height x y)
+  "Show BUFFER whole at (X, Y) as one *blocking* atomic commit.
 
 One request, one property per fact: the plane's CRTC, its framebuffer, the source
 rectangle (which part of the buffer to sample) and the destination rectangle (where
 on the screen, at what size).
 
-The commit **blocks** (no NONBLOCK).  Two nonblocking commits on one plane are not
-allowed to get ahead of each other -- the kernel's rule, from
-DRM_ATOMIC_HELPER_SETUP_COMMIT: `Userspace is not allowed to get ahead of the previous
-commit with nonblocking ones', answered **EBUSY** -- and a cursor plane gets exactly
-that shape of traffic: show, move, hide, one after another, faster than a commit
-completes.  A blocking commit does *not* wait for a vblank or for the previous flip
-(the helper only stalls on the commit before last, to keep the queue from growing), so
-what it costs is the plane's own update and nothing else.  Measured on vkms: a
-nonblocking hide straight after a nonblocking show is EBUSY, and a blocking one is not."
+The commit **blocks** (no NONBLOCK), and that is why it is the fallback and not the
+path: two nonblocking commits on one plane are not allowed to get ahead of each other
+(the kernel answers EBUSY), so the choice is between waiting for the commit here or
+having it coalesced by the kernel's own cursor update, which is what the legacy ioctl
+does (D129)."
   (let* ((device (drm-scanout-device scanout))
-         (plane-id (drm-plane-id (drm-scanout-cursor-plane scanout)))
-         (buffer nil)
-         (buffer-width 0)
-         (buffer-height 0))
-    (multiple-value-setq (buffer buffer-width buffer-height)
-      (drm-cursor-commit-picture scanout))
-    (unless buffer
-      ;; Nothing uploaded yet: the scene's business, and not worth a commit (D112).
-      (return-from drm-scanout-commit-cursor nil))
+         (plane-id (drm-plane-id (drm-scanout-cursor-plane scanout))))
     (with-atomic-request (request device)
       (atomic-set-plane device request plane-id "CRTC_ID" (drm-scanout-crtc-id scanout))
       (atomic-set-plane device request plane-id "FB_ID"
@@ -3323,8 +3476,6 @@ nonblocking hide straight after a nonblocking show is EBUSY, and a blocking one 
                                                :framebuffer-height buffer-height)))
           (error condition)))
         (drm-note-cursor-commit-time scanout (- (wayland.ffi:monotonic-seconds) started))))
-    (incf (drm-scanout-cursor-moves scanout))
-    (setf (drm-scanout-cursor-shown-p scanout) t)
     t))
 
 (defgeneric drm-scanout-commit-cursor-framebuffer (scanout framebuffer x y width height src-width src-height)
@@ -3375,16 +3526,47 @@ that shape of traffic (D83)."
    "Turn the cursor plane off, if it is showing.  A generic function so that a scanout which records its kernel calls
 can answer it, which is the only way this path is testable without a card (D111)."))
 
+(defgeneric drm-cursor-hide-atomic (scanout)
+  (:documentation
+   "Turn the cursor plane off with one blocking atomic commit.  A generic because the
+legacy path is what a test has to be able to see instead of it (D111, D129)."))
+
 (defmethod drm-scanout-hide-cursor ((scanout drm-scanout))
   "Turn the cursor plane off.  Idempotent: hiding a hidden pointer is not a commit.
 
 The plane is not the screen, so hiding it repaints nothing and the frame underneath
 is the frame that was already there -- which is exactly why the caller must stop
-painting the pointer into the scanout buffer at the same moment."
+painting the pointer into the scanout buffer at the same moment.
+
+Hidden through the legacy ioctl when it is available -- handle 0 is that call's way of
+turning the plane off -- because a hide is a pointer update too and a blocking one would
+wait for a vblank (D129)."
   (when (drm-scanout-cursor-shown-p scanout)
-    (let* ((device (drm-scanout-device scanout))
-           (plane-id (drm-plane-id (drm-scanout-cursor-plane scanout))))
-      (with-atomic-request (request device)
+    (unless (and (not (drm-scanout-cursor-legacy-failed-p scanout))
+                 (handler-case
+                     (progn
+                       (drm-scanout-set-cursor-bo scanout 0 0 0)
+                       (setf (drm-scanout-cursor-legacy-handle scanout) 0
+                             (drm-scanout-cursor-legacy-width scanout) 0
+                             (drm-scanout-cursor-legacy-height scanout) 0
+                             (drm-scanout-cursor-legacy-x scanout) nil
+                             (drm-scanout-cursor-legacy-y scanout) nil)
+                       t)
+                   (drm-error (condition)
+                     (setf (drm-scanout-cursor-legacy-failed-p scanout) t
+                           (drm-scanout-cursor-legacy-failure scanout) condition)
+                     (wayland.server:log-message :warn "~A"
+                                                 (format-cursor-legacy-refusal condition))
+                     nil)))
+      (drm-cursor-hide-atomic scanout))
+    (setf (drm-scanout-cursor-shown-p scanout) nil))
+  (values))
+
+(defmethod drm-cursor-hide-atomic ((scanout drm-scanout))
+  "Turn the cursor plane off with one blocking atomic commit: the fallback (D129)."
+  (let* ((device (drm-scanout-device scanout))
+         (plane-id (drm-plane-id (drm-scanout-cursor-plane scanout))))
+    (with-atomic-request (request device)
         ;; *Everything* that makes a plane enabled, not just the framebuffer: the
         ;; kernel refuses a plane with no framebuffer that still names a CRTC or a
         ;; rectangle (`enabling inactive plane without framebuffer', EINVAL), and a
@@ -3396,11 +3578,10 @@ painting the pointer into the scanout buffer at the same moment."
         (atomic-set-plane-rect device request plane-id
                                :src-x 0 :src-y 0 :src-width 0 :src-height 0
                                :crtc-x 0 :crtc-y 0 :crtc-width 0 :crtc-height 0)
-        ;; Blocking, for the same reason a show is (DRM-SCANOUT-COMMIT-CURSOR): the
-        ;; kernel refuses a nonblocking commit that would get ahead of the last one.
-        (atomic-commit device request 0))
-      (setf (drm-scanout-cursor-shown-p scanout) nil)))
-  (values))
+      ;; Blocking, for the same reason a show is: the kernel refuses a nonblocking
+      ;; commit that would get ahead of the last one.
+      (atomic-commit device request 0)
+      t)))
 
 (defun drm-close-scanout (scanout)
   "Give the screen back and release everything, in the order KMS allows.

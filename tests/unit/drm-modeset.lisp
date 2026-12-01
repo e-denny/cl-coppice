@@ -3171,13 +3171,24 @@ scene's cursor.  No toplevel, because a cursor image is not a window."
 (defclass recording-cursor-scanout (drm:drm-scanout)
   ((plane-calls :initform '() :accessor cursor-plane-calls)
    (commit-error :initarg :commit-error :initform nil :accessor cursor-commit-error)
+   (legacy-error :initarg :legacy-error :initform nil :accessor cursor-legacy-error)
+   (atomic-error :initarg :atomic-error :initform nil :accessor cursor-atomic-error)
    (picture :initform nil :accessor cursor-plane-picture))
   (:documentation
-   "A scanout with a cursor plane whose six plane calls are recorded instead of made.
+   "A scanout with a cursor plane whose *kernel* calls are recorded instead of made.
 
-COMMIT-ERROR makes the next commit refuse the way a card with a rule this framework
-does not know refuses: EINVAL, and nothing named.  PICTURE is the buffer size the
-pointer has been given, the way a real scanout remembers its dumb buffer (D127)."))
+The commit itself is the real one (DRM-SCANOUT-COMMIT-CURSOR), because D127's first
+card run showed what happens when a recording scanout replaces the method under test:
+the lines between its arguments and its ioctls were never executed by any test.  So
+what is recorded here is the three things it may reach for -- the two legacy ioctls,
+the atomic fallback, and the atomic hide -- and the *choice* between them is what the
+tests assert (D129).
+
+COMMIT-ERROR refuses every one of them (a card with a rule this framework does not
+know, EINVAL and nothing named); LEGACY-ERROR refuses only the asynchronous pair, which
+is the card that falls back; ATOMIC-ERROR refuses only the fallback.  PICTURE is the
+buffer size the pointer has been given, the way a real scanout remembers its dumb
+buffer (D127)."))
 
 (defmethod drm:drm-scanout-upload-cursor-rows ((scanout recording-cursor-scanout)
                                                pointer stride width height)
@@ -3201,25 +3212,38 @@ pointer has been given, the way a real scanout remembers its dumb buffer (D127).
                                                   width height)
   (unless (equal (list width height) (cursor-plane-picture scanout))
     (push (list :picture width height) (cursor-plane-calls scanout))
+    ;; A real buffer, from the recording device: the commit reads it, so a fake one
+    ;; would only test the fake.
+    (drm:drm-scanout-ensure-cursor-buffer scanout :size width)
     (setf (cursor-plane-picture scanout) (list width height))
     (incf (drm:drm-scanout-cursor-buffer-changes scanout)))
   t)
 
-(defmethod drm:drm-scanout-commit-cursor ((scanout recording-cursor-scanout) x y)
-  (push (list :commit x y) (cursor-plane-calls scanout))
-  (when (cursor-commit-error scanout)
-    (error 'drm:drm-error :operation :mode-atomic-commit
-                          :errno 22 :path "fake"))
-  ;; The real method shows the buffer whole, so it answers NIL unless a picture exists --
-  ;; nothing uploaded, or nothing ensured, is not a commit (D112, D127).  The size it
-  ;; shows is the buffer's, which is why it takes no size at all: D127's first card run
-  ;; failed precisely because the commit was told one and asked for another.
-  (unless (and (drm:drm-scanout-cursor-written-width scanout)
-               (cursor-plane-picture scanout)
-               (>= (first (cursor-plane-picture scanout)) drm:+cursor-picture-floor+))
-    (return-from drm:drm-scanout-commit-cursor nil))
-  (incf (drm:drm-scanout-cursor-moves scanout))
-  (setf (drm:drm-scanout-cursor-shown-p scanout) t)
+(defmethod drm:drm-scanout-set-cursor-bo ((scanout recording-cursor-scanout)
+                                          handle width height)
+  (push (list :set handle width height) (cursor-plane-calls scanout))
+  (when (or (cursor-legacy-error scanout) (cursor-commit-error scanout))
+    (error 'drm:drm-error :operation :set-cursor :errno 22 :path "fake"))
+  t)
+
+(defmethod drm:drm-scanout-move-cursor ((scanout recording-cursor-scanout) x y)
+  (push (list :move x y) (cursor-plane-calls scanout))
+  (when (or (cursor-legacy-error scanout) (cursor-commit-error scanout))
+    (error 'drm:drm-error :operation :move-cursor :errno 22 :path "fake"))
+  t)
+
+(defmethod drm:drm-scanout-commit-cursor-atomic ((scanout recording-cursor-scanout)
+                                                 buffer width height x y)
+  (declare (ignore buffer))
+  (push (list :atomic x y width height) (cursor-plane-calls scanout))
+  (when (or (cursor-atomic-error scanout) (cursor-commit-error scanout))
+    (error 'drm:drm-error :operation :mode-atomic-commit :errno 22 :path "fake"))
+  t)
+
+(defmethod drm:drm-cursor-hide-atomic ((scanout recording-cursor-scanout))
+  (push :hide-atomic (cursor-plane-calls scanout))
+  (when (or (cursor-atomic-error scanout) (cursor-commit-error scanout))
+    (error 'drm:drm-error :operation :mode-atomic-commit :errno 22 :path "fake"))
   t)
 
 (defmethod drm:drm-scanout-commit-cursor-framebuffer ((scanout recording-cursor-scanout)
@@ -3232,12 +3256,6 @@ pointer has been given, the way a real scanout remembers its dumb buffer (D127).
                           :errno 22 :path "fake"))
   (incf (drm:drm-scanout-cursor-moves scanout))
   (setf (drm:drm-scanout-cursor-shown-p scanout) t)
-  (values))
-
-(defmethod drm:drm-scanout-hide-cursor ((scanout recording-cursor-scanout))
-  (when (drm:drm-scanout-cursor-shown-p scanout)
-    (push :hide (cursor-plane-calls scanout))
-    (setf (drm:drm-scanout-cursor-shown-p scanout) nil))
   (values))
 
 (defun reset-cursor-plane-calls (scanout)
@@ -3260,7 +3278,8 @@ hide at all -- which is the shape of a test that passes while the code does noth
   "The most recent recorded plane call of KIND, or NIL."
   (find kind (cursor-plane-calls scanout) :key #'cursor-plane-call-kind))
 
-(defmacro with-cursor-plane ((output scanout &key commit-error) &body body)
+(defmacro with-cursor-plane ((output scanout &key commit-error legacy-error atomic-error)
+                            &body body)
   "OUTPUT with a scanout whose CRTC has a cursor plane, recording what it is told.
 
 The real scanout is put back before the body's unwind, so the output is closed the way
@@ -3277,7 +3296,9 @@ it was opened -- a fake teardown would be a test that never closes a card."
                                      :atomic-p t
                                      :plane (drm:drm-scanout-plane ,real)
                                      :cursor-plane (drm::%make-drm-plane :id 103 :type :cursor)
-                                     :commit-error ,commit-error)))
+                                     :commit-error ,commit-error
+                                     :legacy-error ,legacy-error
+                                     :atomic-error ,atomic-error)))
        (unwind-protect
             (progn
               (setf (vt:vt-output-scanout ,output) ,scanout)
@@ -3313,19 +3334,30 @@ it was opened -- a fake teardown would be a test that never closes a card."
         (ok (equal '(64 64) (cursor-plane-picture scanout))
             "the picture is the smallest whole one the plane takes -- not the 256x256
 maximum and not the 16x16 image (D127)")
-        (let ((commit (cursor-plane-call scanout :commit)))
-          (ok (not (null commit)) "and the plane was given a rectangle")
-          (when commit
-            (destructuring-bind (kind x y) commit
+        ;; The show is the asynchronous pair, not a commit: one `set` names the picture,
+        ;; one `move` puts it under the pointer (D129).
+        (let ((set (cursor-plane-call scanout :set)))
+          (ok (not (null set)) "the plane was told which picture to scan")
+          (when set
+            (destructuring-bind (kind handle width height) set
               (declare (ignore kind))
-              (ok (= 50 x) "which starts at the pointer, since the arrow's hotspot is 0,0")
-              (ok (= 40 y) "vertically too")
-              (ok (= 1 (count-cursor-plane-calls scanout :commit))
-                  "one commit: the plane is moved, not restated")
-              (ok (= 1 (count-cursor-plane-calls scanout :upload))
-                  "and the pixels were copied once")))
-          (ok (drm:drm-scanout-cursor-shown-p scanout) "the plane is showing")
-          (ok (drm:drm-scanout-cursor-uploads scanout) "the upload was counted, not just done"))))))
+              (ok (plusp handle) "by a handle the card assigned")
+              (ok (and (= 64 width) (= 64 height))
+                  (format nil "at the picture's own size, ~Dx~D" width height)))))
+        (let ((move (cursor-plane-call scanout :move)))
+          (ok (not (null move)) "and where to put it")
+          (when move
+            (destructuring-bind (kind x y) move
+              (declare (ignore kind))
+              (ok (= 50 x) "at the pointer, since the arrow's hotspot is 0,0")
+              (ok (= 40 y) "vertically too"))))
+        (ok (null (cursor-plane-call scanout :atomic))
+            "no atomic commit: the asynchronous path is what the pointer uses (D129)")
+        (ok (null (cursor-plane-call scanout :hide-atomic)) "and not the atomic hide either")
+        (ok (= 1 (count-cursor-plane-calls scanout :upload))
+            "one upload, and the pixels were copied once")
+        (ok (drm:drm-scanout-cursor-shown-p scanout) "the plane is showing")
+        (ok (drm:drm-scanout-cursor-uploads scanout) "the upload was counted, not just done")))))
 
 (deftest a-pointer-whose-image-is-larger-than-the-screen-is-composited
   ;; D83's refusal, made testable: an image bigger than the output is not a plane
@@ -3365,11 +3397,16 @@ maximum and not the 16x16 image (D127)")
       (ok (eq :plane (vt::vt-output-sync-cursor output compositor))
           "a hidden pointer is still the plane's business")
       (ok (null (drm:drm-scanout-cursor-shown-p scanout)) "the plane was turned off")
-      (ok (= 1 (count-cursor-plane-calls scanout :hide)) "and hiding was what was asked")
-      (ok (null (cursor-plane-call scanout :commit)) "no rectangle was committed")
-      ;; Hiding twice is not two commits: the plane is already off.
+      (let ((hide (cursor-plane-call scanout :set)))
+        (ok (not (null hide)) "and hiding was what was asked")
+        (when hide
+          (destructuring-bind (kind handle width height) hide
+            (declare (ignore kind width height))
+            (ok (zerop handle) "through the legacy ioctl's way of saying no picture (D129)"))))
+      (ok (null (cursor-plane-call scanout :move)) "no position was sent with it")
+      ;; Hiding twice is not two calls: the plane is already off.
       (vt::vt-output-sync-cursor output compositor)
-      (ok (= 1 (count-cursor-plane-calls scanout :hide))
+      (ok (= 1 (count-cursor-plane-calls scanout :set))
           "a pointer already off is not hidden again")
       ;; And a *client's* pointer image is hidden by the same flag.  A plane that
       ;; respected visibility only for the built-in arrow would leave a client's hidden
@@ -3381,14 +3418,15 @@ maximum and not the 16x16 image (D127)")
           "a hidden client pointer still answers :plane, so the frame paints none")
       (ok (null (drm:drm-scanout-cursor-shown-p scanout))
           "and it is not put on the plane either")
-      (ok (null (cursor-plane-call scanout :commit))
+      (ok (null (cursor-plane-call scanout :set))
           "which is how a client's hidden pointer stays hidden")))) 
 
 (deftest a-refused-cursor-commit-costs-a-counter-and-not-the-frame
-  ;; D102's rule, now measured: a card that refuses the plane must leave the session
-  ;; painting the pointer, count the refusal, keep the plane off, and never signal into
-  ;; the frame path.  The bisection D106-D110 added runs here too -- on a scanout whose
-  ;; device answers no ioctl it must be swallowed, because the frame comes first.
+  ;; D102's rule, now measured: a card that refuses both cursor paths must leave the
+  ;; session painting the pointer, count the refusal, keep the plane off, and never
+  ;; signal into the frame path.  The bisection D106-D110 added runs here too -- on a
+  ;; scanout whose device answers no ioctl it must be swallowed, because the frame
+  ;; comes first.
   (with-vt-frames (output compositor :width 200 :height 150)
     (with-cursor-plane (output scanout :commit-error t)
       (reset-cursor-plane-calls scanout)
@@ -3397,11 +3435,14 @@ maximum and not the 16x16 image (D127)")
       (ok (= 1 (vt::vt-output-cursor-errors output)) "the refusal is counted")
       (ok (null (drm:drm-scanout-cursor-shown-p scanout))
           "and the plane is off, so the frame's arrow is not drawn over a stale one")
+      (ok (drm:drm-scanout-cursor-legacy-failed-p scanout)
+          "the asynchronous path is not tried again: the card said no (D129)")
       (vt::vt-output-sync-cursor output compositor)
       (ok (= 2 (vt::vt-output-cursor-errors output)) "a second frame counts a second refusal")
-      (ok (= 2 (count-cursor-plane-calls scanout :commit))
-          "each frame asks the plane once, as it would if it worked")
-      (ok (zerop (count-cursor-plane-calls scanout :hide))
+      (ok (= 2 (count-cursor-plane-calls scanout :atomic))
+          (format nil "and each frame after the refusal went straight to the fallback, ~
+once per frame: ~S" (cursor-plane-calls scanout)))
+      (ok (zerop (count-cursor-plane-calls scanout :hide-atomic))
           "and a plane that never came on is not turned off"))))
 
 (deftest a-dma-buf-pointer-is-named-to-the-plane-and-not-copied
@@ -3553,15 +3594,15 @@ maximum and not the 16x16 image (D127)")
               "the direct row copy is not the path a scaled pointer takes"))
         (ok (equal '(64 64) (cursor-plane-picture scanout))
             "in the smallest picture the plane takes, 64x64")
-        (let ((commit (cursor-plane-call scanout :commit)))
-          (ok (not (null commit)) "and the plane was given a rectangle")
-          (when commit
-            (destructuring-bind (kind x y) commit
+        (let ((move (cursor-plane-call scanout :move)))
+          (ok (not (null move)) "and the plane was given a position")
+          (when move
+            (destructuring-bind (kind x y) move
               (declare (ignore kind))
               (ok (and (= 48 x) (= 37 y))
-                  "placed at the pointer less the hotspot (50-2, 40-3)"))))
-        (ok (equal '(64 64) (cursor-plane-picture scanout))
-            "and the picture it was written into is the 64x64 buffer")
+                  "at the pointer less the hotspot (50-2, 40-3)"))))
+        (ok (= 1 (count-cursor-plane-calls scanout :set))
+            "one `set` for the picture, and the position does not need a second")
         (ok (= 1 (drm:drm-scanout-cursor-buffer-changes scanout))
             "one buffer, made for the arrow the motion before this call left there")
         (ok (drm:drm-scanout-cursor-shown-p scanout) "the plane is showing it")
@@ -3573,8 +3614,8 @@ maximum and not the 16x16 image (D127)")
   ;; made once for every theme cursor at scale 1, and remade only when a pointer needs a
   ;; bigger one.
   (let ((scanout (make-instance 'recording-cursor-scanout
-                                :device nil :crtc-id 0 :connector nil :mode nil
-                                :buffers (vector))))
+                                :device (new-screen-device) :crtc-id 108
+                                :connector nil :mode nil :buffers (vector))))
     (setf (drm:drm-scanout-cursor-picture-max scanout) 256)
     (ok (drm:drm-scanout-ensure-cursor-picture scanout 64 64)
         "the first pointer makes its picture")
@@ -3670,3 +3711,68 @@ maximum and not the 16x16 image (D127)")
         (format nil "the line names what the commit cost: ~A" line))
     (ok (search "once per frame is the cadence" line)
         "and what that costs: a pointer committed per motion sets the loop's pace")))
+
+(deftest a-pointer-that-has-not-moved-is-not-sent-again
+  ;; The asynchronous path exists because a commit costs a vblank (D129).  The other
+  ;; half of that coin is that a frame which asks for the position the plane already has
+  ;; must send nothing: during a window drag every frame asks, and only the frames the
+  ;; pointer actually moved in should reach the kernel.
+  (with-vt-frames (output compositor :width 200 :height 150)
+    (with-cursor-plane (output scanout)
+      (setf (drm:drm-scanout-cursor-picture-max scanout) 256)
+      (cf:inject-pointer-motion compositor 50 40)
+      (ok (eq :plane (vt::vt-output-sync-cursor output compositor)) "the pointer is shown")
+      (let ((moves (drm:drm-scanout-cursor-moves scanout)))
+        (reset-cursor-plane-calls scanout)
+        (ok (eq :plane (vt::vt-output-sync-cursor output compositor))
+            "a second frame with the pointer where it was is still :plane")
+        (ok (null (cursor-plane-call scanout :set)) "and names no picture again")
+        (ok (null (cursor-plane-call scanout :move)) "and sends no position")
+        (ok (= moves (drm:drm-scanout-cursor-moves scanout))
+            "so the move count does not climb on a pointer that is standing still"))
+      ;; A move is a move: one `move`, no `set` (the picture is unchanged).
+      (reset-cursor-plane-calls scanout)
+      (cf:inject-pointer-motion compositor 70 60)
+      (ok (eq :plane (vt::vt-output-sync-cursor output compositor)) "moving it is :plane")
+      (ok (null (cursor-plane-call scanout :set)) "the picture is not re-sent")
+      (let ((move (cursor-plane-call scanout :move)))
+        (ok (and move (= 70 (second move)) (= 60 (third move)))
+            (format nil "one move to the new place: ~S" move)))
+      (ok (= 1 (count-cursor-plane-calls scanout :move)) "exactly one"))))
+
+(deftest a-card-that-refuses-the-legacy-cursor-ioctls-still-shows-the-pointer
+  ;; The asynchronous pair is the fast path, not a requirement: a card that answers
+  ;; EINVAL to `drmModeSetCursor' keeps the atomic commit, and the run says so once
+  ;; (D129).  What must not happen is a pointer that disappears or a frame that dies.
+  (with-vt-frames (output compositor :width 200 :height 150)
+    (with-cursor-plane (output scanout :legacy-error t)
+      (setf (drm:drm-scanout-cursor-picture-max scanout) 256)
+      (cf:inject-pointer-motion compositor 50 40)
+      (reset-cursor-plane-calls scanout)
+      (ok (eq :plane (vt::vt-output-sync-cursor output compositor))
+          "the pointer is on the plane, through the fallback")
+      (ok (drm:drm-scanout-cursor-legacy-failed-p scanout)
+          "and the refusal is remembered")
+      (ok (not (null (drm:drm-scanout-cursor-legacy-failure scanout)))
+          "with the card's own words")
+      (let ((atomic (cursor-plane-call scanout :atomic)))
+        (ok (not (null atomic)) "one atomic commit made the picture")
+        (when atomic
+          (destructuring-bind (kind x y width height) atomic
+            (declare (ignore kind))
+            (ok (and (= 50 x) (= 40 y)) "where the pointer is (50,40)")
+            (ok (and (= 64 width) (= 64 height)) "showing the 64x64 picture"))))
+      (ok (drm:drm-scanout-cursor-shown-p scanout) "the plane is showing it")
+      ;; The next frame does not ask the legacy pair again: a card that refused once is
+      ;; not asked once per frame.
+      (reset-cursor-plane-calls scanout)
+      (cf:inject-pointer-motion compositor 60 50)
+      (ok (eq :plane (vt::vt-output-sync-cursor output compositor)) "it moves too")
+      (ok (null (cursor-plane-call scanout :set)) "and the legacy pair is not tried again")
+      (ok (null (cursor-plane-call scanout :move)) "not even a move")
+      (ok (= 1 (count-cursor-plane-calls scanout :atomic)) "the fallback is what moves it")))
+  (let ((line (drm:format-cursor-legacy-refusal "EINVAL")))
+    (ok (search "legacy cursor ioctls were refused" line)
+        (format nil "the line names the refusal: ~A" line))
+    (ok (search "atomic commit from now on" line)
+        "and what the pointer costs from then on")))
