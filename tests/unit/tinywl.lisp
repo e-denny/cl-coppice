@@ -669,6 +669,7 @@ find the output size -- exactly the link WL_COMPOSITOR.CREATE_SURFACE makes."
                                     :hotplugs 1 :resumes 2 :switches 1 :lost 0
                                     :seatclosed 1 :cursor-errors 0 :cursor-moves 700
                                     :cursor-buffers 2 :cursor-wait 16.6 :cycle-max 43.2
+                                    :seat-max 0.4 :hotplug-max 1.2 :display-max 41.9
                                     :seat 19 :input 18
                                     :consed 4096 :gc 3.25)))
     (ok (search "uptime=60s" line) "uptime in seconds")
@@ -692,6 +693,8 @@ find the output size -- exactly the link WL_COMPOSITOR.CREATE_SURFACE makes."
         "and the slowest cursor commit, because its cost is the pointer's cadence (D128)")
     (ok (search "cyclemax=43.2ms" line)
         "and the slowest cycle, which is the latency everything on the loop shares (D130)")
+    (ok (search "seatmax=0.4ms hotmax=1.2ms dispmax=41.9ms" line)
+        "split into the parts, because one slow part is the answer cyclemax only asks for")
     (ok (search "seat=19 input=18" line)
         "and the descriptors split by owner, because FDS alone cannot say who leaked (D86)")
     (ok (and (search "consed=4096MB" line) (search "gctime=" line))

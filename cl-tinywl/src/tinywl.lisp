@@ -535,7 +535,14 @@ make the parity script meaningless."
    ;; The longest cycle so far, in milliseconds.  A cycle is the loop's unit of
    ;; latency: every subsystem shares it, so a number near a hundred is the answer to
    ;; "why does the pointer feel behind the hand" (D128-D130).
-   (cycle-max-ms :initform 0.0 :accessor session-cycle-max-ms))
+   (cycle-max-ms :initform 0.0 :accessor session-cycle-max-ms)
+   ;; The same number per part of the cycle: the seat (libseat), the cable poll, and our
+   ;; own display cycle (dispatch, frame, flush).  One maximum says the loop is slow;
+   ;; these say *which* part, which is the difference between a card that waits, a
+   ;; client that will not drain, and a compositor that draws too much (D129-D131).
+   (seat-max-ms :initform 0.0 :accessor session-seat-max-ms)
+   (hotplug-max-ms :initform 0.0 :accessor session-hotplug-max-ms)
+   (display-max-ms :initform 0.0 :accessor session-display-max-ms))
   (:documentation
    "A running tinywl: its compositor, and the backend behind it -- nested, or a VT."))
 
@@ -919,8 +926,8 @@ not a leak -- but only allocation and collection time can say so (D63's item 4).
 
 (defun format-stats (&key uptime rss fds frames partial callbacks flips sequence
                            hotplugs resumes switches lost seatclosed direct cursor-errors
-                           cursor-moves cursor-buffers cursor-wait cycle-max seat input
-                           consed gc)
+                           cursor-moves cursor-buffers cursor-wait cycle-max seat-max
+                           hotplug-max display-max seat input consed gc)
   "One line of numbers; the VT-only fields are omitted when the session has no output.
 
 Pure, so its shape is a test: a soak's log is read by eye and by grep, and a field that
@@ -950,6 +957,10 @@ that still had a descriptor, which is worth knowing before reading anything else
 CURSORPLANE is how many times the cursor plane was given the pointer: a run with a
 plane pointer and a run whose pointer is painted both answer cursorerr=0, so the pair is
 what says the plane is *drawing* the pointer rather than merely not refusing to (D113).
+
+SEATMAX, HOTMAX and DISPMAX are the same maximum for the three parts of a cycle: the
+seat's own dispatch, the once-a-second cable poll, and our display cycle (input dispatch,
+the frame, the flush).  One slow part answers the question CYCLEMAX only asks.
 
 CYCLEMAX is the longest reactor cycle so far, in milliseconds.  Every subsystem shares the
 loop, so this is the number that says whether a pointer that feels behind the hand is the
@@ -986,6 +997,8 @@ which is exactly the question a descriptor that survives a switch asks (D86)."
                            (or cursor-wait 0.0) seat input)
                    "")
                (format nil " cyclemax=~,1Fms" (or cycle-max 0.0))
+               (format nil " seatmax=~,1Fms hotmax=~,1Fms dispmax=~,1Fms"
+                       (or seat-max 0.0) (or hotplug-max 0.0) (or display-max 0.0))
                (if consed (format nil " consed=~DMB gctime=~,1Fs" consed gc) "")))
 
 (defun log-screen-path (output)
@@ -1027,6 +1040,9 @@ Nothing said which path a run took until this line existed (D101)."
      :cursor-moves (and scanout (cf.backend.drm:drm-scanout-cursor-moves scanout))
      :cursor-buffers (and scanout (cf.backend.drm:drm-scanout-cursor-buffer-changes scanout))
      :cycle-max (session-cycle-max-ms session)
+     :seat-max (session-seat-max-ms session)
+     :hotplug-max (session-hotplug-max-ms session)
+     :display-max (session-display-max-ms session)
      :cursor-wait (and scanout
                         (* 1000.0
                            (cf.backend.drm:drm-scanout-cursor-commit-max-seconds scanout)))
@@ -1096,40 +1112,62 @@ so ~A was programmed again at ~Dx~D"
            (resume-hardware session)))
         (otherwise nil)))))
 
+(defun note-max (current store function)
+  "Call FUNCTION and, when it took longer than CURRENT milliseconds, store the new maximum.
+
+A part of the cycle is timed the same way the cycle is, so the statistics line can say
+*which* part was slow instead of only that something was (D128-D131)."
+  (let ((started (ffi:monotonic-seconds)))
+    (funcall function)
+    (let ((elapsed (* 1000.0 (- (ffi:monotonic-seconds) started))))
+      (when (> elapsed current)
+        (funcall store elapsed))
+      elapsed)))
+
 (defun advance (session &key (timeout 0.01))
   "Advance SESSION one cycle and return it.
 
 One cycle is: the parent connection (nested only), then our own display.  A caller
 that owns a second loop -- a test, a gate, another compositor -- calls this in its
-own loop; `run' is the loop for a session on its own."
+own loop; `run' is the loop for a session on its own.
+
+The parts are timed, and the cycle is timed as a whole: one maximum says the loop is
+slow, the three say which part of it (D128-D131)."
   (let ((nested (session-nested session))
         (seat (session-seat session))
         (started (ffi:monotonic-seconds)))
-    (prog1
     (cond
-      (nested (nested:nested-dispatch nested :timeout timeout))
+      (nested
+       (nested:nested-dispatch nested :timeout timeout))
       (t
-       ;; The seat first: an enable or disable callback applies to this cycle's
-       ;; frame, and a display cycle that ran first would draw a frame for a screen
-       ;; the provider has already taken away.
+       ;; The seat first: an enable or disable callback applies to this cycle's frame,
+       ;; and a display cycle that ran first would draw a frame for a screen the
+       ;; provider has already taken away.
        ;; The machine may have slept and come back while this loop was not running:
        ;; that is noticed first, because it can change what the screen even is (D63).
        (pump-resume session)
        (when seat
-         (seat:dispatch-session seat :timeout 0))
+         (note-max (session-seat-max-ms session)
+                   (lambda (value) (setf (session-seat-max-ms session) value))
+                   (lambda () (seat:dispatch-session seat :timeout 0))))
        ;; Then the cable, for the same reason: a screen given back or programmed by a
        ;; hotplug is this cycle's frame, not the next one (D62).
-       (pump-hotplug session)
-       (srv:run-once (cf:compositor-display (session-compositor session))
-                     :timeout timeout))))
-      ;; Recorded after the cycle rather than inside it: what a person feels is the
-      ;; time from one iteration to the next, whatever the parts are.
-      (let ((elapsed (* 1000.0 (- (ffi:monotonic-seconds) started))))
-        (when (> elapsed (session-cycle-max-ms session))
-          (setf (session-cycle-max-ms session) elapsed))))
-  (pump-stats session)
-  (take-screenshot session)
-  session)
+       (note-max (session-hotplug-max-ms session)
+                 (lambda (value) (setf (session-hotplug-max-ms session) value))
+                 (lambda () (pump-hotplug session)))
+       (note-max (session-display-max-ms session)
+                 (lambda (value) (setf (session-display-max-ms session) value))
+                 (lambda ()
+                   (srv:run-once (cf:compositor-display (session-compositor session))
+                                 :timeout timeout)))))
+    ;; Recorded after the cycle rather than inside it: what a person feels is the time
+    ;; from one iteration to the next, whatever the parts are.
+    (let ((elapsed (* 1000.0 (- (ffi:monotonic-seconds) started))))
+      (when (> elapsed (session-cycle-max-ms session))
+        (setf (session-cycle-max-ms session) elapsed)))
+    (pump-stats session)
+    (take-screenshot session)
+    session))
 
 (defun run (session &key (timeout 0.05))
   "Run SESSION until it stops: Alt+Esc, a client closing the nested window, or the

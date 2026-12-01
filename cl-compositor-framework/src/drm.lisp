@@ -3240,13 +3240,15 @@ at the vblank that shows it -- and that is the difference between a pointer that
 frame and a pointer that costs an input loop (D128).")
 
 (defun format-cursor-commit-wait (seconds)
-  "One line saying the card made a cursor commit wait, and what that costs (D128).
+  "One line saying the card made a cursor update wait, and what that costs (D128).
 
-Pure, so its shape is a test: a slow commit is a fact about the *cadence* a pointer can be
-shown at, and the line has to say what to do with it rather than only how long it was."
-  (format nil "vt: a cursor commit took ~,1Fms: the card completes a blocking atomic ~
-commit at the vblank that shows it, so committing the pointer once per motion sets the ~
-pace of the input loop -- once per frame is the cadence (D128)"
+Pure, so its shape is a test: a slow update is a fact about the *cadence* a pointer can be
+shown at, and the line has to say what to do with it rather than only how long it was.
+It covers both paths -- the asynchronous pair and the atomic fallback -- because either one
+can be the slow one on a card that disagrees with its documentation (D129)."
+  (format nil "vt: a cursor update took ~,1Fms: the card makes it wait for the vblank ~
+that shows it, so committing the pointer once per motion sets the pace of the input loop -- ~
+once per frame is the cadence (D128, D129)"
           (* 1000 seconds)))
 
 (defun drm-note-cursor-commit-time (scanout seconds)
@@ -3311,10 +3313,15 @@ atomic path -- which is slower and always correct (D129).
 
 Answers two values: whether the plane is showing what was asked, and whether anything
 had to be *sent* to make that true.  A frame that asks for the position the plane is
-already at sends nothing, and the caller does not count it as a move."
+already at sends nothing, and the caller does not count it as a move.
+
+The pair is *timed* with the same instrument as the atomic fallback: "asynchronous" is
+a claim about this card, and the number that says whether it holds is the cycle time
+(D128-D130), so a slow legacy update has to be visible in `cursorwait=` too."
   (handler-case
       (let ((handle (dumb-buffer-handle buffer))
-            (sent nil))
+            (sent nil)
+            (started (wayland.ffi:monotonic-seconds)))
         (unless (and (eql handle (drm-scanout-cursor-legacy-handle scanout))
                      (= width (drm-scanout-cursor-legacy-width scanout))
                      (= height (drm-scanout-cursor-legacy-height scanout)))
@@ -3333,6 +3340,9 @@ already at sends nothing, and the caller does not count it as a move."
           (setf (drm-scanout-cursor-legacy-x scanout) x
                 (drm-scanout-cursor-legacy-y scanout) y
                 sent t))
+        (when sent
+          (drm-note-cursor-commit-time scanout
+                                       (- (wayland.ffi:monotonic-seconds) started)))
         (values t sent))
     (drm-error (condition)
       (setf (drm-scanout-cursor-legacy-failed-p scanout) t
