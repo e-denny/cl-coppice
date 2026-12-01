@@ -3793,3 +3793,28 @@ once per frame: ~S" (cursor-plane-calls scanout)))
     (drm:drm-inventory device)
     (ok (eq t (recording-inventory-probe device))
         "an enumeration that may program the screen still probes")))
+
+(deftest a-repair-too-big-to-copy-is-painted-instead
+  ;; D132: the pixels of a repair come out of the other scanout buffer's *write-combined*
+  ;; mapping, and uncached reads are slow enough that a full-screen repair measured ~300 ms
+  ;; of one cycle on card1 (`dispmax=352.3ms`, `draw=0.0ms`, `cpy=8294400`).  Above the
+  ;; ceiling the frame paints the debt instead: ~16 ms for the same pixels, from the
+  ;; scene, and it is the answer the caller already has when no repairer is offered.
+  (with-vt-frames (output compositor :width 200 :height 150)
+    (declare (ignore compositor))
+    (let ((target (render:make-target 40 30))
+          (debt (render:make-region))
+          (damage (render:make-region)))
+      (unwind-protect
+           (progn
+             ;; A small debt of the same shape is still copied: the rule is the size.
+             (render:region-set-rect debt 0 0 4 4)
+             (ok (not (null (vt:vt-frame-repair-region output debt damage target)))
+                 "a small debt is copied, as D74 argued")
+             (render:region-set-rect debt 0 0 1200 1200)
+             (ok (null (vt:vt-frame-repair-region output debt damage target))
+                 (format nil "a debt of ~D pixels is painted, not copied (ceiling ~D)"
+                         (render:region-area debt) vt:+vt-repair-copy-ceiling+)))
+        (render:destroy-target target)
+        (render:destroy-region debt)
+        (render:destroy-region damage)))))

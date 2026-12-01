@@ -1326,6 +1326,7 @@ the compositor's (D58's DRM-SCANOUT-RENDER is what draws into the buffer).")
    #:make-vt-frame-hooks
    #:install-vt-frame-hooks
    #:vt-frame-repair-region
+   #:+vt-repair-copy-ceiling+
    #:render-vt-output
    #:present-vt-output
    ;; what each buffer may still be trusted to hold (D61)

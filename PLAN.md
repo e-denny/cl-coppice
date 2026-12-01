@@ -844,6 +844,13 @@ that draws every frame.  The poll now asks for the *current* state
 (`drmModeGetConnectorCurrent`) and programming a screen still probes.  The number came from
 D130's `hotmax=`, which was added to rule the poll *out*.
 
+**5m** capped the repair copy (D132).  The seventh walk's `dispmax=352.3ms` frames read
+`draw=0.0ms cpy=8294400`: a full-screen repair copy, and a scanout buffer's mapping is
+write-combined, so 33 MB of uncached reads costs ~300 ms where painting the same pixels
+costs ~16 ms.  A debt above a megapixel is now painted instead of copied; below it D74's
+copy is unchanged.  The *cause* of the big debts -- an empty pointer-only frame still
+advancing the two-frame damage history -- is recorded as the next slice.
+
 ### Phase 6 — `coppice` v1: daily driver (12-17 weeks)
 
 Reduced from 14-20 by D14: the IPC message layer, its schemas and its conformance tests are

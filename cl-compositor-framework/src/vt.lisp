@@ -781,6 +781,19 @@ must either merge it into its own region or draw before the next prepare."
                 (render:region-union region region (cdr entry)))
               region))))))))
 
+(defparameter +vt-repair-copy-ceiling+ (* 1024 1024)
+  "Pixels above which a repair is *painted* instead of copied (D132).
+
+A copy reads the other scanout buffer's mapping, and a dumb buffer's mapping is
+write-combined: measured on card1, a full-screen repair (8.3M pixels, 33 MB) took ~300 ms
+of one cycle -- `dispmax=352.3ms` with `draw=0.0ms` and `cpy=8294400` in the frame log --
+where painting the same region from the scene costs ~16 ms.  Uncached reads are the reason
+the copy that wins for a status line loses for a screen.
+
+Below this ceiling the copy is the cheaper answer and D74's argument holds unchanged: it
+reads no client, so no window can be sampled mid-paint.  Above it the frame paints, which
+is merely slower and always correct.")
+
 (defun vt-frame-repair-region (output required damage target)
   "What of REQUIRED the copy has to supply because the frame will not paint it; or NIL.
 
@@ -792,7 +805,9 @@ therefore the difference, and it is empty -- NIL, no draw at all -- whenever the
 own change covers the debt.
 
 The answer is a region this output owns and reuses; the caller must copy it before the
-next prepare."
+next prepare.  A debt larger than +VT-REPAIR-COPY-CEILING+ answers NIL: those pixels are
+painted, because copying them out of a write-combined mapping costs more than drawing them
+(D132)."
   (when (and required (not (eq damage :full)))
     (let ((scratch (or (vt-output-copy-scratch output)
                        (setf (vt-output-copy-scratch output) (render:make-region)))))
@@ -803,7 +818,11 @@ next prepare."
                                  (render:target-height target)))
         (t (render:region-copy scratch required)))
       (render:region-subtract scratch scratch damage)
-      (unless (render:region-empty-p scratch)
+      ;; A copy of this size is slower than the paint it replaces, because the pixels
+      ;; come out of a write-combined mapping (D132).  Answer NIL -- "not offered" ---
+      ;; and the caller paints the debt, which is what it does when no repairer exists.
+      (unless (or (render:region-empty-p scratch)
+                  (> (render:region-area scratch) +vt-repair-copy-ceiling+))
         scratch))))
 
 (defun vt-output-copy-repair (output buffer target next-frame region)

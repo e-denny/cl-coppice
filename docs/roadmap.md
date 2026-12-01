@@ -405,6 +405,12 @@ explicitly authorized step (it maps a window on the user's desktop).
 - [x] the hotplug poll asks for the current connector state, not a probe (5l, D131): a
       monitor re-read is an EDID read over I2C and measured 185 ms of a 198 ms cycle on
       card1; `hotmax=` in the statistics line is what named it
+- [x] a repair copy capped at a megapixel (5m, D132): the pixels come out of a
+      write-combined scanout mapping, so a full-screen repair measured ~300 ms of a cycle
+      where painting it costs ~16 ms; above the ceiling the frame paints the debt
+- [ ] per-buffer accumulated damage instead of a two-frame history: an empty pointer-only
+      frame still evicts the other buffer, so a drag keeps owing `req=full` and pays a full
+      paint per resize step -- the cause D132 capped the cost of
 - [ ] a dma-buf pointer through that path too: the legacy ioctl takes a handle, and what it
       does with a tiled one is a measurement, not a guess -- today a GPU pointer image is
       still committed the blocking way
