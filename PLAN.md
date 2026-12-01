@@ -865,6 +865,14 @@ and repaired by D74's copy.  What is *not* fixed is the alternation itself: the 
 buffer still does not move on a frame that presents nothing, which is now harmless but is
 why the buffer can be drawn twice in a row.
 
+The eighth walk measured it (`/tmp/cursor-scale2i.log`, 920 frames): of 7 frames whose
+buffer was more than two frames old -- ages 3, 3, 3, 4, 4, 139, 475 -- **none** answered
+`:full`, where the seventh walk's 7 all did, and `req=full` fell to 3 frames inside the
+first four.  Painted pixels halved.  The frame time did not move, and that is the finding:
+the expensive half of the old full repaint was compositing the terminal, not filling the
+screen around it, so the pixels removed were the cheap ones.  The next 4K drag win is the
+composite (`--gl`), not the damage arithmetic.
+
 ### Phase 6 — `coppice` v1: daily driver (12-17 weeks)
 
 Reduced from 14-20 by D14: the IPC message layer, its schemas and its conformance tests are

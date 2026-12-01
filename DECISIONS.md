@@ -7908,12 +7908,18 @@ is a frame that did something else, and the only other thing it does is copy.
 ## D133 -- A buffer owes the frames it missed, because two frames are not the limit
 
 **Date:** 2026-12-01
-**Status:** changed and tested: **619 tests, 0 failed**; `tinywl-parity` passes (headless
-and nested, two real clients); `drm-gate` 55 checks; `gate.sh` 27 passed 2 skipped;
-`check-loads` and purity clean.  **Not measured on card1**: the change is a smaller paint,
-not a different one, and the run that would show it (`req=full` after a skipped flip) is
-the eighth walk, which needs a VT console.  What the seventh walk's log already says is
-below.
+**Status:** changed, tested and **measured on card1**: **619 tests, 0 failed**;
+`tinywl-parity` passes (headless and nested, two real clients); `drm-gate` 55 checks;
+`gate.sh` 27 passed 2 skipped; `check-loads` and purity clean.  The eighth walk
+(`/tmp/cursor-scale2i.log`, 920 frames, pixman, scale 2, 4K) has **7 frames whose buffer was
+more than two frames old -- ages 3, 3, 3, 4, 4, 139 and 475 -- and none of them answered
+`:full`**, where the seventh walk had 7 and all 7 were whole repaints; `req=full` is now 3
+frames, all inside the first four (two first paints and one after a wholesale change).
+Painted pixels halved (10.1% of a screen per frame where the seventh walk was 19.8%),
+copies went 332 -> 178 with the largest at 106,284 px, no change went unpresented in either
+run, and the frame time did not move (`draw` p50 9.9 ms, p95 19.6; `dispmax` 64.5 ms;
+`cursorwait=1.2ms`, `cursorplane` 897 of 920).  Why the time did not move is the honest part
+of this decision, below.
 **Slice:** the cause D132 capped the cost of -- phase 5's damage-accumulation item
 
 D132 left one known waste: a resize step cost a full repaint of 4K, ~16 ms, because the
@@ -7972,9 +7978,34 @@ missed and copies it rather than painting whole.  Under D61's arithmetic that fr
 answered `:full`; the test was written expecting the log, so it fails on the old code for
 the reason the log shows.
 
+**Measured on card1, eighth walk.**  The claim this decision makes is that the debt, not the
+age, decides what is repainted, and the run says so exactly: the same kind of frame (a
+buffer three, four, 139 or 475 frames from its last paint) went from `req=full px=full` to
+`req=158,92,1612,1126 px=1815112` -- the band it missed, painted, 1.8M px instead of 8.3M.
+Nothing under-reported: no frame in either run had a non-empty `chg` with `flip=none`, and
+`px=`/`cpy=` carry a region in every frame where the change was one.
+
+The frame *time*, though, barely moved: `draw` p50 9.8 -> 9.9 ms, p95 19.4 -> 19.6, and the
+band frames cost what the full frames cost (10.7-11.7 ms before, 10.0-11.4 ms after; the one
+24.0 ms frame is a resize that had 5.2M px to paint and would have been a full repaint
+either way).  The reason is worth recording, because it corrects a sentence in D132: the
+expensive part of a full repaint of this scene was never the screen fill.  A 4K clear is
+~6.5M px of background at roughly a nanosecond or two a pixel, while compositing the 1.8M px
+terminal out of its shm buffer is most of the frame.  Painting the band and painting the
+screen around it cost the same because the screen around it was the cheap part.  So D132's
+"painting the same region from the scene costs ~16 ms" was a statement about the client
+composite, not about the copy's alternative -- the copy stays refused above a megapixel,
+and the run confirms the refusal is still the right call: the bands that were painted were
+1.8-5.2M px, and a copy of that reads two write-combined mappings.
+
 **What this does not do.**  It does not make a debt cheap, only correct and as small as the
 changes: a buffer that missed a 4K repaint still owes 4K, and a debt above a megapixel is
-still painted rather than copied (D132).  It does not touch direction, which is still
+still painted rather than copied (D132).  It does not shorten a frame either, and the
+eighth walk says why that is the right expectation: what a full repaint was spending was
+the client composite, which any frame showing that window pays, and only the cheap fill went
+away.  If a drag at 4K is to get faster it is the composite that has to change -- pixman
+compositing a 3228x2252 window is ~10 ms and `--gl` is the documented answer, not a
+damage-tracking one.  It does not touch direction, which is still
 "paint into the buffer the display is not reading, and flip when the pixels changed"; a
 frame that presents nothing still leaves the front buffer where it was, so the *same*
 buffer can be drawn twice in a row -- which is now harmless, but the alternation is not

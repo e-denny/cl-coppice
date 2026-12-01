@@ -420,7 +420,11 @@ explicitly authorized step (it maps a window on the user's desktop).
       falls three frames behind while having missed one band -- `req=full` on 5 of the
       seventh walk's 6 `chg=empty` full repaints, at buffer ages 3, 4, 5, 3 and 105; each
       buffer now owes the union of the changes since it was last drawn, an empty frame
-      adds nothing, and a band is owed as a band and copied
+      adds nothing, and a band is owed as a band; measured on card1 (eighth walk): 7 frames
+      with a buffer >2 frames old went from 7 whole repaints to 0, `req=full` 10 -> 3
+      (startup), painted pixels 19.8% -> 10.1% of a screen per frame -- and `draw` p50
+      unchanged at 9.9 ms, because the old full repaint's cost was the client composite,
+      not the fill
 - [ ] a dma-buf pointer through that path too: the legacy ioctl takes a handle, and what it
       does with a tiled one is a measurement, not a guess -- today a GPU pointer image is
       still committed the blocking way
