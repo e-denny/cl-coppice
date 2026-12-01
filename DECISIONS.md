@@ -7804,7 +7804,9 @@ between two functions that each looked right.
 
 **Date:** 2026-11-30
 **Status:** changed and tested: **615 tests, 0 failed**; `tinywl-parity` passes; `drm-gate` 55
-checks; `check-loads` and purity clean.  Not yet walked on the card with this change.
+checks; `check-loads` and purity clean; **measured on card1** (`/tmp/cursor-scale2h.log`):
+`hotmax=183.1ms` is only the startup re-program -- a first inventory that probes by design
+-- and never grows again, so the once-a-second 185 ms hitch is gone.
 **Slice:** the loop's latency, measured after D128-D130 by the instruments those decisions
 added
 
@@ -7856,7 +7858,12 @@ answer, and none of the three slices before this could have seen it.
 
 **Date:** 2026-11-30
 **Status:** changed and tested: **616 tests, 0 failed**; `tinywl-parity` passes; `drm-gate`
-55 checks; `check-loads` and purity clean.  Not yet walked on the card.
+55 checks; `check-loads` and purity clean; **measured on card1**
+(`/tmp/cursor-scale2h.log`, 811 frames, pixman, scale 2): **not one repair copy above 300k
+pixels**, `dispmax` **74.1 ms** where it was **352.3**, `draw` p50 **9.8 ms** (p95 19.5),
+libinput lag **26-32 ms** where it was **63-297**, `cursorwait=1.3ms`, `cursorplane` 758 of
+790 frames.  What is left is a full repaint per resize step (~10-20 ms) plus the first
+paint of a freshly allocated 4K client pool, which is the damage-accumulation item below.
 **Slice:** the loop's last measured stall, from the seventh walk
 
 The seventh walk (pixman, `/tmp/cursor-scale2g.log`) closed D131 and found the rest:

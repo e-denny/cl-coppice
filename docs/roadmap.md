@@ -397,6 +397,13 @@ explicitly authorized step (it maps a window on the user's desktop).
       fallback chosen once and recorded; a frame that asks for the position the plane
       already has sends nothing, `cursor-moves` counts only sends, and the remembered state
       is forgotten when a VT switch re-programs the screen
+- [x] **the latency arc closed on card1** (D129-D132, 811 frames of `--drm --scale 2`
+      pixman): the pointer is on its plane with an asynchronous commit (`cursorwait=1.3ms`),
+      a drag sends one configure per frame, the cable poll no longer probes a monitor
+      (`hotmax` = the startup reprogram only), and no repair copies above 300k pixels
+      remain (`dispmax` 352.3 -> 74.1 ms, libinput lag 297 -> 26-32 ms).  What is left is
+      work, not a stall: a full repaint per resize step plus the first paint of a client's
+      new 4K pool
 - [x] a configure sent once per cycle, not once per motion (5k, D130): a resize asks a
       client to allocate a buffer the size of the window, so a drag at 1000 Hz was hundreds
       of allocations a second and caught up with the hand only after it stopped;
