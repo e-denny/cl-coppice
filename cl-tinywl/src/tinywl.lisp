@@ -531,7 +531,11 @@ make the parity script meaningless."
    (screenshot-frame :initarg :screenshot-frame :initform 60
                      :reader session-screenshot-frame)
    (screenshot-taken-p :initform nil :accessor session-screenshot-taken-p)
-   (started-at :initarg :started-at :initform 0 :reader session-started-at))
+   (started-at :initarg :started-at :initform 0 :reader session-started-at)
+   ;; The longest cycle so far, in milliseconds.  A cycle is the loop's unit of
+   ;; latency: every subsystem shares it, so a number near a hundred is the answer to
+   ;; "why does the pointer feel behind the hand" (D128-D130).
+   (cycle-max-ms :initform 0.0 :accessor session-cycle-max-ms))
   (:documentation
    "A running tinywl: its compositor, and the backend behind it -- nested, or a VT."))
 
@@ -915,7 +919,8 @@ not a leak -- but only allocation and collection time can say so (D63's item 4).
 
 (defun format-stats (&key uptime rss fds frames partial callbacks flips sequence
                            hotplugs resumes switches lost seatclosed direct cursor-errors
-                           cursor-moves cursor-buffers cursor-wait seat input consed gc)
+                           cursor-moves cursor-buffers cursor-wait cycle-max seat input
+                           consed gc)
   "One line of numbers; the VT-only fields are omitted when the session has no output.
 
 Pure, so its shape is a test: a soak's log is read by eye and by grep, and a field that
@@ -946,6 +951,11 @@ CURSORPLANE is how many times the cursor plane was given the pointer: a run with
 plane pointer and a run whose pointer is painted both answer cursorerr=0, so the pair is
 what says the plane is *drawing* the pointer rather than merely not refusing to (D113).
 
+CYCLEMAX is the longest reactor cycle so far, in milliseconds.  Every subsystem shares the
+loop, so this is the number that says whether a pointer that feels behind the hand is the
+compositor waiting for something (a commit, a flip, a configure) or the input arriving late
+for another reason (D128-D130).
+
 CURSORWAIT is the longest a single cursor commit took, in milliseconds (D128); the scanout
 keeps seconds, and the multiplication happens here so the line says what a person reads
 (the first version passed seconds to a formatter printing milliseconds, so a 5.3 ms commit
@@ -975,6 +985,7 @@ which is exactly the question a descriptor that survives a switch asks (D86)."
                            (or cursor-errors 0) (or cursor-moves 0) (or cursor-buffers 0)
                            (or cursor-wait 0.0) seat input)
                    "")
+               (format nil " cyclemax=~,1Fms" (or cycle-max 0.0))
                (if consed (format nil " consed=~DMB gctime=~,1Fs" consed gc) "")))
 
 (defun log-screen-path (output)
@@ -1015,6 +1026,7 @@ Nothing said which path a run took until this line existed (D101)."
      :cursor-errors (and output (vt:vt-output-cursor-errors output))
      :cursor-moves (and scanout (cf.backend.drm:drm-scanout-cursor-moves scanout))
      :cursor-buffers (and scanout (cf.backend.drm:drm-scanout-cursor-buffer-changes scanout))
+     :cycle-max (session-cycle-max-ms session)
      :cursor-wait (and scanout
                         (* 1000.0
                            (cf.backend.drm:drm-scanout-cursor-commit-max-seconds scanout)))
@@ -1091,7 +1103,9 @@ One cycle is: the parent connection (nested only), then our own display.  A call
 that owns a second loop -- a test, a gate, another compositor -- calls this in its
 own loop; `run' is the loop for a session on its own."
   (let ((nested (session-nested session))
-        (seat (session-seat session)))
+        (seat (session-seat session))
+        (started (ffi:monotonic-seconds)))
+    (prog1
     (cond
       (nested (nested:nested-dispatch nested :timeout timeout))
       (t
@@ -1108,6 +1122,11 @@ own loop; `run' is the loop for a session on its own."
        (pump-hotplug session)
        (srv:run-once (cf:compositor-display (session-compositor session))
                      :timeout timeout))))
+      ;; Recorded after the cycle rather than inside it: what a person feels is the
+      ;; time from one iteration to the next, whatever the parts are.
+      (let ((elapsed (* 1000.0 (- (ffi:monotonic-seconds) started))))
+        (when (> elapsed (session-cycle-max-ms session))
+          (setf (session-cycle-max-ms session) elapsed))))
   (pump-stats session)
   (take-screenshot session)
   session)
