@@ -19,7 +19,8 @@
                     (#:ffi #:wayland.ffi)
                     (#:io #:wayland.io)
                     (#:wire #:wayland.wire)
-                    (#:reactor #:wayland.reactor))
+                    (#:reactor #:wayland.reactor)
+                    (#:wp #:wayland.protocol))
   (:documentation "Tests for wayland.server: socket, accept, ids, dispatch, teardown."))
 
 (in-package #:wayland.test.server)
@@ -2341,3 +2342,67 @@ resources, not a history of everything it ever made")
              (ok (= before (length (srv:client-resources client)))
                  "the second destroy is the no-op it claims to be"))
         (ffi:close-fd socket)))))
+
+;;; ---------------------------------------------------------------------------
+;;; A configure flood is a resize that lags behind the hand (D130)
+;;; ---------------------------------------------------------------------------
+
+(defun a-configure-shell (display)
+  "A client over a socket pair, a shell with a toplevel role, and the toplevel.
+
+A socket pair rather than the display's own listener: what this asks is what the
+*shell* sends, and a real peer would only add a handshake to the question."
+  (multiple-value-bind (server-fd peer-fd) (ffi:make-socket-pair)
+    (let* ((client (make-instance 'srv:client :id 77 :display display :fd server-fd))
+           (surface (make-instance 'cf:cf-surface :client client :id 21
+                                                :interface nil :version 1))
+           ;; The generated interfaces, not NIL: a configure is a real event and the
+           ;; opcode is looked up in the interface's own event table.
+           (shell (make-instance 'srv:xdg-surface :client client :id 11
+                                                   :interface (wp:find-interface "xdg_surface")
+                                                   :version 1))
+           (toplevel (make-instance 'srv:xdg-toplevel :client client :id 12
+                                                        :interface (wp:find-interface "xdg_toplevel")
+                                                        :version 1)))
+      (setf (srv:xdg-surface-role shell) toplevel
+            (srv:xdg-surface-role-name shell) :toplevel
+            (srv:xdg-surface-surface shell) surface
+            (srv:xdg-toplevel-shell-surface toplevel) shell)
+      (values client peer-fd shell toplevel))))
+
+(deftest a-resize-drag-sends-one-configure-per-cycle
+  ;; A drag calls REQUEST-TOPLEVEL-SIZE once per motion event -- a thousand times a
+  ;; second -- and each configure makes a client allocate a buffer the size of the
+  ;; window and redraw it.  The queue of sizes is why a resize catches up with the
+  ;; pointer only after the hand stops (D130).
+  (with-display (display)
+    (multiple-value-bind (client peer shell toplevel) (a-configure-shell display)
+      (declare (ignore client))
+      (unwind-protect
+           (progn
+             (ok (zerop (srv:xdg-toplevel-configure-count toplevel))
+                 "no configure has been sent")
+             (srv:request-toplevel-size toplevel 400 300)
+             (srv:request-toplevel-size toplevel 500 200)
+             (srv:request-toplevel-size toplevel 640 480)
+             (ok (zerop (srv:xdg-toplevel-configure-count toplevel))
+                 "asking three times in one cycle sends nothing yet")
+             (ok (equal '(640 480) (srv:xdg-surface-pending-configure shell))
+                 "and the newest size is what is waiting")
+             (ok (srv:xdg-surface-configure-queued-p shell)
+                 "with one idle queued to send it")
+             (srv:run-once display :timeout 0)
+             (ok (= 1 (srv:xdg-toplevel-configure-count toplevel))
+                 "the cycle sent one configure, not three")
+             (ok (and (= 640 (srv:xdg-toplevel-configure-width toplevel))
+                      (= 480 (srv:xdg-toplevel-configure-height toplevel)))
+                 "carrying the size the drag ended on")
+             (ok (null (srv:xdg-surface-pending-configure shell))
+                 "and nothing is left pending")
+             ;; The next cycle is its own configure: a drag that keeps moving keeps
+             ;; being asked, once a cycle.
+             (srv:request-toplevel-size toplevel 700 500)
+             (srv:run-once display :timeout 0)
+             (ok (= 2 (srv:xdg-toplevel-configure-count toplevel))
+                 "a second cycle is a second configure"))
+        (ffi:close-fd peer)))))

@@ -143,6 +143,59 @@ leave this function.  Returns the serial, or NIL when the shell is gone."
                  (resource-id shell) width height states serial)
     serial))
 
+(defun request-configure (shell &key (width 0) (height 0))
+  "Ask for a configure, and send one per reactor cycle with the newest size asked for.
+
+An interactive resize calls this once per motion event -- a thousand times a second on a
+mouse that reports that fast -- and every configure makes a client allocate a buffer the
+size of the window and redraw it.  Sending them all is how a resize ends up *behind* the
+hand: the client chases a queue of sizes and the window catches up with the pointer only
+after the drag has stopped, which is exactly what a person sees as a resize that lags
+(D130).
+
+So the *size* is what is remembered, and one idle per cycle sends it.  The state array is
+taken at send time, not at request time, so a focus change that arrives between the ask
+and the end of the cycle is in the configure that goes out -- and the size is the newest
+ask, so an activation configure cannot ship a size a drag has already replaced (the parity
+gate caught exactly that: a focus change mid-drag sent the old size and the client came
+back 200x150).
+
+Answers the request's own truth -- whether the shell is alive -- and not the serial,
+because the serial does not exist until the cycle ends."
+  (unless (and (shell-alive-p shell) (not (resource-destroyed-p shell)))
+    (return-from request-configure nil))
+  (setf (xdg-surface-pending-configure shell) (list width height))
+  (unless (xdg-surface-configure-queued-p shell)
+    (setf (xdg-surface-configure-queued-p shell) t)
+    (let ((display (resource-display shell)))
+      (wayland.reactor:add-idle
+       (display-reactor display)
+       (lambda ()
+         (setf (xdg-surface-configure-queued-p shell) nil)
+         (let ((request (xdg-surface-pending-configure shell)))
+           (when (and request (shell-alive-p shell) (not (resource-destroyed-p shell)))
+             (setf (xdg-surface-pending-configure shell) nil)
+             (destructuring-bind (width height) request
+               (let ((role (xdg-surface-role shell)))
+                 (send-configure shell
+                                 :width width :height height
+                                 :states (when (typep role 'xdg-toplevel)
+                                           (toplevel-state-array role)))))))))))
+  t)
+
+(defun toplevel-wanted-size (toplevel)
+  "The size the next configure for TOPLEVEL should carry; two values.
+
+A resize that has been asked for but not sent is the *newest* word on the size -- the
+toplevel's own slots only know what was last sent -- so an activation configure in the
+same cycle repeats the drag's size rather than undoing it (D130)."
+  (let* ((shell (xdg-toplevel-shell-surface toplevel))
+         (pending (and shell (xdg-surface-pending-configure shell))))
+    (if pending
+        (values (first pending) (second pending))
+        (values (xdg-toplevel-configure-width toplevel)
+                (xdg-toplevel-configure-height toplevel)))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; wl_surface role hooks
 ;;; ---------------------------------------------------------------------------
@@ -732,10 +785,9 @@ resetting the window to 0x0, 'you choose'.  The state array comes from the
 compositor's own flags, so a focused fullscreen window stays both."
   (let ((shell (xdg-toplevel-shell-surface toplevel)))
     (when (and shell (shell-alive-p shell))
-      (send-configure shell
-                      :width (max 0 width)
-                      :height (max 0 height)
-                      :states (toplevel-state-array toplevel)))))
+      ;; Requested, not sent: a drag asks on every motion and the client must not be
+      ;; made to allocate a buffer per pixel (D130).
+      (request-configure shell :width (max 0 width) :height (max 0 height)))))
 
 (defmethod xdg-toplevel.show-window-menu ((toplevel xdg-toplevel) seat serial x y)
   (declare (ignore seat x y))
@@ -926,10 +978,11 @@ shrink it."
   (let ((shell (xdg-toplevel-shell-surface toplevel)))
     (when (and shell (shell-alive-p shell))
       (setf (xdg-toplevel-activated-p toplevel) (and activated t))
-      (send-configure shell
-                      :width (xdg-toplevel-configure-width toplevel)
-                      :height (xdg-toplevel-configure-height toplevel)
-                      :states (toplevel-state-array toplevel)))))
+      ;; The size a drag has already asked for wins over the size last sent: this is
+      ;; the same configure queue as the drag's, so it coalesces with it instead of
+      ;; overtaking it with a stale size (D130).
+      (multiple-value-bind (width height) (toplevel-wanted-size toplevel)
+        (request-configure shell :width width :height height)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; xdg_surface.get_popup and xdg_popup

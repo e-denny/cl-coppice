@@ -397,6 +397,11 @@ explicitly authorized step (it maps a window on the user's desktop).
       fallback chosen once and recorded; a frame that asks for the position the plane
       already has sends nothing, `cursor-moves` counts only sends, and the remembered state
       is forgotten when a VT switch re-programs the screen
+- [x] a configure sent once per cycle, not once per motion (5k, D130): a resize asks a
+      client to allocate a buffer the size of the window, so a drag at 1000 Hz was hundreds
+      of allocations a second and caught up with the hand only after it stopped;
+      `REQUEST-CONFIGURE` sends the newest size at the end of the cycle, and
+      `TOPLEVEL-WANTED-SIZE` keeps a focus change from undoing a pending resize
 - [ ] a dma-buf pointer through that path too: the legacy ioctl takes a handle, and what it
       does with a tiled one is a measurement, not a guess -- today a GPU pointer image is
       still committed the blocking way

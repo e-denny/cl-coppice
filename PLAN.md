@@ -829,6 +829,14 @@ re-programs it.  Still open: a **dma-buf** pointer uses the blocking path (its t
 question is its own measurement), and the rest of D83's list -- async flips, in-fence
 commits, overlay planes.
 
+**5k** coalesced the configure (D130), which 5j's walk asked for: with the pointer free,
+the remaining complaint was that a resize caught up with the hand only after the drag
+stopped.  A configure is a buffer allocation for a client, and a drag asked for a new size
+on every motion event -- hundreds a second for a 4K-sized surface.  `REQUEST-CONFIGURE`
+remembers the size and sends it once per reactor cycle, or the frame, which is the same
+clock D128 put the plane's commit on; the state array is taken at send time, so a focus
+change cannot ship a size a drag has already replaced (the parity gate found exactly that).
+
 ### Phase 6 — `coppice` v1: daily driver (12-17 weeks)
 
 Reduced from 14-20 by D14: the IPC message layer, its schemas and its conformance tests are

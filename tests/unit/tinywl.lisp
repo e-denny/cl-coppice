@@ -180,15 +180,24 @@ find the output size -- exactly the link WL_COMPOSITOR.CREATE_SURFACE makes."
   ;; SET-TOPLEVEL-ACTIVATED recomputes the state array from the compositor's flags.
   ;; Echoing only `activated' would tell a focused fullscreen client it is neither,
   ;; and resetting the size would shrink the window on every focus change.
+  ;;
+  ;; A configure is *requested* and sent at the end of the cycle (D130), so each
+  ;; assertion runs one cycle first -- that is the interface now, not a workaround.
   (with-tinywl (tinywl :width 512 :height 400)
     (multiple-value-bind (toplevel) (fake-toplevel tinywl)
       (xdg-shell:xdg-toplevel.set-fullscreen toplevel nil)
       (srv:set-toplevel-activated toplevel t)
+      ;; No frame: this asks what the *shell* sends, and the fake window's buffer has
+      ;; no pool to draw from.  The configure idle is its own idle and runs anyway.
+      (setf (cf.backend.headless:compositor-dirty-p tinywl) nil)
+      (srv:run-once (cf:compositor-display tinywl) :timeout 0)
       (ok (equal (list 512 400 (list xdg-shell:+xdg-toplevel-state-fullscreen+
                                      xdg-shell:+xdg-toplevel-state-activated+))
                  (first (configure-shapes toplevel)))
           "active and fullscreen, at the output's size")
       (srv:set-toplevel-activated toplevel nil)
+      (setf (cf.backend.headless:compositor-dirty-p tinywl) nil)
+      (srv:run-once (cf:compositor-display tinywl) :timeout 0)
       (ok (equal (list 512 400 (list xdg-shell:+xdg-toplevel-state-fullscreen+))
                  (first (configure-shapes toplevel)))
           "losing focus drops activated and keeps fullscreen"))))

@@ -294,6 +294,11 @@ waiting on (so that a pong can be matched to a ping)."))
    (last-acked-serial :initform nil :accessor xdg-surface-last-acked-serial)
    (ack-count :initform 0 :accessor xdg-surface-ack-count)
    (window-geometry :initform nil :accessor xdg-surface-window-geometry)
+   ;; A configure that has been asked for and not sent yet, and whether the idle that
+   ;; sends it is queued.  A resize drag asks thousands of times a second and a client
+   ;; redraws for each one, so the asks are coalesced to one configure per cycle (D130).
+   (pending-configure :initform nil :accessor xdg-surface-pending-configure)
+   (configure-queued-p :initform nil :accessor xdg-surface-configure-queued-p)
    (mapped-p :initform nil :accessor xdg-surface-mapped-p)
    ;; NIL once the wl_surface it was created for is gone: the role outliving its
    ;; surface makes every configure a no-op rather than a write to a dead id.

@@ -564,7 +564,10 @@ protocol content (surfaces, shm, seats) arrives in phase 2.")
    #:xdg-surface-last-acked-serial
    #:xdg-surface-ack-count
    #:xdg-surface-window-geometry
+   #:xdg-surface-pending-configure
+   #:xdg-surface-configure-queued-p
    #:xdg-surface-mapped-p
+   #:request-configure
    #:xdg-surface-live-p
    #:xdg-toplevel-shell-surface
    #:xdg-toplevel-title
