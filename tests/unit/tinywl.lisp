@@ -659,7 +659,7 @@ find the output size -- exactly the link WL_COMPOSITOR.CREATE_SURFACE makes."
                                     :flips 700 :sequence 700
                                     :hotplugs 1 :resumes 2 :switches 1 :lost 0
                                     :seatclosed 1 :cursor-errors 0 :cursor-moves 700
-                                    :cursor-buffers 2
+                                    :cursor-buffers 2 :cursor-wait 16.6
                                     :seat 19 :input 18
                                     :consed 4096 :gc 3.25)))
     (ok (search "uptime=60s" line) "uptime in seconds")
@@ -679,6 +679,8 @@ find the output size -- exactly the link WL_COMPOSITOR.CREATE_SURFACE makes."
         "with the plane's own moves beside them, because a painted pointer also answers cursorerr=0 (D113)")
     (ok (search "cursorbuf=2" line)
         "and the pictures the plane's buffer was replaced for, so right-sizing is measured (D127)")
+    (ok (search "cursorwait=16.6ms" line)
+        "and the slowest cursor commit, because its cost is the pointer's cadence (D128)")
     (ok (search "seat=19 input=18" line)
         "and the descriptors split by owner, because FDS alone cannot say who leaked (D86)")
     (ok (and (search "consed=4096MB" line) (search "gctime=" line))

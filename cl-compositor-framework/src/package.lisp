@@ -890,6 +890,12 @@ project keeps rather than works around.")
    #:drm-scanout-cursor-size
    #:drm-scanout-cursor-picture-max
    #:drm-scanout-cursor-buffer-changes
+   #:drm-scanout-cursor-commit-seconds
+   #:drm-scanout-cursor-commit-max-seconds
+   #:drm-scanout-cursor-slow-commits
+   #:drm-note-cursor-commit-time
+   #:format-cursor-commit-wait
+   #:+cursor-commit-slow-seconds+
    #:drm-scanout-cursor-uploads
    #:drm-scanout-cursor-moves
    #:drm-scanout-cursor-shown-p

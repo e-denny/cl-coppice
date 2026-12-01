@@ -3640,3 +3640,33 @@ maximum and not the 16x16 image (D127)")
           "the new picture is the size that was asked for")
       (ok (null (drm:drm-cursor-commit-picture scanout))
           "and nothing is shown until an upload says what is in it"))))
+
+(deftest a-cursor-commit-that-made-us-wait-is-a-number-and-a-reason
+  ;; D128: the plane's commit is synchronous -- on card1 it finishes at the vblank that
+  ;; shows it -- and that cost is what decides whether a pointer can be committed per
+  ;; motion.  The number is kept so a run can read it, and the first slow commit says
+  ;; what it means, once, because the pointer repeats per motion.
+  (let ((scanout (make-instance 'recording-cursor-scanout
+                                :device nil :crtc-id 0 :connector nil :mode nil
+                                :buffers (vector))))
+    (drm:drm-note-cursor-commit-time scanout 0.0004)
+    (ok (= 0 (drm:drm-scanout-cursor-slow-commits scanout))
+        "a commit that only did the work is not a wait")
+    (drm:drm-note-cursor-commit-time scanout 0.0166)
+    (ok (= 1 (drm:drm-scanout-cursor-slow-commits scanout))
+        "a commit the card made us wait a frame for is counted")
+    (ok (> (drm:drm-scanout-cursor-commit-max-seconds scanout) 0.01)
+        "and the worst one is kept for the statistics line")
+    (drm:drm-note-cursor-commit-time scanout 0.0166)
+    (ok (= 2 (drm:drm-scanout-cursor-slow-commits scanout))
+        "a second slow commit is counted, not explained again")
+    (drm:drm-note-cursor-commit-time scanout 0.0002)
+    (ok (< (drm:drm-scanout-cursor-commit-seconds scanout) 0.001)
+        "the last commit's cost is its own number")
+    (ok (> (drm:drm-scanout-cursor-commit-max-seconds scanout) 0.01)
+        "which does not lower the worst one"))
+  (let ((line (drm:format-cursor-commit-wait 0.0166)))
+    (ok (search "16.6ms" line)
+        (format nil "the line names what the commit cost: ~A" line))
+    (ok (search "once per frame is the cadence" line)
+        "and what that costs: a pointer committed per motion sets the loop's pace")))

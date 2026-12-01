@@ -804,6 +804,20 @@ destroyed (D125's rule, one plane down).  Evidence is 609 unit tests and the rec
 scanout D111 built; the card's own answer is the next hardware run, `cursor=plane` on a
 scale-2 output with `cursorbuf=` flat.
 
+**5i** was forced by 5h's first successful walk (D128).  With the pointer on the plane at
+scale 2, every frame said `cursor=plane` and the session was unusable -- libinput "event
+processing lagging behind by 581ms" -- because a blocking atomic commit completes at the
+vblank that shows it, and `inject-pointer-motion` committed once per motion.  D83's
+docstring had claimed a blocking commit does not wait for a vblank; what it had never had
+was an idle compositor with a plane-drawn pointer.  The pointer is now committed by the
+frame, at the position a burst of motions ended on (one commit per reactor cycle, which is
+the output's own cadence), `mark-dirty` queues one idle per cycle instead of one per ask,
+and the commit's own cost is a number: `cursorwait=` in the statistics line, plus a line
+saying what the first slow one means.  What is still open, and now measured to matter, is
+the **asynchronous** cursor update -- D83's leftover: the legacy cursor ioctls or an atomic
+commit with `NONBLOCK` and a completion event, so the plane can update without the loop
+waiting at all.
+
 ### Phase 6 — `coppice` v1: daily driver (12-17 weeks)
 
 Reduced from 14-20 by D14: the IPC message layer, its schemas and its conformance tests are

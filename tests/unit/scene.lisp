@@ -245,9 +245,11 @@ into it; it failed 100% of the time before targets moved to foreign memory (D35)
 
 (deftest a-pointer-a-backend-draws-is-not-painted-into-the-frame
   ;; A DRM session with a cursor plane (D83) draws the pointer over the frame instead
-  ;; of into it: the frame must contain none of it, and a motion the plane handled must
-  ;; not ask for a frame at all.  Both are asserted with a *mover* -- the function a
-  ;; backend installs -- so that the compositor's half is tested without a screen.
+  ;; of into it: the frame must contain none of it, and the plane -- not the motion path
+  ;; -- is what is asked.  Both are asserted with a *mover* -- the function a backend
+  ;; installs -- so that the compositor's half is tested without a screen.  A motion
+  ;; does ask for a frame since D128: the plane's commit is synchronous, so the frame is
+  ;; where it belongs, and a burst of motions is one question to the backend.
   (with-compositor (compositor :width 32 :height 32)
     (let ((asked 0))
       (setf (cf:compositor-cursor-mover compositor)
@@ -258,11 +260,17 @@ into it; it failed 100% of the time before targets moved to foreign memory (D35)
       (cf:render-frame compositor)
       (ok (= #xFF000000 (cf:frame-pixel compositor 6 8))
           "a frame drawn with the pointer on a plane has no pointer in it")
-      ;; From here the pointer is the plane's business, so a motion is not a frame.
+      ;; From here the pointer is the plane's business -- but the plane is asked by the
+      ;; frame, so a motion asks for one, and two motions in a cycle are one question to
+      ;; the backend: the commit is synchronous, and the output's own cadence is what it
+      ;; can afford (D128).
       (cf:inject-pointer-motion compositor 6 6)
-      (ok (not (cf.backend.headless:compositor-dirty-p compositor))
-          "and moving it did not dirty the output")
-      (ok (= 3 asked) "the backend was asked each time (once per motion, once per frame)")
+      (cf:inject-pointer-motion compositor 7 6)
+      (ok (cf.backend.headless:compositor-dirty-p compositor)
+          "a motion a plane will handle still asks for a frame")
+      (ok (= 1 asked) "and the backend is not asked by the motion itself")
+      (cf:render-frame compositor)
+      (ok (= 2 asked) "one frame, one question -- wherever the burst of motions ended")
       ;; A mover that cannot draw this pointer answers :scene, and the software cursor
       ;; comes back -- the fallback is a keyword, not a crash.
       (setf (cf:compositor-cursor-mover compositor) (lambda () :scene))

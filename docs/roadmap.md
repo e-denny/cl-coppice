@@ -388,6 +388,13 @@ explicitly authorized step (it maps a window on the user's desktop).
       buffer-scale-2 or scale-2-output pointer reaches the plane instead of the frame
       (which was D112's deliberate gap), and a GPU pointer image outside the plane's rule
       is painted with a reason said once and `cursorbuf=` counting buffer replacements
+- [x] the pointer is committed by the frame, not by the motion (5i, D128): a blocking
+      atomic commit completes at the vblank that shows it, so per-motion commits starved
+      the input loop (libinput: 581 ms behind); one commit per reactor cycle, at the
+      position the burst ended on, `cursorwait=` in the statistics line
+- [ ] an **asynchronous** cursor update (D83's leftover): the legacy
+      `drmModeSetCursor`/`drmModeMoveCursor` path, or an atomic commit with `NONBLOCK` and
+      a completion event, so the plane can update without the loop waiting
 - [ ] overlay planes: the third kind is listed and typed, and nothing assigns one yet, so
       a fullscreen client still goes through the compositor's frame (direct scanout below
       is the other half of that question)

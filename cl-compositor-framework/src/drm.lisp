@@ -2429,6 +2429,13 @@ gets an idle one, because then there is nothing of its own to take."
    ;; different picture size.  Right-sizing a pointer is only a saving if it does not
    ;; churn, so the number is in the statistics line and a run is the evidence (D127).
    (cursor-buffer-changes :initform 0 :accessor drm-scanout-cursor-buffer-changes)
+   ;; What the last cursor commit cost, the most any commit cost, and how many of them
+   ;; the card made us wait for.  A blocking atomic commit finishes at the vblank that
+   ;; shows it, so on card1 a commit is ~16 ms -- which is fine once a frame and fatal
+   ;; once a motion event (D128).  Numbers, because the lag is otherwise a feeling.
+   (cursor-commit-seconds :initform 0 :accessor drm-scanout-cursor-commit-seconds)
+   (cursor-commit-max-seconds :initform 0 :accessor drm-scanout-cursor-commit-max-seconds)
+   (cursor-slow-commits :initform 0 :accessor drm-scanout-cursor-slow-commits)
    (master-p :initarg :master-p :initform nil :accessor drm-scanout-master-p)
    ;; What the CRTC was doing immediately after the restore, read through GETCRTC
    ;; while this process still held the card.  It is not the same question as "what
@@ -3199,6 +3206,35 @@ asked about."
                                                                (show-scaled)))
         (values bare full)))))
 
+(defconstant +cursor-commit-slow-seconds+ 0.004
+  "A cursor commit slower than this is the card making us wait, not doing the work.
+
+One plane, one framebuffer, one rectangle: the work is a handful of registers.  What
+takes milliseconds is the *commit's own completion* -- a blocking atomic commit finishes
+at the vblank that shows it -- and that is the difference between a pointer that costs a
+frame and a pointer that costs an input loop (D128).")
+
+(defun format-cursor-commit-wait (seconds)
+  "One line saying the card made a cursor commit wait, and what that costs (D128).
+
+Pure, so its shape is a test: a slow commit is a fact about the *cadence* a pointer can be
+shown at, and the line has to say what to do with it rather than only how long it was."
+  (format nil "vt: a cursor commit took ~,1Fms: the card completes a blocking atomic ~
+commit at the vblank that shows it, so committing the pointer once per motion sets the ~
+pace of the input loop -- once per frame is the cadence (D128)"
+          (* 1000 seconds)))
+
+(defun drm-note-cursor-commit-time (scanout seconds)
+  "Record what a cursor commit cost, and say once when the card made us wait for it."
+  (setf (drm-scanout-cursor-commit-seconds scanout) seconds)
+  (when (> seconds (drm-scanout-cursor-commit-max-seconds scanout))
+    (setf (drm-scanout-cursor-commit-max-seconds scanout) seconds))
+  (when (> seconds +cursor-commit-slow-seconds+)
+    (incf (drm-scanout-cursor-slow-commits scanout))
+    (when (= 1 (drm-scanout-cursor-slow-commits scanout))
+      (wayland.server:log-message :warn "~A" (format-cursor-commit-wait seconds))))
+  (values seconds))
+
 (defgeneric drm-scanout-commit-cursor (scanout x y)
   (:documentation
    "Put the cursor plane at (X, Y) showing the plane's own buffer, whole.  A generic
@@ -3269,8 +3305,10 @@ nonblocking hide straight after a nonblocking show is EBUSY, and a blocking one 
                              :crtc-x x :crtc-y y
                              :crtc-width buffer-width :crtc-height buffer-height)
       ;; Blocking: see this function's docstring.  Nothing waits for a pointer, but
-      ;; two unsynchronised commits on one plane are refused with EBUSY.
-      (handler-case (atomic-commit device request 0)
+      ;; two unsynchronised commits on one plane are refused with EBUSY.  What the wait
+      ;; costs is measured, because it is the number that decides the cadence (D128).
+      (let ((started (wayland.ffi:monotonic-seconds)))
+        (handler-case (atomic-commit device request 0)
         (drm-error (condition)
           ;; EINVAL names nothing, so the first refusal is bisected into its two halves
           ;; -- once, because the refusal then repeats every frame (D106).  TEST_ONLY
@@ -3283,7 +3321,8 @@ nonblocking hide straight after a nonblocking show is EBUSY, and a blocking one 
                                                buffer-width buffer-height
                                                :framebuffer-width buffer-width
                                                :framebuffer-height buffer-height)))
-          (error condition))))
+          (error condition)))
+        (drm-note-cursor-commit-time scanout (- (wayland.ffi:monotonic-seconds) started))))
     (incf (drm-scanout-cursor-moves scanout))
     (setf (drm-scanout-cursor-shown-p scanout) t)
     t))
@@ -3314,18 +3353,20 @@ that shape of traffic (D83)."
                              :src-width src-width :src-height src-height
                              :crtc-x x :crtc-y y
                              :crtc-width width :crtc-height height)
-      (handler-case (atomic-commit device request 0)
-        (drm-error (condition)
-          ;; Same bisection as the dumb-buffer path, with the client's framebuffer -- the
-          ;; number the probe is asking about is this one's (D106).
-          (unless (drm-scanout-cursor-probed-p scanout)
-            (setf (drm-scanout-cursor-probed-p scanout) t)
-            (ignore-errors
-              (drm-scanout-probe-cursor-commit scanout framebuffer x y width height
-                                               src-width src-height
-                                               :framebuffer-width src-width
-                                               :framebuffer-height src-height)))
-          (error condition))))
+      (let ((started (wayland.ffi:monotonic-seconds)))
+        (handler-case (atomic-commit device request 0)
+          (drm-error (condition)
+            ;; Same bisection as the dumb-buffer path, with the client's framebuffer --
+            ;; the number the probe is asking about is this one's (D106).
+            (unless (drm-scanout-cursor-probed-p scanout)
+              (setf (drm-scanout-cursor-probed-p scanout) t)
+              (ignore-errors
+                (drm-scanout-probe-cursor-commit scanout framebuffer x y width height
+                                                 src-width src-height
+                                                 :framebuffer-width src-width
+                                                 :framebuffer-height src-height)))
+            (error condition)))
+        (drm-note-cursor-commit-time scanout (- (wayland.ffi:monotonic-seconds) started))))
     (incf (drm-scanout-cursor-moves scanout))
     (setf (drm-scanout-cursor-shown-p scanout) t)))
 

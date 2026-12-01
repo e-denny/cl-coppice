@@ -185,6 +185,11 @@ SLOT-VALUE shows a different one."))
    ;; client -> the wl_output resource that client bound, for wl_surface.enter.
    (outputs :initform (make-hash-table) :reader compositor-outputs)
    (dirty-p :initform t :accessor compositor-dirty-p)
+   ;; Whether a frame has been asked for and the idle that draws it is still queued.
+   ;; A motion asks for a frame (D128), and a 1000 Hz mouse would otherwise push a
+   ;; thousand idle closures into one cycle to do one render: this is the flag that
+   ;; makes "ask again" free.
+   (frame-idle-queued-p :initform nil :accessor compositor-frame-idle-queued-p)
    (frame-count :initform 0 :accessor compositor-frame-count)
    ;; What the frame is drawn with (D69).  The reference renderer unless a caller
    ;; names another, so a phase-4 session is unchanged and a GPU session passes its
@@ -615,14 +620,19 @@ node at all (CURSOR-SURFACE-P, SURFACE-POINTER-IMAGE-P)."
 
 One render per cycle however many commits or pointer moves arrived in it (D24),
 and the flush after it, because frame callbacks and cursor moves produce events
-outside any client's readable event (D27)."
+outside any client's readable event (D27).  Asking twice in one cycle queues one
+frame: the flag is cleared when that idle runs, not when it is queued, so a motion
+that arrives while the frame is still pending costs a store and nothing else."
   (setf (compositor-dirty-p compositor) t)
-  (reactor:add-idle
-   (srv:display-reactor (compositor-display compositor))
-   (lambda ()
-     (when (compositor-dirty-p compositor)
-       (render-frame compositor)
-       (srv:flush-all (compositor-display compositor))))))
+  (unless (compositor-frame-idle-queued-p compositor)
+    (setf (compositor-frame-idle-queued-p compositor) t)
+    (reactor:add-idle
+     (srv:display-reactor (compositor-display compositor))
+     (lambda ()
+       (setf (compositor-frame-idle-queued-p compositor) nil)
+       (when (compositor-dirty-p compositor)
+         (render-frame compositor)
+         (srv:flush-all (compositor-display compositor)))))))
 
 (defun request-frame (compositor)
   "Ask for a frame at the end of this reactor cycle.
@@ -789,9 +799,13 @@ so the frame about to be drawn must not paint one.  :SCENE means it does not (no
 plane, no output, an image a plane cannot sample) and the frame must.  Both are
 answers; NIL is the third, for a compositor with no mover at all, and it means :SCENE.
 
-Called before the draw (RENDER-FRAME, next to SYNC-CURSOR-IMAGE) and after a motion
-that no frame will follow, because a pointer that waits for a client to damage
-something lags every drag (D83)."
+Called before the draw (RENDER-FRAME, next to SYNC-CURSOR-IMAGE).  It is *only* called
+there: a motion asks for a frame instead of calling it, because a cursor plane's commit
+is synchronous -- on card1 it finishes at the vblank that shows it -- and one commit per
+motion event let a 1000 Hz mouse outrun the loop by half a second a second, while one
+commit per frame is the cadence the output has anyway (D128).  A frame is already
+coalesced to one per cycle (D24), so a burst of motions costs one commit, at the last
+position, and a drag that no client damaged still gets its frame."
   (let ((mover (compositor-cursor-mover compositor)))
     (let ((answer (if (null mover) :scene (or (funcall mover) :scene))))
       (unless (eq answer (compositor-cursor-plane-p compositor))
@@ -1140,11 +1154,12 @@ takes the pointer away (D43), and the one case where nothing can continue."
         (update-pointer compositor)
         (multiple-value-bind (grab-x grab-y) (clamp-pointer compositor x y)
           (grab:grab-motion grab grab-x grab-y))))
-  ;; The cursor moved, so the frame changed even if no client did anything -- unless
-  ;; a plane draws the pointer, in which case the frame did not change at all and
-  ;; marking it dirty would be paying for a picture that is already on screen (D83).
-  (when (eq :scene (sync-hardware-cursor compositor))
-    (mark-dirty compositor)))
+  ;; The pointer moved, so ask for a frame -- always, even when a plane will draw the
+  ;; pointer and the frame ends up painting nothing.  That is the point: the plane is
+  ;; asked once, at the end of the cycle, with the position the burst of motions ended
+  ;; on, instead of once per event which its synchronous commit cannot afford (D128).
+  ;; A frame with nothing to paint costs a prepare pass and no flip (D61).
+  (mark-dirty compositor))
 
 (defun inject-pointer-leave (compositor)
   "The pointer is no longer over the output at all: park it, drop the focus, end a grab.
@@ -1159,10 +1174,9 @@ where 'the pointer is outside' really does mean 'there is no pointer any more'."
   (when (compositor-grab compositor)
     (end-active-grab compositor :reason :pointer-left-output))
   (update-pointer compositor)
-  ;; A plane is told the pointer is gone and the frame is left alone; a composited
-  ;; pointer has to be erased by the next frame, so that one is marked dirty (D83).
-  (when (eq :scene (sync-hardware-cursor compositor))
-    (mark-dirty compositor)))
+  ;; Whether a plane is told or the frame erases it, the frame is where it happens --
+  ;; the same cadence a motion uses (D128).
+  (mark-dirty compositor))
 
 (defparameter +pointer-buttons+
   '((:left . #x110) (:right . #x111) (:middle . #x112)))

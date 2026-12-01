@@ -915,7 +915,7 @@ not a leak -- but only allocation and collection time can say so (D63's item 4).
 
 (defun format-stats (&key uptime rss fds frames partial callbacks flips sequence
                            hotplugs resumes switches lost seatclosed direct cursor-errors
-                           cursor-moves cursor-buffers seat input consed gc)
+                           cursor-moves cursor-buffers cursor-wait seat input consed gc)
   "One line of numbers; the VT-only fields are omitted when the session has no output.
 
 Pure, so its shape is a test: a soak's log is read by eye and by grep, and a field that
@@ -946,6 +946,11 @@ CURSORPLANE is how many times the cursor plane was given the pointer: a run with
 plane pointer and a run whose pointer is painted both answer cursorerr=0, so the pair is
 what says the plane is *drawing* the pointer rather than merely not refusing to (D113).
 
+CURSORWAIT is the longest a single cursor commit took, in milliseconds (D128).  A blocking
+atomic commit finishes at the vblank that shows it, so a number near a frame period is the
+card telling the compositor what a pointer update costs; the input loop's cadence is what
+pays it, which is why the pointer is committed once per frame and not once per motion.
+
 CURSORBUF is how many times the plane's buffer was replaced to hold a different picture
 size (D127).  A pointer is padded into the smallest picture the plane takes, which is
 64x64 for every theme cursor at scale 1 and 128x128 at scale 2, so a run whose buffer
@@ -962,10 +967,10 @@ which is exactly the question a descriptor that survives a switch asks (D86)."
                (if flips (format nil " flips=~D sequence=~D" flips sequence) "")
                (if hotplugs (format nil " cables=~D resumes=~D" hotplugs resumes) "")
                (if switches
-                   (format nil " switches=~D lost=~D seatclosed=~D direct=~D cursorerr=~D cursorplane=~D cursorbuf=~D seat=~@[~D~] input=~@[~D~]"
+                   (format nil " switches=~D lost=~D seatclosed=~D direct=~D cursorerr=~D cursorplane=~D cursorbuf=~D cursorwait=~,1Fms seat=~@[~D~] input=~@[~D~]"
                            switches lost (or seatclosed 0) (or direct 0)
                            (or cursor-errors 0) (or cursor-moves 0) (or cursor-buffers 0)
-                           seat input)
+                           (or cursor-wait 0.0) seat input)
                    "")
                (if consed (format nil " consed=~DMB gctime=~,1Fs" consed gc) "")))
 
@@ -1007,6 +1012,7 @@ Nothing said which path a run took until this line existed (D101)."
      :cursor-errors (and output (vt:vt-output-cursor-errors output))
      :cursor-moves (and scanout (cf.backend.drm:drm-scanout-cursor-moves scanout))
      :cursor-buffers (and scanout (cf.backend.drm:drm-scanout-cursor-buffer-changes scanout))
+     :cursor-wait (and scanout (cf.backend.drm:drm-scanout-cursor-commit-max-seconds scanout))
      :seat (and seat (seat:session-open-device-count seat))
      :input (and input (hash-table-count (cf:input-driver-open-fds input)))
      :consed (self-consed-mb)
