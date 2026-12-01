@@ -270,7 +270,7 @@ that will draw frames."
                                  (check (cf.backend.drm:drm-scanout-upload-cursor
                                          scanout image 8 8)
                                         "an 8x8 ARGB image fit the plane's buffer")
-                                 (cf.backend.drm:drm-scanout-commit-cursor scanout 8 8 64 64)
+                                 (cf.backend.drm:drm-scanout-commit-cursor scanout 8 8)
                                  (check (cf.backend.drm:drm-scanout-cursor-shown-p scanout)
                                         "the pointer is on the plane at (8,8), in a 64x64 picture")
                                  (check (and (= 1 (cf.backend.drm:drm-scanout-cursor-uploads scanout))

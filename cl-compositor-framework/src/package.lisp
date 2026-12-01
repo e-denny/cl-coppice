@@ -906,6 +906,7 @@ project keeps rather than works around.")
    #:format-cursor-scale-probe
    #:drm-cursor-plane-rect
    #:drm-cursor-buffer-fits-p
+   #:drm-cursor-commit-picture
    #:drm-cursor-picture-size
    #:drm-cursor-capability-size
    #:+cursor-picture-floor+

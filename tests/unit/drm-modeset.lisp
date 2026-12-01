@@ -3205,20 +3205,18 @@ pointer has been given, the way a real scanout remembers its dumb buffer (D127).
     (incf (drm:drm-scanout-cursor-buffer-changes scanout)))
   t)
 
-(defmethod drm:drm-scanout-commit-cursor ((scanout recording-cursor-scanout)
-                                          x y width height)
-  (push (list :commit x y width height) (cursor-plane-calls scanout))
+(defmethod drm:drm-scanout-commit-cursor ((scanout recording-cursor-scanout) x y)
+  (push (list :commit x y) (cursor-plane-calls scanout))
   (when (cursor-commit-error scanout)
     (error 'drm:drm-error :operation :mode-atomic-commit
                           :errno 22 :path "fake"))
-  ;; The real method shows the buffer whole, so it answers NIL unless the picture the
-  ;; caller names is the buffer's.  The fake cannot ask its own dim dumb buffer, so it
-  ;; asks what it was given: a commit for a picture nothing was made for, or a picture
-  ;; below the plane's floor, is the shape the card refuses (D110, D127).
+  ;; The real method shows the buffer whole, so it answers NIL unless a picture exists --
+  ;; nothing uploaded, or nothing ensured, is not a commit (D112, D127).  The size it
+  ;; shows is the buffer's, which is why it takes no size at all: D127's first card run
+  ;; failed precisely because the commit was told one and asked for another.
   (unless (and (drm:drm-scanout-cursor-written-width scanout)
-               (equal (list width height) (cursor-plane-picture scanout))
-               (>= width drm:+cursor-picture-floor+)
-               (>= height drm:+cursor-picture-floor+))
+               (cursor-plane-picture scanout)
+               (>= (first (cursor-plane-picture scanout)) drm:+cursor-picture-floor+))
     (return-from drm:drm-scanout-commit-cursor nil))
   (incf (drm:drm-scanout-cursor-moves scanout))
   (setf (drm:drm-scanout-cursor-shown-p scanout) t)
@@ -3312,16 +3310,16 @@ it was opened -- a fake teardown would be a test that never closes a card."
               (ok (and (= width (cf.scene:node-width node))
                        (= height (cf.scene:node-height node)))
                   (format nil "at the image's own size, ~Dx~D" width height)))))
+        (ok (equal '(64 64) (cursor-plane-picture scanout))
+            "the picture is the smallest whole one the plane takes -- not the 256x256
+maximum and not the 16x16 image (D127)")
         (let ((commit (cursor-plane-call scanout :commit)))
           (ok (not (null commit)) "and the plane was given a rectangle")
           (when commit
-            (destructuring-bind (kind x y width height) commit
+            (destructuring-bind (kind x y) commit
               (declare (ignore kind))
               (ok (= 50 x) "which starts at the pointer, since the arrow's hotspot is 0,0")
               (ok (= 40 y) "vertically too")
-              (ok (and (= 64 width) (= 64 height))
-                  (format nil "as the smallest whole picture the plane takes, ~Dx~D -- ~
-not the 256x256 maximum nor the 16x16 image (D127)" width height))
               (ok (= 1 (count-cursor-plane-calls scanout :commit))
                   "one commit: the plane is moved, not restated")
               (ok (= 1 (count-cursor-plane-calls scanout :upload))
@@ -3553,16 +3551,15 @@ not the 256x256 maximum nor the 16x16 image (D127)" width height))
                           width height))))
           (ok (null (cursor-plane-call scanout :upload-rows))
               "the direct row copy is not the path a scaled pointer takes"))
+        (ok (equal '(64 64) (cursor-plane-picture scanout))
+            "in the smallest picture the plane takes, 64x64")
         (let ((commit (cursor-plane-call scanout :commit)))
           (ok (not (null commit)) "and the plane was given a rectangle")
           (when commit
-            (destructuring-bind (kind x y width height) commit
+            (destructuring-bind (kind x y) commit
               (declare (ignore kind))
               (ok (and (= 48 x) (= 37 y))
-                  "placed at the pointer less the hotspot (50-2, 40-3)")
-              (ok (and (= 64 width) (= 64 height))
-                  (format nil "in the smallest picture the plane takes, ~Dx~D"
-                          width height)))))
+                  "placed at the pointer less the hotspot (50-2, 40-3)"))))
         (ok (equal '(64 64) (cursor-plane-picture scanout))
             "and the picture it was written into is the 64x64 buffer")
         (ok (= 1 (drm:drm-scanout-cursor-buffer-changes scanout))
@@ -3593,3 +3590,53 @@ not the 256x256 maximum nor the 16x16 image (D127)" width height))
                (remove-if-not (lambda (call) (eq (cursor-plane-call-kind call) :picture))
                               (reverse (cursor-plane-calls scanout))))
         "and the run can read both pictures out of the log")))
+
+(deftest the-cursor-commit-shows-the-buffer-it-was-given
+  ;; D127's first run on card1: 616 frames of `cursor=frame`, `cursorplane=0`,
+  ;; `cursorerr=0`, `cursorbuf=1` -- and no refusal in the log to explain any of it.
+  ;; The commit asked for "the plane's buffer" without saying which picture, which made
+  ;; a 256x256 buffer *over* the 64x64 one the caller had just written, zeroed what the
+  ;; buffer held, and answered NIL.  Two answers to one question, and the commit had the
+  ;; stale one; so it now reads the buffer and takes no size at all.
+  (let* ((device (new-screen-device))
+         (scanout (make-instance 'drm:drm-scanout
+                                 :device device :crtc-id 108 :connector nil :mode nil
+                                 :buffers (vector) :atomic-p t
+                                 :cursor-plane (drm::%make-drm-plane :id 103 :type :cursor))))
+    (setf (drm:drm-scanout-cursor-picture-max scanout) 256)
+    (ok (null (drm:drm-cursor-commit-picture scanout))
+        "a plane with no buffer is nothing to show")
+    (drm:drm-scanout-ensure-cursor-buffer scanout :size 64)
+    (ok (null (drm:drm-cursor-commit-picture scanout))
+        "a buffer nothing has been written into is nothing to show")
+    (setf (drm:drm-scanout-cursor-written-width scanout) 32
+          (drm:drm-scanout-cursor-written-height scanout) 32)
+    (multiple-value-bind (buffer width height) (drm:drm-cursor-commit-picture scanout)
+      (ok (eq buffer (drm:drm-scanout-cursor-buffer scanout))
+          "the commit shows the buffer that was uploaded into, not another one")
+      (ok (and (= 64 width) (= 64 height))
+          "whole, at the buffer's own size, whatever image it holds"))
+    (ok (equal '(:create-dumb 64 64 32) (find-call device :create-dumb))
+        "reading the picture asks the card for nothing")
+    (ok (= 1 (count :create-dumb (call-kinds device)))
+        "and one buffer is made, once, for the 64x64 picture")
+    (ok (not (drm:drm-scanout-cursor-cleared-p scanout))
+        "which is not trusted to be clear until something writes it")
+    ;; A pointer that needs a bigger picture replaces the buffer exactly once, and the
+    ;; new one starts with nothing to show -- the commit's signal that an upload is due.
+    (let ((first-buffer (drm:drm-scanout-cursor-buffer scanout)))
+      (drm:drm-scanout-ensure-cursor-picture scanout 128 128)
+      (ok (= 2 (count :create-dumb (call-kinds device)))
+          "a bigger picture makes one more buffer")
+      (ok (not (eq first-buffer (drm:drm-scanout-cursor-buffer scanout)))
+          "the old one is replaced, not resized")
+      (ok (= 1 (drm:drm-scanout-cursor-buffer-changes scanout))
+          "and the replacement is counted")
+      (ok (and (find-call device :remove-framebuffer)
+               (find-call device :destroy-dumb))
+          "the old framebuffer and buffer were given back")
+      (ok (= 128 (drm:dumb-buffer-width
+                  (drm:drm-scanout-cursor-buffer scanout)))
+          "the new picture is the size that was asked for")
+      (ok (null (drm:drm-cursor-commit-picture scanout))
+          "and nothing is shown until an upload says what is in it"))))

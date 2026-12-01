@@ -3199,28 +3199,42 @@ asked about."
                                                                (show-scaled)))
         (values bare full)))))
 
-(defgeneric drm-scanout-commit-cursor (scanout x y width height)
+(defgeneric drm-scanout-commit-cursor (scanout x y)
   (:documentation
-   "Put the cursor plane at (X, Y) showing the plane's own buffer at WIDTH x HEIGHT.  A generic function so that a scanout which records its kernel calls
-can answer it, which is the only way this path is testable without a card (D111)."))
+   "Put the cursor plane at (X, Y) showing the plane's own buffer, whole.  A generic
+function so that a scanout which records its kernel calls can answer it, which is the
+only way this path is testable without a card (D111)."))
 
-(defmethod drm-scanout-commit-cursor ((scanout drm-scanout) x y width height)
-  "Show the cursor plane's buffer whole at (X, Y), if the pointer is WIDTH x HEIGHT.
+(defun drm-cursor-commit-picture (scanout)
+  "The buffer a whole-buffer cursor commit shows, and its size; NIL when there is none.
+
+The picture is the buffer and the buffer is the picture, so it is *read* here and never
+made: D127's first run on card1 failed because this method asked for the plane's buffer
+without a size, which made a 256x256 buffer over the 64x64 picture the caller had just
+written -- and answered NIL on every frame with no refusal to show for it, so the only
+symptom was `cursor=frame` 616 times and `cursorbuf=1`.
+
+Answers NIL when there is no buffer, or when nothing has been written into it: an
+uploaded image is what makes a commit worth sending (D112)."
+  (let ((buffer (drm-scanout-cursor-buffer scanout)))
+    (when (and buffer (plusp (drm-scanout-cursor-written-width scanout)))
+      (values buffer
+              (dumb-buffer-width buffer)
+              (dumb-buffer-height buffer)))))
+
+(defmethod drm-scanout-commit-cursor ((scanout drm-scanout) x y)
+  "Show the cursor plane's buffer whole at (X, Y).
 
 The picture is the **whole buffer**, sampled from (0,0) and shown at the buffer's own
 size, one buffer pixel to one device pixel.  That is the shape this card demands: its
 cursor plane takes pictures of 64x64 and up and refuses a subrectangle of a larger one
 (D110), so the plane's buffer is made the picture's size and the pointer's image is
 written into its corner -- the buffer becomes the pointer, instead of the pointer being
-cropped out of the buffer (D112).
+cropped out of the buffer (D112).  The caller sizes the buffer before it uploads
+(DRM-SCANOUT-ENSURE-CURSOR-PICTURE) and this method only reads it, because a commit
+that *chose* a size would be a second answer to the same question.
 
-WIDTH and HEIGHT are the picture's size, which is the buffer's: the caller has already
-scaled the pointer into the buffer (D127), so the two numbers agree and the commit is
-exactly 1:1.  They are the caller's check rather than the rectangle's -- a commit for a
-picture the buffer is not would be the plane scaling by an amount nobody asked for --
-so a mismatch answers NIL and the scene paints the pointer instead.
-
-Returns true when the plane is showing the pointer, NIL when it declined to.
+Returns true when the plane is showing the pointer, NIL when there is nothing to show.
 
 One request, one property per fact: the plane's CRTC, its framebuffer, the source
 rectangle (which part of the buffer to sample) and the destination rectangle (where
@@ -3237,16 +3251,13 @@ what it costs is the plane's own update and nothing else.  Measured on vkms: a
 nonblocking hide straight after a nonblocking show is EBUSY, and a blocking one is not."
   (let* ((device (drm-scanout-device scanout))
          (plane-id (drm-plane-id (drm-scanout-cursor-plane scanout)))
-         (buffer (drm-scanout-ensure-cursor-buffer scanout))
-         (buffer-width (dumb-buffer-width buffer))
-         (buffer-height (dumb-buffer-height buffer))
-         ;; What the buffer actually holds, which is the size the picture appears at.
-         (image-width (drm-scanout-cursor-written-width scanout))
-         (image-height (drm-scanout-cursor-written-height scanout)))
-    (unless (and (plusp image-width)
-                 (= width buffer-width) (= height buffer-height))
-      ;; Nothing uploaded yet, or a picture the buffer is not: both are the scene's
-      ;; business, and neither is worth a commit (D112, D127).
+         (buffer nil)
+         (buffer-width 0)
+         (buffer-height 0))
+    (multiple-value-setq (buffer buffer-width buffer-height)
+      (drm-cursor-commit-picture scanout))
+    (unless buffer
+      ;; Nothing uploaded yet: the scene's business, and not worth a commit (D112).
       (return-from drm-scanout-commit-cursor nil))
     (with-atomic-request (request device)
       (atomic-set-plane device request plane-id "CRTC_ID" (drm-scanout-crtc-id scanout))
@@ -3268,9 +3279,10 @@ nonblocking hide straight after a nonblocking show is EBUSY, and a blocking one 
             (setf (drm-scanout-cursor-probed-p scanout) t)
             (ignore-errors
               (drm-scanout-probe-cursor-commit scanout (dumb-buffer-framebuffer-id buffer)
-                                               x y width height width height
-                                               :framebuffer-width (dumb-buffer-width buffer)
-                                               :framebuffer-height (dumb-buffer-height buffer))))
+                                               x y buffer-width buffer-height
+                                               buffer-width buffer-height
+                                               :framebuffer-width buffer-width
+                                               :framebuffer-height buffer-height)))
           (error condition))))
     (incf (drm-scanout-cursor-moves scanout))
     (setf (drm-scanout-cursor-shown-p scanout) t)

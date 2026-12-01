@@ -1570,8 +1570,7 @@ call would cons per motion (docs/memory-and-rendering.md §11)."
                       (unless (and (drm:drm-scanout-ensure-cursor-picture scanout picture picture)
                                    (funcall upload device-width device-height))
                         (return-from vt-output-cursor-plane-update :scene))
-                      (if (drm:drm-scanout-commit-cursor scanout device-x device-y
-                                                        picture picture)
+                      (if (drm:drm-scanout-commit-cursor scanout device-x device-y)
                           :plane
                           :scene)))))
              (case kind
