@@ -591,8 +591,9 @@ unexplained rather than fixed.
   `direct=t` on 891 of 893 frames for 30 s, `lost=0`, zero refusals, the pointer on its own
   plane, 30 fps -- D115, D118, D120-D126.  A fullscreen client is configured at the output's
   size, the dmabuf feedback is the plane's scannable set, the framebuffer is named with its
-  modifier, and a client framebuffer is retired rather than released.  What is left is the
-  disengage half -- a popup over a directly scanned client -- and a soak).
+  modifier, and a client framebuffer is retired rather than released.  The disengage half
+  has its client, its unit test and its clause (D135); what is left is the card run and a
+  soak).
 - `wl_shm` gains the remaining formats and `wl_shm.release`.
 
 **Exit gate**
@@ -693,9 +694,18 @@ that real client itself as its fifth case (buffer is a `DMABUF-BUFFER`, its red 
 the frame: 29 checks).  Feedback objects landed as **D134**: version 5 when the session can
 name its two devices (the card's dev_t for the plane's tranche, the render node's for the
 sampling one), version 3 with the old events when it cannot, and clause 29's seventh case is
-`weston-simple-dmabuf-feedback` allocating from the table (36 checks).  What it deliberately
-does not have yet: the v6 sampling-device request, multi-plane *fourccs* (YUV still needs the
-conversion shader), y-invert and interlaced flags.  Version 3 turned out to be enough for both kinds of GPU
+`weston-simple-dmabuf-feedback` allocating from the table (36 checks).  **5d's last sentence
+landed as D135**: the popup-disengage half needed a client nobody had -- one that holds a
+fullscreen dma-buf toplevel and an `xdg_popup` at once -- so `tests/c-client/wayland-dmabuf-popup-client.c`
+was written for it (a timer, not a click: the measurement happens on a VT), clause 29's
+eighth case runs it headless and counts the menu's pixels over the window's and none after
+the dismissal (43 checks), and the unit suite pins the transition itself against a recording
+card: the decision answers `:items`, the framebuffer and the import are given back, the
+screen contents are forgotten, and the same buffer is imported and named to the plane again
+when the menu closes.  What the slice still owes is the card run
+(`scripts/dmabuf-popup-run.sh`, from the console).  What it deliberately does not have yet:
+the v6 sampling-device request, multi-plane *fourccs* (YUV still needs the conversion
+shader), y-invert and interlaced flags.  Version 3 turned out to be enough for both kinds of GPU
 client, measured: nautilus on VT 2 draws through a `DMABUF-BUFFER` at buffer scale 2 (GTK
 4, Mesa EGL, its own GBM allocation; D79), and `vkcube --wsi wayland` presents from
 `DMABUF-BUFFER` swapchain images under RADV (D80) -- the Vulkan path that never asks for

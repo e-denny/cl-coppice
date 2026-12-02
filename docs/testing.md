@@ -917,7 +917,8 @@ Phase 5's fourth piece adds the twenty-ninth:
 
 29. **A client hands us a dma-buf and we draw it** (`scripts/render-dmabuf-gate.sh`,
     `scripts/dmabuf-client.lisp`, `scripts/render-dmabuf-gate.lisp`).  The protocol half
-    of phase 5d (D72, D77).  A Lisp client allocates a 64x48 XRGB8888 libdrm dumb buffer
+    of phase 5d (D72, D77), with the feedback case (D134) and the menu-over-a-dma-buf-window
+    case (D135) at the end.  A Lisp client allocates a 64x48 XRGB8888 libdrm dumb buffer
     (pitch 256), writes four quadrants into it — red top-left, blue top-right, white
     bottom-left, green bottom-right — exports it with `drmPrimeHandleToFD`, and describes
     plane 0 through `zwp_linux_dmabuf_v1`: `create_params`, `add` (the descriptor goes as
@@ -964,9 +965,25 @@ Phase 5's fourth piece adds the twenty-ninth:
     debug output lists the two tranches it received, it allocates a GBM buffer from the
     preferred one, and the gate requires the surface's buffer to be a `DMABUF-BUFFER` with
     its window on screen (7,500 non-black pixels).  Its picture is deliberately still, so
-    the animation check is off for this case: the protocol is what it tests.  **Thirty-six
-    checks** in all.  A machine with no card or no usable EGL answers **77** and the
-    clause skips.
+    the animation check is off for this case: the protocol is what it tests.  The
+    **eighth** case is D135's, and it is phase 5's second sentence as far as a headless
+    session can carry it: `tests/c-client/wayland-dmabuf-popup-client.c` — a C fixture,
+    built here from the vendored XML exactly as the popup gate's client is — maps a
+    fullscreen, opaque, dma-buf toplevel, redraws it every frame, opens an `xdg_popup`
+    over it after two seconds, and destroys the popup two seconds later, all on a timer
+    because the card run that follows happens on a VT where nobody can inject a click.
+    The gate requires the window's buffer to be a `DMABUF-BUFFER`, waits for the menu to
+    map, and then counts the frame it took while the menu was up: **9,600 magenta
+    pixels** of the popup over **20,400 blue pixels** of the window — the window is under
+    the menu, not replaced by it — and after the popup is destroyed the same frame has
+    **no magenta pixel at all** and the window in its third-phase colour (**29,271 red
+    pixels**).  The menu is `wl_shm` and the window is a dma-buf, which is the shape a
+    real application has; the *direct-scanout* half of that sentence (the plane letting
+    the buffer go on `:items`) is the unit suite's, because a headless session has no
+    plane to refuse, and the card run's, because only a card can measure a flip.
+    **Forty-three checks** in all.  A machine with no card or no usable EGL answers
+    **77** and the clause skips; the fixture's own case skips when there is no compiler
+    or no libdrm, and the rest of the clause still runs.
     The client and the compositor share one image but not one reactor: the gate pumps both
     sockets each turn and photographs the frame the first time the client's surface is
     mapped, which is the D76 rule applied to a second kind of client buffer.
@@ -1263,10 +1280,28 @@ Preconditions the automated clauses cannot arrange for themselves:
       version 5, 2026-12-01**: `/tmp/out22.log` + `/tmp/frames22.log`, GL, 3840x2160 at
       scale 2, `weston-simple-vulkan -f -o`: `direct=t` on **1460 of 1464** frames,
       `lost=2`, both at the engage transition and both refused `(room)`; every direct frame
-      reads `draw=0.0ms` with the client's pixels on the plane.  Still unwalked: the
-      disengage half -- a popup over the directly scanned client.
+      reads `draw=0.0ms` with the client's pixels on the plane.  The disengage half has
+      its own item below, because it needed a client nobody had yet (D135).
       **Look at the screen** as well:
       `direct=` proves the card took the buffer, not that it holds the right picture
+- [ ] the disengage half of that sentence (D135): `./scripts/dmabuf-popup-run.sh` from the
+      console.  It builds `tests/c-client/wayland-dmabuf-popup-client.c` (a C fixture: a
+      fullscreen, opaque dma-buf toplevel that opens an `xdg_popup` and destroys it on a
+      timer, because nobody can inject a click on a VT), takes the screen with
+      `tinywl --drm --gl --scale 2`, runs the fixture against it, and then reads the one
+      interleaved log -- the compositor's `vt-frame` lines (via `TINYWL_FRAME_LOG=1`), its
+      `no direct scanout (kind)` lines, and the client's three phase lines, in the order
+      they happened.  What a pass says: `drawing with gles2; zwp_linux_dmabuf_v1 at
+      version 5`; the client handed over a buffer the size of the screen at the output's
+      scale (`buffer 3840x2160 ... buffer_scale 2` on this machine); phase direct had
+      `direct=t` frames; `phase popup` brought exactly one
+      `no direct scanout (items): 2 things are drawn, not one client window` and **no**
+      `direct=t` frame; and `phase settle` saw `direct=t` again, so the plane took the
+      window's buffer back.  `--control` is the same run without the menu, and asks only
+      that nothing disengaged.  Logs land under `/tmp/cl-wayland-popup-run.*/`
+      (`tinywl.log` interleaved, plus `frames.log` and `client.log` split out), and
+      `--analyse <log>` re-reads one without taking the screen -- which is how the
+      analysis itself is tested.  **Not yet walked.**
 - [x] the VT keys with a compositor holding the keyboard: `Ctrl+Alt+F1` away from
       `cl-tinywl`, `Ctrl+Alt+F2` back to it, window still open. **Walked 2026-11-27** (it
       did not work at first -- libinput grabs the keyboard, so the compositor has to bind

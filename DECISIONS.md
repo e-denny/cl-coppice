@@ -8234,3 +8234,116 @@ refusal is classified by what it is *about*, not by the call that raised it -- t
 says a commit failed, and one errno is the whole difference between a composited session and
 the client's memory on the screen.  The moment a client engages is the moment the GPU's
 memory is most crowded, so a refusal there is the least surprising one there is.
+
+## D135 -- A menu is the reason direct scanout lets go, and the client that says so
+
+**Date:** 2026-12-02
+**Status:** changed and tested: **634 tests, 0 failed** (one new); `render-dmabuf-gate`
+**43 checks, 0 failed** (seven new: clause 29's eighth case); `drm-modeset` 150 tests;
+`tinywl-parity`, `popup-gate` (31), `drm-gate` (55), `input-gate` (34, one skip),
+`xkb-gate` (90), `check-loads` and purity clean; `make check` passed every target up to
+`drm-modeset`, which answers 77 in this image because there is no vkms (pre-existing).  The
+**card run is not made in this slice**: `scripts/dmabuf-popup-run.sh` is the run, and it
+needs a text console.  Phase 5's gate sentence is therefore still one measurement short,
+and the roadmap says so.
+**Slice:** phase 5's last unmeasured sentence -- "direct scanout engages for a fullscreen
+1080p client **and disengages on popup**"
+
+D126 measured the engaging half on card1 (891 of 893 frames), and D134 re-measured it at
+version 5 (1460 of 1464).  The second half was never measured, and it was not a missing
+run: it was a missing client.  `weston-simple-vulkan -f -o` is a fullscreen dma-buf toplevel
+with no menu of any kind, and `tests/c-client/wayland-popup-client.c` is a shared-memory
+window with no dma-buf parent, so nothing here could be both things at once -- and a popup
+over a *composited* window is not the question.  The question is what the compositor does
+to a screen that is showing a client's memory when a second node appears on top of it.
+
+**The mechanism was already there, and this slice proves it rather than adding it.**
+`vt-direct-scanout-decision` refuses when the scene has anything but one client buffer, in
+the `:items` clause; `vt-output-present-frame` gives the client's framebuffer back (retired
+until the next flip, D125), drops the import, and calls `forget-vt-screen-contents` so that
+the compositor's own buffers are no longer believed to describe the screen (D84's rule,
+applied to a transition instead of a lost frame).  Nothing in the code changed to make a
+popup disengage, and that is worth saying plainly: the slice's work is the instrument, and
+the instrument found nothing wrong.
+
+**The client is a fixture, and it is on a timer.**  In a real desktop a menu opens because a
+person clicked.  The run that measures this one happens on a VT, where nobody can inject a
+click, so `tests/c-client/wayland-dmabuf-popup-client.c` drives itself: fullscreen dma-buf
+window for `--hold` seconds, an `xdg_popup` anchored inside its window for `--popup-hold`,
+the popup destroyed, the window alone for `--hold`, exit 0 -- and one line per phase with a
+timestamp, so the run's log says *when* `direct=` changed.  It is a C fixture linking
+libwayland and libdrm like the others here (D1 applies to what we ship, not to the peer),
+it binds `zwp_linux_dmabuf_v1` at **3** so it needs no feedback parser (D134's v5 path is
+`weston-simple-dmabuf-feedback`'s job), and it redraws every frame because a client that
+stops drawing is a client whose frames the compositor may rightly stop drawing -- and then
+there would be no `direct=` lines to read.
+
+**The buffer is the mode's size, not the layout's.**  A fullscreen configure is in layout
+pixels (D115); a `wl_output.scale` says how many device pixels each of them is; so the
+window's buffer is `configure × scale` with `buffer_scale` set to the scale.  On this
+machine that is a 3840x2160 framebuffer at scale 2, which is the size of the CRTC's source
+rectangle -- and it has to be, because a flip changes the plane's `FB_ID` and nothing else
+(D97's presenter), so a buffer that is not the mode's size is a *scaling* request nothing
+asks for.  The fixture says all of it out loud (`buffer 3840x2160, stride …, XR24 modifier
+#x0, buffer_scale 2`) because a direct-scanout run that does not name the memory it handed
+over is a run whose numbers cannot be checked against a photo.  That is also the one
+property of this fixture that is not yet measured on a card: D134's Vulkan run engaged at
+the same 3840x2160, and this client is built to reproduce exactly that framebuffer.
+
+**The automated case counts the menu's pixels, then their absence.**  Clause 29's eighth
+case runs the fixture against a headless GL session at 200x150 and asks the scene, not the
+card: the window's buffer is a `DMABUF-BUFFER`, a menu maps over it, and the frame taken
+then has **9,600 magenta pixels** (the popup, slid back inside the output by the
+positioner's own rules) over **20,400 blue pixels** of the window -- the window is under
+the menu, not replaced by it.  After the popup is destroyed the same capture has **zero
+magenta** and the window in its third-phase colour (**29,271 red pixels**).  A headless
+session has no plane, so no frame there is direct and no `direct=` transition can be
+measured in it; what it proves is the client (both roles held at once, both pictures live,
+the dismissal real) and the compositor's popup path end to end.
+
+**The unit test pins the transition against a recording card.**  `cf.render.pixman` cannot
+composite a client's dma-buf -- that is D72's rule, and why such a session never advertises
+the global -- so the test drives the two calls `cf:render-frame` makes around the draw: the
+preparer (which records the frame number against the buffer it will flip) and
+`vt-output-present-frame`.  It asks, in order: one fullscreen opaque dma-buf window is
+direct; a second direct frame keeps its history; a menu makes the decision answer `:items`
+with `2 things are drawn`; the next present composites, names `:items` once as a kind,
+clears `vt-output-direct-buffer` and `vt-output-direct-framebuffer`, tells the card to
+release the framebuffer **and** the import, and empties both of the output's buffer tables
+(the frame numbers and the damage debts) -- the "forget what the screen held" claim, which
+is what makes the first composited frame after the menu paint whole; and when the menu is
+gone the same buffer is imported a **second** time, because the plane had let the first
+import go rather than merely stopped showing it (D125's reason for retiring the framebuffer
+is that the flip that replaces it is the first moment releasing it is safe).
+
+**The run.**  `scripts/dmabuf-popup-run.sh` builds the fixture, takes the screen with
+`tinywl --drm --gl --scale 2`, starts the client on the session's socket once the screen is
+programmed, writes everything to one interleaved log (`TINYWL_FRAME_LOG=1`, so frame lines
+land between the compositor's own), gives the screen back, and then reads that log: the
+renderer and the dmabuf version from the startup line, the buffer the client handed over,
+and `direct=t` counts per phase with the one `no direct scanout (items)` in between.  It
+exits non-zero if any of those is missing, and `--analyse <log>` re-reads a log without
+taking the screen -- which is how the analysis was tested here, on a synthetic log with the
+numbers D134's run produced.  `--control` runs the same client with no menu, so "the plane
+never engaged" and "the plane did not let go" cannot be confused for each other; that
+distinction is the whole reason the fixture has phases rather than one screenshot.
+
+**What this does not do.**  It has not been run on a card: the numbers above are the
+headless gate's and the recording card's, and the `direct=` transition is the user's to
+measure from a text console.  It does not test a *nested* popup (a submenu of a menu), a
+popup dismissed by a click outside (that is clause 18's popup grab, and needs input), or a
+popup over a *windowed* dma-buf client (composited either way, so there is no transition to
+see).  It does not re-engage a different buffer: the fixture holds one, so the run proves
+"the same memory goes back to the plane", not "the plane takes a second buffer after a
+disengagement".  And it says nothing about the ordering between the popup's first frame and
+the compositor's decision -- the popup is mapped by the configure handshake, and the frame
+after it is the first one that can be composited.
+
+**The lesson.**  A gate sentence with two halves needs two instruments, and the missing one
+here was a *peer*, not a code path: the compositor had been refusing multi-item scenes since
+D97, and no client in the repository could put a menu over a directly scanned buffer, so the
+half that "did not work" was the half nobody had asked.  The second lesson is the shape of
+the instrument: a measurement that has to happen on a VT cannot depend on input, so the
+fixture is scripted, prints its phases with timestamps, and hands over a buffer whose size
+and layout it states -- because the compositor's `direct=` is one number and the run has to
+be able to say what memory that number is about.

@@ -2931,6 +2931,146 @@ plane is drawing (D83), which is the state a fullscreen client leaves the deskto
         (ok (search "(transparent)" (first lines)) "the reason is named in the first")
         (ok (search "(offset)" (second lines)) "and in the second")))))
 
+(defun menu-over-window (compositor window-surface &key (x 20) (y 20) (width 60) (height 40))
+  "A mapped menu hanging off WINDOW-SURFACE's window; returns (values NODE POPUP SHELL SURFACE).
+
+The whole of what the scene needs from a popup, without the protocol state machine: the
+parent's shell role, the configure's geometry, and CF:ON-NEW-POPUP -- the same entry point
+a real xdg_popup takes when it maps (D44).  This file is asking what a frame does when a
+second thing is on screen, not how the menu came to be there."
+  (let* ((window-shell (or (srv:surface-shell-surface window-surface)
+                           (let ((shell (make-instance 'srv:xdg-surface
+                                                       :client nil :id 20
+                                                       :interface nil :version 1)))
+                             (setf (srv:xdg-surface-surface shell) window-surface
+                                   (srv:surface-shell-surface window-surface) shell)
+                             shell)))
+         (toplevel (or (srv:xdg-surface-role window-shell)
+                       (let ((role (make-instance 'srv:xdg-toplevel
+                                                  :client nil :id 12
+                                                  :interface nil :version 1)))
+                         (setf (srv:xdg-surface-role window-shell) role
+                               (srv:xdg-toplevel-shell-surface role) window-shell)
+                         role)))
+         (popup-shell (make-instance 'srv:xdg-surface :client nil :id 21
+                                     :interface nil :version 1))
+         (popup (make-instance 'srv:xdg-popup :client nil :id 22
+                               :interface nil :version 1))
+         (popup-surface (make-instance 'cf:cf-surface
+                                       :client (make-instance 'srv:client
+                                                              :id 78
+                                                              :display (headless:compositor-display
+                                                                        compositor)
+                                                              :fd -1)
+                                       :id 23 :interface nil :version 1))
+         (buffer (make-instance 'srv:shm-buffer :pool nil :offset 0
+                                :width width :height height
+                                :stride (* 4 width) :format 0)))
+    (setf (srv:xdg-surface-role-name popup-shell) :popup
+          (srv:xdg-surface-role popup-shell) popup
+          (srv:xdg-surface-surface popup-shell) popup-surface
+          (srv:xdg-popup-shell-surface popup) popup-shell
+          (srv:xdg-popup-parent popup) window-shell
+          (srv:xdg-popup-geometry popup) (list x y width height)
+          (srv:xdg-toplevel-popups toplevel)
+          (append (srv:xdg-toplevel-popups toplevel) (list popup))
+          (srv:surface-current-buffer popup-surface) buffer
+          (srv:surface-mapped-p popup-surface) t
+          (srv:surface-shell-surface popup-surface) popup-shell)
+    (values (cf:on-new-popup compositor popup-surface popup)
+            popup popup-shell popup-surface)))
+
+(deftest a-menu-over-a-directly-scanned-window-takes-the-screen-back
+  ;; Phase 5's second sentence -- "...and disengages on popup" -- as far as a recording
+  ;; card can carry it.  D126 measured the engaging half on card1; the disengaging half
+  ;; needed a client that could hold both a fullscreen dma-buf toplevel and a menu, which
+  ;; is tests/c-client/wayland-dmabuf-popup-client.c and is measured by the card run this
+  ;; slice ends with.  What is asked here is the decision and the transition it causes.
+  ;;
+  ;; The frames are *prepared* and presented, not drawn: a pixman target cannot composite a
+  ;; client's dma-buf (D72), which is why such a session never advertises one.  Preparing is
+  ;; where a buffer's frame number is recorded, and presenting is where the decision is
+  ;; asked, so the two calls are the whole of what this claim needs.
+  (with-vt-frames (output compositor :width 200 :height 150)
+    (let* ((surface (dmabuf-client-surface compositor 200 150))
+           (buffer (srv:surface-current-buffer surface))
+           (device (vt:vt-output-device output))
+           (preparer (headless:compositor-frame-preparer compositor))
+           (log (make-string-output-stream))
+           (srv:*log-level* :info)
+           (srv:*log-stream* log))
+      (direct-scanout-scene output compositor)
+      (flet ((frame ()
+               ;; The preparer answers this buffer and its debt; the presenter decides
+               ;; direct or composite and flips.  That is the pair RENDER-FRAME calls
+               ;; around the draw.
+               (funcall preparer compositor)
+               (vt:vt-output-present-frame output compositor)))
+        (multiple-value-bind (event direct-p) (frame)
+          (declare (ignore event))
+          (ok direct-p
+              "one fullscreen opaque dma-buf window goes straight to the plane")
+          (ok (eq buffer (vt:vt-output-direct-buffer output))
+              "and the buffer on the plane is the client's own")
+          (ok (zerop (hash-table-count (vt::vt-output-buffer-frames output)))
+              "engaging forgets what our buffers held: the screen is not ours any more"))
+        ;; A second direct frame: nothing changes about the screen, so the frame this
+        ;; output prepared stays recorded against its buffer.
+        (multiple-value-bind (event direct-p) (frame)
+          (declare (ignore event))
+          (ok direct-p "a second frame is still direct")
+          (ok (= 1 (hash-table-count (vt::vt-output-buffer-frames output)))
+              "and its buffer's frame number is kept while the plane keeps showing it"))
+        (multiple-value-bind (popup-node popup popup-shell popup-surface)
+            (menu-over-window compositor surface)
+          (declare (ignore popup popup-shell))
+          (multiple-value-bind (candidate item reason detail)
+              (vt:vt-direct-scanout-decision output (headless:compositor-scene compositor))
+            (declare (ignore candidate item))
+            (ok (eq :items reason)
+                "a menu is a second thing to draw, so the decision refuses the plane")
+            (ok (search "2 things are drawn" detail)
+                "and the line says how many things it saw"))
+          (multiple-value-bind (event direct-p) (frame)
+            (declare (ignore event))
+            (ok (not direct-p) "the frame composites instead")
+            (ok (eq :items (vt:vt-output-direct-refusal output))
+                "the refusal is the menu, said once as a kind")
+            (ok (null (vt:vt-output-direct-buffer output))
+                "the client's buffer is no longer on the plane")
+            (ok (null (vt:vt-output-direct-framebuffer output))
+                "its framebuffer is given back, after the flip that replaced it (D125)")
+            (ok (find-call device :remove-framebuffer)
+                "the card was told to release it")
+            (ok (find-call device :release-import)
+                "and to drop the import of the client's memory")
+            (ok (zerop (hash-table-count (vt::vt-output-buffer-frames output)))
+                "and what our buffers held is forgotten: while the plane showed the
+client's memory, our frames were not a description of the screen")
+            (ok (zerop (hash-table-count (vt::vt-output-buffer-repaints output)))
+                "the debt with them, so the frame after the menu paints whole (D84)"))
+          ;; Dismissal, the way a destroyed xdg_popup leaves the scene: the surface is
+          ;; unmapped (so PRUNE-SURFACES forgets the node) and the menu is gone.
+          (setf (srv:surface-mapped-p popup-surface) nil)
+          (cf.scene:scene-remove-node popup-node)
+          (multiple-value-bind (event direct-p) (frame)
+            (declare (ignore event))
+            (ok direct-p
+                "with the menu gone the window's buffer goes back to the plane")
+            (ok (eq buffer (vt:vt-output-direct-buffer output))
+                "the same buffer, imported and named to the plane again")
+            (ok (= 2 (length (find-calls device :import-dmabuf)))
+                "a second import: the plane had let the first one go, not merely stopped
+showing it"))
+          (let* ((text (get-output-stream-string log))
+                 (lines (remove-if-not (lambda (line) (search "no direct scanout" line))
+                                       (uiop:split-string text
+                                                          :separator '(#\Newline)))))
+            (ok (= 1 (length lines))
+                (format nil "the whole disengagement is one logged line: ~S" lines))
+            (ok (search "(items)" (first lines))
+                "and it names the menu as the reason")))))))
+
 (defun cursor-image-surface (compositor buffer &key (scale 1) (hotspot-x 3) (hotspot-y 4))
   "A client's pointer image: a surface with BUFFER and nothing else, installed as the
 scene's cursor.  No toplevel, because a cursor image is not a window."

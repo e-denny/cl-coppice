@@ -33,7 +33,45 @@ fail() {
   exit 1
 }
 
+# Clause 29's last case (phase 5's popup sentence) runs a C fixture: a fullscreen
+# dma-buf window that opens a menu, on a timer, because a VT run has no input to
+# inject.  It is built here when the toolchain is there, and its absence is a skip
+# for that one case rather than a failure of the gate: the rest of clause 29 needs
+# only a card and a GPU.
+popup_client=""
+if command -v cc >/dev/null 2>&1 \
+   && command -v wayland-scanner >/dev/null 2>&1 \
+   && pkg-config --exists wayland-client 2>/dev/null \
+   && pkg-config --exists libdrm 2>/dev/null; then
+  wayland-scanner client-header \
+    "$repo_root/protocols/wayland-protocols/stable/xdg-shell/xdg-shell.xml" \
+    "$runtime_dir/xdg-shell-client-protocol.h" \
+    || fail "wayland-scanner could not generate xdg-shell's header"
+  wayland-scanner private-code \
+    "$repo_root/protocols/wayland-protocols/stable/xdg-shell/xdg-shell.xml" \
+    "$runtime_dir/xdg-shell-protocol.c" \
+    || fail "wayland-scanner could not generate xdg-shell's code"
+  wayland-scanner client-header \
+    "$repo_root/protocols/wayland-protocols/stable/linux-dmabuf/linux-dmabuf-v1.xml" \
+    "$runtime_dir/linux-dmabuf-v1-client-protocol.h" \
+    || fail "wayland-scanner could not generate linux-dmabuf's header"
+  wayland-scanner private-code \
+    "$repo_root/protocols/wayland-protocols/stable/linux-dmabuf/linux-dmabuf-v1.xml" \
+    "$runtime_dir/linux-dmabuf-v1-protocol.c" \
+    || fail "wayland-scanner could not generate linux-dmabuf's code"
+  cc -std=c11 -Wall -Wextra -Werror -Wno-missing-field-initializers \
+     -I"$runtime_dir" \
+     -o "$runtime_dir/wayland-dmabuf-popup-client" \
+     "$repo_root/tests/c-client/wayland-dmabuf-popup-client.c" \
+     "$runtime_dir/xdg-shell-protocol.c" \
+     "$runtime_dir/linux-dmabuf-v1-protocol.c" \
+     $(pkg-config --cflags --libs wayland-client libdrm) \
+     || fail "the dma-buf popup client did not compile"
+  popup_client="$runtime_dir/wayland-dmabuf-popup-client"
+fi
+
 XDG_RUNTIME_DIR="$runtime_dir" WAYLAND_DISPLAY=wayland-0 \
+  DMABUF_POPUP_CLIENT="$popup_client" \
   timeout 900 sbcl --noinform --non-interactive --no-userinit --no-sysinit \
     "${sbcl_evals[@]}" \
     --load "$repo_root/scripts/render-dmabuf-gate.lisp" > "$log" 2>&1

@@ -459,8 +459,16 @@ explicitly authorized step (it maps a window on the user's desktop).
       budget never held more than budget + one buffer (49,152 bytes), and the buffer drawn
       last was read once and then not at all (clause 27's ninth case)
 - [x] direct scanout for fullscreen single-surface frames (D97-D126, measured on card1:
-      891 of 893 frames for 30 s) -- the engaging half; the popup half of the gate sentence
-      is still unmeasured
+      891 of 893 frames for 30 s, then 1460 of 1464 at version 5 under D134) -- the engaging
+      half
+- [ ] the disengaging half (D135): a menu over a directly scanned window is two things to
+      draw, so the decision answers `:items`, the frame composites, and the client's
+      framebuffer and import are given back and re-made when the menu closes.  The
+      mechanism, its unit test against a recording card and clause 29's eighth case (a C
+      fixture that holds a fullscreen dma-buf toplevel and an `xdg_popup` at once: 9,600
+      menu pixels over the window's, none left after the dismissal) are in; what is left
+      is the **card run**, `scripts/dmabuf-popup-run.sh` from the console, because the gate
+      sentence is a sentence about a screen
 - [x] equivalence: the same scene on both renderers, compared exactly -- seven cases plus
       the upload cache and its bound, byte-identical (gate clause 27, D70, D81, D82)
 - [x] a buffer's debt is copied from the other scanout buffer, not re-composited, so a
@@ -474,8 +482,9 @@ nautilus/GTK 4) and one **Vulkan** (`vkcube`), because the toolkits' defaults mo
 scanout engages/disengages.  The dmabuf half is met at version 3 and completed at version 5:
 all three third-party clients draw through dma-bufs, two of them in clause 29 automatically
 (D78-D80), and a fourth reads feedback objects and allocates from the table (D134).  The
-remaining half of the direct-scanout sentence is the popup: a run that shows a menu over a
-fullscreen client and watches `direct=` fall back (D126's closing paragraph).
+disengaging half of that sentence -- a menu over a fullscreen client, and `direct=` falling
+back -- now has its client and its automated case (D135, clause 29's eighth); what it still
+needs is the card run, which only the person at the console can take.
 
 **Demo:** 4K session with the CPU near idle.
 

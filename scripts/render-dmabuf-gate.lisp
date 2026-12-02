@@ -441,6 +441,86 @@ ours).  The cube spins for as long as the gate needs it and is killed afterwards
           (when (sb-ext:process-alive-p process)
             (sb-ext:process-kill process 15)))))))
 
+(defun mapped-window-count ()
+  "How many surfaces are on screen with pixels: a window, or a window and its menu."
+  (count-if (lambda (surface)
+              (and (wayland.server:surface-mapped-p surface)
+                   (wayland.server:surface-current-buffer surface)))
+            (cf:compositor-surfaces *compositor*)))
+
+(defun the-menu-case ()
+  "A fullscreen dma-buf window with an xdg_popup over it (phase 5's last sentence).
+
+The gate sentence is `direct scanout engages for a fullscreen 1080p client and disengages
+on popup'; the card measures the engage/disengage transition, and this measures the client
+and the compositor that have to make it possible without a card in the way.  No plane
+here, so no frame is direct -- what the popup can add is the *second item* the decision
+refuses on, and that is a fact about the scene, not about the card (the unit suite pins
+the refusal itself).  What this case proves is that the client holds both roles at once
+and that the menu's pixels arrive over the window's and leave when it is destroyed.
+
+Skipped, not failed, when the fixture was not built: the shell builds it when a compiler
+and libdrm are there, and a machine without them can still run the rest of clause 29."
+  (format t "~%8. a fullscreen dma-buf window with a menu over it: the popup half~%")
+  (let ((binary (uiop:getenv "DMABUF_POPUP_CLIENT")))
+    (unless (and binary (plusp (length binary)))
+      (format t "  skip  the dma-buf popup client was not built~%")
+      (return-from the-menu-case nil))
+    (let ((card (or (uiop:getenv "CL_DMABUF_CARD") "/dev/dri/card1")))
+      (with-compositor
+        ;; Nothing is photographed on the way to a predicate: the window-only frame,
+        ;; the menu frame and the frame after the menu are three different claims.
+        (setf *captured* :manual)
+        (let ((process (sb-ext:run-program binary
+                                           (list "--hold" "2" "--popup-hold" "2"
+                                                 "--card" card)
+                                           :wait nil :search nil
+                                           :output *standard-output*
+                                           :error *standard-output*)))
+          (unwind-protect
+               (progn
+                 ;; The window first, before the menu: the toplevel is the dma-buf.
+                 (unless (pump (lambda () (>= (mapped-window-count) 1)) :seconds 30)
+                   (error "the dma-buf window never mapped"))
+                 (let ((window (find-if (lambda (surface)
+                                          (and (wayland.server:surface-mapped-p surface)
+                                               (wayland.server:surface-current-buffer surface)))
+                                        (cf:compositor-surfaces *compositor*))))
+                   (record-check (typep (wayland.server:surface-current-buffer window)
+                                        'cf.render:dmabuf-buffer)
+                                 "the fullscreen window's buffer is a dma-buf"
+                                 (format nil "~A" (type-of (wayland.server:surface-current-buffer
+                                                            window)))))
+                 ;; Then the menu: two things to draw is what the direct decision refuses on.
+                 (record-check (pump (lambda () (>= (mapped-window-count) 2)) :seconds 30)
+                               "the menu mapped over the window")
+                 (capture-frame)
+                 (let ((magenta (count-word *frame* #xFFCC33CC))
+                       (blue (count-word *frame* #xFF203060)))
+                   (record-check (> magenta 9500)
+                                 "the menu's pixels are on screen, over the window"
+                                 (format nil "~D magenta pixels" magenta))
+                   (record-check (plusp blue)
+                                 "and the window under it is drawn too, not replaced"
+                                 (format nil "~D of its blue pixels" blue)))
+                 ;; The dismissal: one window again, and no menu pixels anywhere.
+                 (record-check (pump (lambda () (<= (mapped-window-count) 1)) :seconds 30)
+                               "the menu was destroyed, leaving the window")
+                 ;; CAPTURE-FRAME prunes the unmapped surface and repaints the whole
+                 ;; output, so this is the frame after the menu on a screen it owned.
+                 (capture-frame)
+                 (let ((magenta (count-word *frame* #xFFCC33CC))
+                       (red (count-word *frame* #xFF6E1E28)))
+                   (record-check (zerop magenta)
+                                 "no menu pixel survives the dismissal"
+                                 (format nil "~D magenta pixels" magenta))
+                   (record-check (plusp red)
+                                 "and the window is still there, in its third-phase colour"
+                                 (format nil "~D red pixels" red))))
+            (when (sb-ext:process-alive-p process)
+              (sb-ext:process-kill process 15))
+            (ignore-errors (sb-ext:process-close process))))))))
+
 (defun the-feedback-case ()
   "A client that allocates by the feedback it is given (D134).
 
@@ -590,7 +670,8 @@ client is not installed -- it is weston's, not ours."
              (the-error-cases)
              (the-third-party-case)
              (the-vulkan-case)
-             (the-feedback-case))
+             (the-feedback-case)
+             (the-menu-case))
          (error (condition)
            (format t "  FAIL the gate itself failed: ~A~%" condition)
            (incf *failures*)))
