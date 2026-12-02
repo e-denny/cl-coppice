@@ -239,8 +239,12 @@ fi
 printf 'dmabuf-popup-run: logs in %s\n' "$out_dir"
 printf 'dmabuf-popup-run: taking the screen: tinywl %s\n' "${tinywl_arguments[*]}"
 
+# No `timeout` around the compositor: TINYWL.SH execs sbcl, so this PID *is* the
+# compositor, and a wrapper that had to be killed could leave a process holding the
+# screen.  The script stops it itself, with SIGTERM, which is the path that gives the
+# screen back.
 TINYWL_FRAME_LOG="$frame_log_mode" \
-  timeout 300 "$repo_root/scripts/tinywl.sh" "${tinywl_arguments[@]}" \
+  "$repo_root/scripts/tinywl.sh" "${tinywl_arguments[@]}" \
   > "$log" 2>&1 &
 tinywl_pid=$!
 

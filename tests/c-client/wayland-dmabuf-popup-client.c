@@ -212,21 +212,26 @@ static struct wl_buffer *make_shm_buffer(int width, int height, uint32_t colour)
 /* The dma-buf: a libdrm dumb buffer, exported and described                 */
 /* ------------------------------------------------------------------------- */
 
-static int modifiers_supported(void)
-{
-	/* Version 3 sends `modifier' after each `format'; below that a client may only
-	 * assume LINEAR, which is what a dumb buffer is. */
-	return dmabuf_version >= 3;
-}
+/* The offered table, exactly as it arrived: `format' events name the fourccs, and at
+ * version 3 `modifier' events name the (fourcc, modifier) pairs -- the pair is what may
+ * be imported, so the pair is what is checked.  Below version 3 there are no modifier
+ * events and a client may only assume LINEAR, which is what a dumb buffer is. */
+static uint32_t offered_formats[64]; /* more than a compositor sends; the rest is noise */
+static size_t offered_format_count;
 
 static int pair_offered(uint32_t format, uint64_t modifier)
 {
-	if (!modifiers_supported())
-		return format == DRM_FORMAT_XRGB8888;
-	for (size_t index = 0; index < format_pair_count; index++) {
-		if (format_pairs[index].format == format &&
-		    format_pairs[index].modifier == modifier)
-			return 1;
+	if (format_pair_count > 0) {
+		for (size_t index = 0; index < format_pair_count; index++) {
+			if (format_pairs[index].format == format &&
+			    format_pairs[index].modifier == modifier)
+				return 1;
+		}
+		return 0;
+	}
+	for (size_t index = 0; index < offered_format_count; index++) {
+		if (offered_formats[index] == format)
+			return modifier == DRM_FORMAT_MOD_LINEAR;
 	}
 	return 0;
 }
@@ -651,13 +656,8 @@ static void dmabuf_format(void *data, struct zwp_linux_dmabuf_v1 *object,
 {
 	(void)data;
 	(void)object;
-	format_pairs = realloc(format_pairs,
-			       (format_pair_count + 1) * sizeof(*format_pairs));
-	if (!format_pairs)
-		fail("realloc(format pairs)");
-	format_pairs[format_pair_count].format = format;
-	format_pairs[format_pair_count].modifier = DRM_FORMAT_MOD_LINEAR;
-	format_pair_count++;
+	if (offered_format_count < sizeof(offered_formats) / sizeof(offered_formats[0]))
+		offered_formats[offered_format_count++] = format;
 }
 
 static void dmabuf_modifier(void *data, struct zwp_linux_dmabuf_v1 *object,
@@ -666,17 +666,7 @@ static void dmabuf_modifier(void *data, struct zwp_linux_dmabuf_v1 *object,
 {
 	(void)data;
 	(void)object;
-	/* A format event's entry and its modifier events: the pair is (format,
-	 * modifier), so a modifier replaces the LINEAR a bare format implied. */
 	uint64_t modifier = ((uint64_t)modifier_hi << 32) | modifier_lo;
-	for (size_t index = 0; index < format_pair_count; index++) {
-		if (format_pairs[index].format == format &&
-		    format_pairs[index].modifier == DRM_FORMAT_MOD_LINEAR &&
-		    modifier != DRM_FORMAT_MOD_LINEAR) {
-			format_pairs[index].modifier = modifier;
-			return;
-		}
-	}
 	format_pairs = realloc(format_pairs,
 			       (format_pair_count + 1) * sizeof(*format_pairs));
 	if (!format_pairs)
