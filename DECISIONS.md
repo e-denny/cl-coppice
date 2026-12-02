@@ -8131,6 +8131,21 @@ table travel, not that a VT session's client allocates what the plane would scan
 the first question of the next run, because vkcube and nautilus will now see version 5 where
 D126's 891-frame direct-scanout run saw version 3.
 
+**The first card run of this slice failed, and not because of it.**  The run was
+`tinywl --drm --scale 2 --launch weston-simple-vulkan -f -o` *without* `--gl`, so the
+renderer was pixman and `zwp_linux_dmabuf_v1` was never offered -- D72's first rule, and
+nothing to do with version 5.  `weston-simple-vulkan` has no `wl_shm` path on a Wayland
+surface, so it printed `Vulkan not supported on given Wayland surface` and asserted about
+zero surface formats; the run's log said the screen was atomic, that a frame was drawn
+(`draw=4.3ms` for a 4K repaint: pixman), and nothing at all about the dma-buf global, which
+is the part worth fixing.  Reproduced here with a pixman headless probe: the global is
+absent and the client dies with the same two lines.  `tinywl` now prints, before any client
+can hit it, what it can be handed -- `drawing with pixman; zwp_linux_dmabuf_v1 is not offered
+(this renderer cannot import a dma-buf), so a GPU client has no way to present -- --gl offers
+it` -- and a GL session prints the version it advertises, which is 3 headless and 5 on a
+card.  That line is the same rule as `cursorerr=` and `hotmax=` before it: the one client
+that cannot fall back to `wl_shm` is the one whose failure says nothing about why.
+
 **The lesson.**  D118 narrowed one list because at version 3 there was one channel, and the
 fix was right for the protocol that existed.  The protocol's own answer to `two promises,
 one list` was a second channel, not a narrower list -- and the version number was the part

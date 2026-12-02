@@ -155,6 +155,16 @@ compositor's control surface (D14)."
                       (cf:compositor-display (session-compositor session)))
                      (cf:compositor-width (session-compositor session))
                      (cf:compositor-height (session-compositor session)))
+             ;; What a client can hand us, said before a client tries: a Vulkan client
+             ;; on a Wayland surface has no way to present without a dma-buf, and the
+             ;; failure it prints says nothing about the renderer that withheld it.
+             (let* ((compositor (session-compositor session))
+                    (dmabuf (session-dmabuf-version compositor)))
+               (format t "tinywl: drawing with ~A; zwp_linux_dmabuf_v1 ~
+~:[is not offered (this renderer cannot import a dma-buf), so a GPU client has no ~
+way to present -- --gl offers it~;at version ~D~]~%"
+                       (cf.render:renderer-name (headless:compositor-renderer compositor))
+                       dmabuf dmabuf))
              (finish-output)
              (unwind-protect
                   (progn (run session) 0)

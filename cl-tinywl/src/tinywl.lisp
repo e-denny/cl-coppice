@@ -85,6 +85,25 @@ name."
     tinywl))
 
 ;;; ---------------------------------------------------------------------------
+;;; What this session can be shown
+;;; ---------------------------------------------------------------------------
+
+(defun session-dmabuf-version (compositor)
+  "The version zwp_linux_dmabuf_v1 is offered at on COMPOSITOR, or NIL.
+
+The dma-buf global is a promise (D72): `ADD-DMABUF-GLOBAL' offers nothing unless the
+renderer can import, and offers feedback at 5 only when the session can name its devices
+(D134).  The line MAIN prints from this is the difference between `the client cannot
+present' and `the client crashed': a Vulkan client has no wl_shm path, so a pixman session
+is a session no GPU client can draw in at all -- measured on card1, where the only
+symptom was `Vulkan not supported on given Wayland surface' and an assertion about having
+zero surface formats."
+  (let* ((display (cf:compositor-display compositor))
+         (global (find "zwp_linux_dmabuf_v1" (srv:display-globals display)
+                       :key #'srv:global-interface :test #'string=)))
+    (and global (srv:global-version global))))
+
+;;; ---------------------------------------------------------------------------
 ;;; The keys the kernel cannot see
 ;;; ---------------------------------------------------------------------------
 ;;

@@ -889,3 +889,19 @@ find the output size -- exactly the link WL_COMPOSITOR.CREATE_SURFACE makes."
                (ok (= written (file-write-date path))
                    "a second cycle does not write a second photograph")))
         (ignore-errors (delete-file path))))))
+
+;;; ---------------------------------------------------------------------------
+;;; What the session can be handed (D134's card-run trap)
+;;; ---------------------------------------------------------------------------
+;;
+;; A dma-buf global is only offered when the renderer can import (D72), and a Vulkan
+;; client has no way to present on a Wayland surface without one.  Measured on card1:
+;; `tinywl --drm` (pixman) plus `weston-simple-vulkan -f` printed "Vulkan not supported
+;; on given Wayland surface" and asserted about zero surface formats, and the run's log
+;; said nothing about the renderer that withheld the dma-buf.  This is the reading MAIN
+;; now prints before a client can hit it.
+
+(deftest a-pixman-session-says-it-offers-no-dmabuf
+  (with-tinywl (tinywl)
+    (ok (null (tinywl:session-dmabuf-version tinywl))
+        "a pixman session offers no zwp_linux_dmabuf_v1, and a caller can say so")))
