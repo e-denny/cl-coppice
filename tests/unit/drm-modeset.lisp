@@ -2794,6 +2794,35 @@ plane is drawing (D83), which is the state a fullscreen client leaves the deskto
         (ok (not direct-p)
             "a buffer whose commit was refused is composited on its return")))))
 
+(deftest a-refused-buffer-the-client-destroyed-is-forgotten
+  ;; D121's memory is about *memory*: the plane will not scan that buffer's framebuffer.  A
+  ;; wl_buffer the client destroyed is not a verdict about anything, and holding the object
+  ;; for the rest of the session is a retained reference nobody can use.  The list is pruned
+  ;; on the question -- the next buffer that asks -- rather than by a registry of outputs,
+  ;; so a client that destroys a refused buffer and commits another forgets it at once.
+  (with-vt-frames (output compositor :width 200 :height 150)
+    (let* ((surface (dmabuf-client-surface compositor 200 150))
+           (first (srv:surface-current-buffer surface))
+           (device (vt:vt-output-device output)))
+      (direct-scanout-scene output compositor)
+      (setf (recording-flip-error device) t
+            (recording-flip-error-errno device) ffi:+einval+)
+      (vt:vt-output-present-frame output compositor)
+      (ok (= 1 (length (vt:vt-output-direct-refused output)))
+          "a refused commit is remembered against the buffer")
+      ;; The client destroys it (the flag DESTROY-RESOURCE sets) and commits another.
+      (setf (srv:resource-destroyed-p first) t
+            (recording-flip-error device) nil
+            (srv:surface-current-buffer surface) (dmabuf-buffer 200 150))
+      (multiple-value-bind (candidate item reason detail)
+          (vt:vt-direct-scanout-decision output (headless:compositor-scene compositor))
+        (declare (ignore item detail))
+        (ok (eq candidate (srv:surface-current-buffer surface))
+            "the live buffer is the one the plane is offered")
+        (ok (null reason) "with nothing left to refuse it"))
+      (ok (null (vt:vt-output-direct-refused output))
+          "and the destroyed buffer's entry is gone, not kept for the session"))))
+
 (deftest a-flip-refused-for-room-is-not-a-buffer's-fault
   ;; D134's third card run: the first two engage flips of a 4K Vulkan client were refused
   ;; with ENOSPC -- the driver had no VRAM or IOMMU space to pin the framebuffer for that

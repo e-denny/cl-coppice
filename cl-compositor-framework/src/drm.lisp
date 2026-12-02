@@ -1108,7 +1108,7 @@ without a constant that might itself be wrong."
 
 PROBE asks the kernel to re-read the monitor (EDID over I2C), which is what a caller that
 is about to *program* a screen wants and what a once-a-second hotplug poll must not pay:
-the cached state answers "is the cable still there" just as well (D131)."
+the cached state answers \"is the cable still there\" just as well (D131)."
   (let ((connector (if probe
                        (%drm-mode-get-connector fd id)
                        (%drm-mode-get-connector-current fd id))))
@@ -3375,7 +3375,7 @@ Answers two values: whether the plane is showing what was asked, and whether any
 had to be *sent* to make that true.  A frame that asks for the position the plane is
 already at sends nothing, and the caller does not count it as a move.
 
-The pair is *timed* with the same instrument as the atomic fallback: "asynchronous" is
+The pair is *timed* with the same instrument as the atomic fallback: \"asynchronous\" is
 a claim about this card, and the number that says whether it holds is the cycle time
 (D128-D130), so a slow legacy update has to be visible in `cursorwait=` too."
   (handler-case

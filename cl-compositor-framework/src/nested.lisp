@@ -510,8 +510,8 @@ prepare."
 (defun record-frame-damage (backend frame damage)
   "Remember what FRAME painted: DAMAGE (a region) or NIL for \"everything\".
 
-Every slot the frame is newer than owes it: the union of its debt and DAMAGE, or "pixels
-unknown" when DAMAGE is NIL.  A slot drawn *in* FRAME owes nothing -- the paint that frame
+Every slot the frame is newer than owes it: the union of its debt and DAMAGE, or \"pixels
+unknown\" when DAMAGE is NIL.  A slot drawn *in* FRAME owes nothing -- the paint that frame
 made brought its pixels up to date -- which is why PREPARE-NESTED-FRAME records the slot's
 frame number before PRESENT-NESTED-FRAME gets here.
 

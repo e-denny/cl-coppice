@@ -1053,10 +1053,26 @@ about the card at that moment and is *not* remembered (D134)."
                           (format nil "#x~8,'0X #x~X is not in the plane's IN_FORMATS"
                                   (render:dmabuf-buffer-fourcc buffer)
                                   (render:dmabuf-buffer-modifier buffer))))
-                 ((member buffer (vt-output-direct-refused output))
+                 ((vt-buffer-refused-p output buffer)
                   (values nil nil :commit
                           "the plane refused this buffer's framebuffer, so it is painted"))
                  (t (values buffer item)))))))))))
+
+(defun vt-buffer-refused-p (output buffer)
+  "Has the plane refused the framebuffer naming BUFFER?  Prunes the dead as it asks.
+
+D121 remembers a buffer whose *commit* was refused, because that is a verdict about that
+memory: the layout will not scan, and asking again every frame is a lost frame every frame.
+The answer is a reference to the client's `wl_buffer`, which the client may destroy at any
+moment -- and a destroyed one is not a verdict about anything, so the entry goes.  It is
+pruned here, on the question, rather than at destroy time: nothing has to be told about the
+output, no registry is needed, and the memory is released on the first frame after the
+client lets go (the same shape as PRUNE-SURFACES, D26)."
+  (let ((refused (vt-output-direct-refused output)))
+    (when (some #'srv:resource-destroyed-p refused)
+      (setf refused (remove-if #'srv:resource-destroyed-p refused)
+            (vt-output-direct-refused output) refused))
+    (not (null (member buffer refused :test #'eq)))))
 
 (defun vt-buffer-description (buffer)
   "BUFFER as one line a refusal can carry: layout, size and how many planes it names.
