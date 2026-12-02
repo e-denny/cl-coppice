@@ -183,7 +183,9 @@ command -v cc >/dev/null 2>&1 || stop "no C compiler; the fixture has to be buil
 command -v wayland-scanner >/dev/null 2>&1 || stop "no wayland-scanner; xdg-shell's client code is generated from it"
 pkg-config --exists wayland-client 2>/dev/null || stop "no wayland-client development files"
 pkg-config --exists libdrm 2>/dev/null || stop "no libdrm development files"
-[ -w /dev/dri ] || stop "/dev/dri is not writable by $USER; the card cannot be taken"
+[ -e "$card" ] || stop "$card does not exist; name another with --card"
+[ -r "$card" ] && [ -w "$card" ] \
+  || stop "$card is not readable and writable by $USER (the video group is what a card node is usually given to)"
 
 if [ -z "$out_dir" ]; then
   out_dir="$(mktemp -d "${TMPDIR:-/tmp}/cl-wayland-popup-run.XXXXXX")"
@@ -267,8 +269,12 @@ cleanup() {
 trap cleanup EXIT
 
 if ! wait_for_log "is listening on\|listening on" 300; then
-  printf 'dmabuf-popup-run: the compositor did not start; the log says:\n' >&2
-  tail -n 20 "$log" >&2
+  printf 'dmabuf-popup-run: the compositor did not start.\n' >&2
+  # The reason tinywl gives is a paragraph in its own voice (and it follows that
+  # with its usage text); the first line that starts with its name is the message.
+  awk '/^tinywl: / { printing = 1 } printing && (/^$/ || /^Usage: /) { exit } printing' \
+    "$log" >&2 || true
+  printf 'dmabuf-popup-run: full log: %s\n' "$log" >&2
   exit 2
 fi
 # The screen is programmed a moment after the socket exists, and a client that maps

@@ -1301,7 +1301,10 @@ Preconditions the automated clauses cannot arrange for themselves:
       that nothing disengaged.  Logs land under `/tmp/cl-wayland-popup-run.*/`
       (`tinywl.log` interleaved, plus `frames.log` and `client.log` split out), and
       `--analyse <log>` re-reads one without taking the screen -- which is how the
-      analysis itself is tested.  **Not yet walked.**
+      analysis itself is tested.  From inside a session it stops at the seat and says so
+      (`tinywl: a VT session needs a seat this user may take ... errno 38`), exiting **2**
+      without having taken anything -- that path was walked here, and it is the whole of
+      what can be walked without a console.  **The run itself is not yet walked.**
 - [x] the VT keys with a compositor holding the keyboard: `Ctrl+Alt+F1` away from
       `cl-tinywl`, `Ctrl+Alt+F2` back to it, window still open. **Walked 2026-11-27** (it
       did not work at first -- libinput grabs the keyboard, so the compositor has to bind
