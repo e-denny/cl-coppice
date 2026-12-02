@@ -2852,11 +2852,21 @@ plane is drawing (D83), which is the state a fullscreen client leaves the deskto
   ;; nothing about which clause refused, which is the state the first fullscreen run on
   ;; card1 left us in (D116).  Every clause now answers with a reason and a line.
   (with-vt-frames (output compositor :width 200 :height 150)
+    (let ((scene (direct-scanout-scene output compositor)))
+      (multiple-value-bind (candidate item reason detail)
+          (vt:vt-direct-scanout-decision output scene)
+        (declare (ignore candidate item))
+        (ok (eq :empty reason)
+            "a screen with nothing on it is named as empty, not as a count (D135)")
+        (ok (search "nothing is drawn" detail) "and the line says so")))
     (let* ((scene (direct-scanout-scene output compositor))
            (surface (dmabuf-client-surface compositor 200 150))
            (buffer (srv:surface-current-buffer surface)))
-      (flet ((reason () (nth-value 2 (vt:vt-direct-scanout-decision output scene)))
-             (detail () (nth-value 3 (vt:vt-direct-scanout-decision output scene))))
+      (declare (ignore scene))
+      (flet ((reason () (nth-value 2 (vt:vt-direct-scanout-decision
+                                      output (headless:compositor-scene compositor))))
+             (detail () (nth-value 3 (vt:vt-direct-scanout-decision
+                                      output (headless:compositor-scene compositor)))))
         (ok (null (reason)) "a fullscreen dma-buf client has nothing to explain")
         (setf (render:dmabuf-buffer-opaque-p buffer) nil)
         (ok (eq :transparent (reason)) "alpha is named as the reason")
@@ -2992,15 +3002,22 @@ second thing is on screen, not how the menu came to be there."
   ;; where a buffer's frame number is recorded, and presenting is where the decision is
   ;; asked, so the two calls are the whole of what this claim needs.
   (with-vt-frames (output compositor :width 200 :height 150)
-    (let* ((surface (dmabuf-client-surface compositor 200 150))
-           (buffer (srv:surface-current-buffer surface))
-           (device (vt:vt-output-device output))
-           (preparer (headless:compositor-frame-preparer compositor))
-           (log (make-string-output-stream))
+    (let* ((log (make-string-output-stream))
            (srv:*log-level* :info)
-           (srv:*log-stream* log))
+           (srv:*log-stream* log)
+           (device (vt:vt-output-device output))
+           (preparer (headless:compositor-frame-preparer compositor)))
       (direct-scanout-scene output compositor)
-      (flet ((frame ()
+      ;; The screen with no client on it yet: its own kind of refusal, said once.  This
+      ;; is the frame that made D135's card run unreadable when it shared `:items' with
+      ;; the menu -- a reason is reported once per kind, so the menu's was silent.
+      (funcall preparer compositor)
+      (vt:vt-output-present-frame output compositor)
+      (ok (eq :empty (vt:vt-output-direct-refusal output))
+          "the startup frame is refused as an empty scene, not as a count")
+      (let* ((surface (dmabuf-client-surface compositor 200 150))
+             (buffer (srv:surface-current-buffer surface)))
+        (flet ((frame ()
                ;; The preparer answers this buffer and its debt; the presenter decides
                ;; direct or composite and flips.  That is the pair RENDER-FRAME calls
                ;; around the draw.
@@ -3066,10 +3083,12 @@ showing it"))
                  (lines (remove-if-not (lambda (line) (search "no direct scanout" line))
                                        (uiop:split-string text
                                                           :separator '(#\Newline)))))
-            (ok (= 1 (length lines))
-                (format nil "the whole disengagement is one logged line: ~S" lines))
-            (ok (search "(items)" (first lines))
-                "and it names the menu as the reason")))))))
+            (ok (= 2 (length lines))
+                (format nil "two lines in the whole run, one per kind: ~S" lines))
+            (ok (search "(empty)" (first lines))
+                "the first names the screen with nothing on it")
+            (ok (search "(items)" (second lines))
+                "and the second the menu, which is news after it (D135)"))))))))
 
 (defun cursor-image-surface (compositor buffer &key (scale 1) (hotspot-x 3) (hotspot-y 4))
   "A client's pointer image: a surface with BUFFER and nothing else, installed as the

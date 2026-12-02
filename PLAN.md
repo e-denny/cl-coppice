@@ -591,9 +591,9 @@ unexplained rather than fixed.
   `direct=t` on 891 of 893 frames for 30 s, `lost=0`, zero refusals, the pointer on its own
   plane, 30 fps -- D115, D118, D120-D126.  A fullscreen client is configured at the output's
   size, the dmabuf feedback is the plane's scannable set, the framebuffer is named with its
-  modifier, and a client framebuffer is retired rather than released.  The disengage half
-  has its client, its unit test and its clause (D135); what is left is the card run and a
-  soak).
+  modifier, and a client framebuffer is retired rather than released.  The disengage half is
+  measured too (D135): 360 of 360 frames direct, 0 of 360 with a menu up, 359 of 359 after
+  it closed.  What is left is a soak).
 - `wl_shm` gains the remaining formats and `wl_shm.release`.
 
 **Exit gate**
@@ -702,8 +702,11 @@ eighth case runs it headless and counts the menu's pixels over the window's and 
 the dismissal (43 checks), and the unit suite pins the transition itself against a recording
 card: the decision answers `:items`, the framebuffer and the import are given back, the
 screen contents are forgotten, and the same buffer is imported and named to the plane again
-when the menu closes.  What the slice still owes is the card run
-(`scripts/dmabuf-popup-run.sh`, from the console).  What it deliberately does not have yet:
+when the menu closes.  The card run followed (`scripts/dmabuf-popup-run.sh`,
+`/tmp/cl-wayland-popup-run.19EpnR/`): engage, `0 of 360` direct frames with the menu up, and
+re-engage on 359 of 359, with no lost frame -- and it found two instrument defects, an
+overwritten log and a refusal kind (`:items`) that the empty startup screen had already
+burned (now `:empty`).  What it deliberately does not have yet:
 the v6 sampling-device request, multi-plane *fourccs* (YUV still needs the conversion
 shader), y-invert and interlaced flags.  Version 3 turned out to be enough for both kinds of GPU
 client, measured: nautilus on VT 2 draws through a `DMABUF-BUFFER` at buffer scale 2 (GTK

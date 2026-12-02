@@ -970,7 +970,8 @@ diagnosed, which is D113's argument about `cursorerr=' made about direct scanout
 
 The refusal list, in order: `:no-scanout' (the output is disabled), `:no-plane' (the legacy
 path: no plane object), `:no-formats' (IN_FORMATS was never read), `:pointer' (the scene has
-to paint the pointer), `:items' (not exactly one thing is drawn), `:not-a-buffer', `:shm'
+to paint the pointer), `:empty' (nothing is drawn at all -- a screen with no client on it),
+`:items' (more than one thing is drawn: a second window, a menu), `:not-a-buffer', `:shm'
 (a shared-memory buffer nothing can scan), `:not-drawable', `:transparent' (a buffer with
 alpha needs what is behind it), `:offset' (the window is not at the origin), `:covering'
 (an edge is left bare) and `:layout' (the plane's table does not list this format and
@@ -998,11 +999,20 @@ about the card at that moment and is *not* remembered (D134)."
       (t
        (let ((drawn (remove-if #'scene:draw-item-cursor-p
                                (scene:scene-draw-list scene))))
-         (if (/= 1 (length drawn))
-             (values nil nil :items
-                     (format nil "~D things are drawn, not one client window"
-                             (length drawn)))
-             (let* ((item (first drawn))
+         (cond
+           ;; An empty scene is not a count: `0 things are drawn' and `2 things are
+           ;; drawn' are two different situations, and a run that says both are `:items'
+           ;; says nothing when the second one arrives.  Card run D135: the startup frame
+           ;; burned the kind, and the menu's refusal -- the frame the phase-5 sentence
+           ;; is about -- was then silent, because a reason is reported once per *kind*.
+           ((null drawn)
+            (values nil nil :empty "nothing is drawn: there is no client window to scan"))
+           ((/= 1 (length drawn))
+            (values nil nil :items
+                    (format nil "~D things are drawn, not one client window"
+                            (length drawn))))
+           (t
+            (let* ((item (first drawn))
                     (buffer (scene:draw-item-buffer item)))
                (cond
                  ((not (eq (scene:draw-item-kind item) :buffer))
@@ -1046,7 +1056,7 @@ about the card at that moment and is *not* remembered (D134)."
                  ((member buffer (vt-output-direct-refused output))
                   (values nil nil :commit
                           "the plane refused this buffer's framebuffer, so it is painted"))
-                 (t (values buffer item))))))))))
+                 (t (values buffer item)))))))))))
 
 (defun vt-buffer-description (buffer)
   "BUFFER as one line a refusal can carry: layout, size and how many planes it names.

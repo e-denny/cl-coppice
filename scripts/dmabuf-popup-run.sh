@@ -85,7 +85,7 @@ stop() {
 analyse_log() {
   local log="$1" client_status="${2:-0}"
   local direct_direct direct_popup direct_settle items_in_popup popup_phases
-  local settle_phases renderer_line buffer_line summary
+  local settle_phases frames_popup renderer_line buffer_line summary
 
   summary="$(
     awk '
@@ -93,6 +93,9 @@ analyse_log() {
       /dmabuf-popup: phase popup/   { state = "popup"; popup_phases++ }
       /dmabuf-popup: phase settle/  { state = "settle"; settle_phases++ }
       /no direct scanout \(items\)/ { items_refusals++; if (state == "popup") items_in_popup++ }
+      /^vt-frame /                  { if (state == "direct") frames_direct++;
+                                      if (state == "popup")  frames_popup++;
+                                      if (state == "settle") frames_settle++ }
       /direct=t/                    { if (state == "direct") direct_direct++;
                                       if (state == "popup")  direct_popup++;
                                       if (state == "settle") direct_settle++ }
@@ -103,6 +106,9 @@ analyse_log() {
         printf "direct_direct %d\n", direct_direct + 0
         printf "direct_popup %d\n",  direct_popup + 0
         printf "direct_settle %d\n", direct_settle + 0
+        printf "frames_direct %d\n", frames_direct + 0
+        printf "frames_popup %d\n",  frames_popup + 0
+        printf "frames_settle %d\n", frames_settle + 0
         printf "items_refusals %d\n", items_refusals + 0
         printf "items_in_popup %d\n", items_in_popup + 0
         printf "popup_phases %d\n", popup_phases + 0
@@ -116,6 +122,7 @@ analyse_log() {
   items_in_popup="$(printf '%s\n' "$summary" | awk '$1 == "items_in_popup" { print $2 }')"
   popup_phases="$(printf '%s\n' "$summary" | awk '$1 == "popup_phases" { print $2 }')"
   settle_phases="$(printf '%s\n' "$summary" | awk '$1 == "settle_phases" { print $2 }')"
+  frames_popup="$(printf '%s\n' "$summary" | awk '$1 == "frames_popup" { print $2 }')"
   renderer_line="$(printf '%s\n' "$summary" | awk 'index($0, "renderer_line ") == 1 { sub("^[^ ]* ", ""); print }')"
   buffer_line="$(printf '%s\n' "$summary" | awk 'index($0, "buffer_line ") == 1 { sub("^[^ ]* ", ""); print }')"
 
@@ -134,6 +141,9 @@ analyse_log() {
         "the client handed over a buffer the size of the screen" "$buffer_line"
   check "$( [ "${client_status:-1}" -eq 0 ] && echo 1 || echo 0)" \
         "the fixture ran its three phases and exited" "exit status ${client_status:-1}"
+  check "$(grep -aq 'dmabuf-popup: phase direct' "$log" && echo 1 || echo 0)" \
+        "the fixture's own phase lines are in the log" \
+        "the run is undiagnosable without them"
   check "$( [ "${direct_direct:-0}" -gt 0 ] && echo 1 || echo 0)" \
         "phase direct: the window's own memory is on the plane" \
         "${direct_direct:-0} direct frame(s)"
@@ -147,6 +157,8 @@ analyse_log() {
     check "$( [ "${items_in_popup:-0}" -eq 1 ] && echo 1 || echo 0)" \
           "the compositor named the menu as why the plane was refused" \
           "${items_in_popup:-0} (items) refusal(s) during the popup"
+    check "$( [ "${frames_popup:-0}" -gt 0 ] && echo 1 || echo 0)" \
+          "the popup phase drew frames" "${frames_popup:-0} frame(s)"
     check "$( [ "${direct_popup:-0}" -eq 0 ] && echo 1 || echo 0)" \
           "no frame in the popup phase went straight to the plane" \
           "${direct_popup:-0} direct frame(s)"
@@ -200,6 +212,12 @@ mkdir -p "$runtime_dir" || stop "cannot make $runtime_dir"
 chmod 700 "$runtime_dir"
 
 log="$out_dir/tinywl.log"
+# Created (and emptied) once, then *appended* by both writers -- the compositor and the
+# client.  A `>` for one and a `>>` for the other is two file offsets in one file: the
+# compositor's next line is written at its own offset, over the client's lines, and the
+# run's phase lines vanish without a word.  That is what the first card run of this
+# script did (D135), and why the analysis below insists on the client's own lines.
+: > "$log"
 
 # The generated protocol code is a build artifact of the fixture, not of the project:
 # it is produced here from the vendored XML, exactly as the popup gate does.
@@ -245,7 +263,7 @@ printf 'dmabuf-popup-run: taking the screen: tinywl %s\n' "${tinywl_arguments[*]
 # screen back.
 TINYWL_FRAME_LOG="$frame_log_mode" \
   "$repo_root/scripts/tinywl.sh" "${tinywl_arguments[@]}" \
-  > "$log" 2>&1 &
+  >> "$log" 2>&1 &
 tinywl_pid=$!
 
 wait_for_log() {

@@ -1260,7 +1260,9 @@ Preconditions the automated clauses cannot arrange for themselves:
       GPU client**: `--launch weston-simple-vulkan -f -o`, which allocates a dma-buf.  Since
       D118 the dmabuf feedback is the plane's own table, so read `direct=` and `direct=t`:
       climbing means the walk is done; still zero, read the first
-      `vt: no direct scanout (kind)` line and nothing else.  `(import)` is the card refusing
+      `vt: no direct scanout (kind)` line and nothing else.  `(empty)` is the screen before
+      any client mapped -- a kind of its own since D135, so that a menu's `(items)` is news;
+      `(import)` is the card refusing
       to name the client's buffer, and its own words follow (D119) -- an `Invalid argument`
       from `ADDFB2WITHMODIFIERS` meant a modifier the kernel was not told about or a layout
       of more planes than one framebuffer named (D120); `(commit)` is the flip itself being
@@ -1284,7 +1286,7 @@ Preconditions the automated clauses cannot arrange for themselves:
       its own item below, because it needed a client nobody had yet (D135).
       **Look at the screen** as well:
       `direct=` proves the card took the buffer, not that it holds the right picture
-- [ ] the disengage half of that sentence (D135): `./scripts/dmabuf-popup-run.sh` from the
+- [x] the disengage half of that sentence (D135): `./scripts/dmabuf-popup-run.sh` from the
       console.  It builds `tests/c-client/wayland-dmabuf-popup-client.c` (a C fixture: a
       fullscreen, opaque dma-buf toplevel that opens an `xdg_popup` and destroys it on a
       timer, because nobody can inject a click on a VT), takes the screen with
@@ -1294,17 +1296,29 @@ Preconditions the automated clauses cannot arrange for themselves:
       they happened.  What a pass says: `drawing with gles2; zwp_linux_dmabuf_v1 at
       version 5`; the client handed over a buffer the size of the screen at the output's
       scale (`buffer 3840x2160 ... buffer_scale 2` on this machine); phase direct had
-      `direct=t` frames; `phase popup` brought exactly one
-      `no direct scanout (items): 2 things are drawn, not one client window` and **no**
-      `direct=t` frame; and `phase settle` saw `direct=t` again, so the plane took the
-      window's buffer back.  `--control` is the same run without the menu, and asks only
+      `direct=t` frames; `phase popup` brought a
+      `no direct scanout (items): 2 things are drawn, not one client window` -- the second
+      refusal line of the run, after `(empty)` named the screen before the client -- and
+      **no** `direct=t` frame; and `phase settle` saw `direct=t` again, so the plane took
+      the window's buffer back.  **Walked on card1, 2026-12-02** (`/tmp/cl-wayland-popup-run.19EpnR/`,
+      `--hold 6`, 3840x2160 at scale 2): 1082 frames, `flip=lost 0`, `cursor=plane` on every
+      line, and the three phases at `f=3` (engage), `f=363` (disengage) and `f=723`
+      (re-engage) -- `direct=t` on **360 of 360** frames with the window alone, **0 of 360**
+      with the menu up, **359 of 359** after it closed.  The disengaging frame is worth
+      reading twice: `dmg=full ... cli=1280,720,240,160 draw=3.5ms` -- the menu's own box
+      (the positioner's (640,360) layout, doubled by the scale) and a whole-screen repaint,
+      because a frame after a direct one may not trust the buffers it paints into (D84).
+      That run also found two defects in the instrument, both fixed: the log was opened by
+      one writer and appended by the other, so the client's phase lines were overwritten
+      (both append now, and the analysis refuses a log without them), and the empty startup
+      frame shared the `:items` kind with the menu, so the menu's refusal was silent
+      (`:empty` is its own kind now, D135).  `--control` is the same run without the menu, and asks only
       that nothing disengaged.  Logs land under `/tmp/cl-wayland-popup-run.*/`
       (`tinywl.log` interleaved, plus `frames.log` and `client.log` split out), and
       `--analyse <log>` re-reads one without taking the screen -- which is how the
       analysis itself is tested.  From inside a session it stops at the seat and says so
       (`tinywl: a VT session needs a seat this user may take ... errno 38`), exiting **2**
-      without having taken anything -- that path was walked here, and it is the whole of
-      what can be walked without a console.  **The run itself is not yet walked.**
+      without having taken anything.
 - [x] the VT keys with a compositor holding the keyboard: `Ctrl+Alt+F1` away from
       `cl-tinywl`, `Ctrl+Alt+F2` back to it, window still open. **Walked 2026-11-27** (it
       did not work at first -- libinput grabs the keyboard, so the compositor has to bind

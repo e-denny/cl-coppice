@@ -8242,10 +8242,10 @@ memory is most crowded, so a refusal there is the least surprising one there is.
 **43 checks, 0 failed** (seven new: clause 29's eighth case); `drm-modeset` 150 tests;
 `tinywl-parity`, `popup-gate` (31), `drm-gate` (55), `input-gate` (34, one skip),
 `xkb-gate` (90), `check-loads` and purity clean; `make check` passed every target up to
-`drm-modeset`, which answers 77 in this image because there is no vkms (pre-existing).  The
-**card run is not made in this slice**: `scripts/dmabuf-popup-run.sh` is the run, and it
-needs a text console.  Phase 5's gate sentence is therefore still one measurement short,
-and the roadmap says so.
+`drm-modeset`, which answers 77 in this image because there is no vkms (pre-existing).
+**Measured on card1**: phase 5's sentence is now fully walked -- `direct=t` on 360 of 360
+frames with the window alone, **0 of 360** with the menu up, and 359 of 359 when it closed,
+with no lost frame anywhere (the third run below).
 **Slice:** phase 5's last unmeasured sentence -- "direct scanout engages for a fullscreen
 1080p client **and disengages on popup**"
 
@@ -8321,16 +8321,57 @@ is that the flip that replaces it is the first moment releasing it is safe).
 programmed, writes everything to one interleaved log (`TINYWL_FRAME_LOG=1`, so frame lines
 land between the compositor's own), gives the screen back, and then reads that log: the
 renderer and the dmabuf version from the startup line, the buffer the client handed over,
-and `direct=t` counts per phase with the one `no direct scanout (items)` in between.  It
+and `direct=t` counts per phase with the refusal lines around them (`(empty)` for the
+screen before the client, `(items)` for the menu).  It
 exits non-zero if any of those is missing, and `--analyse <log>` re-reads a log without
 taking the screen -- which is how the analysis was tested here, on a synthetic log with the
 numbers D134's run produced.  `--control` runs the same client with no menu, so "the plane
 never engaged" and "the plane did not let go" cannot be confused for each other; that
 distinction is the whole reason the fixture has phases rather than one screenshot.
 
-**What this does not do.**  It has not been run on a card: the numbers above are the
-headless gate's and the recording card's, and the `direct=` transition is the user's to
-measure from a text console.  It does not test a *nested* popup (a submenu of a menu), a
+**The card run: the plane let go and took the screen back.**  `scripts/dmabuf-popup-run.sh`
+from a text console, `--hold 6`, 3840x2160 at scale 2, log `/tmp/cl-wayland-popup-run.19EpnR/`:
+
+    drawing with gles2; zwp_linux_dmabuf_v1 at version 5
+    HDMI-A-1 is on again at 3840x2160 (1920x1080 layout, scale 2)
+    frames 1082   direct 719   flip=lost 0   0.2s -> 18.2s, ~60 fps (gap 16.6ms)
+
+    phase direct   360 frames, 360 direct=t     f=3       t=0.2s   engage
+    phase popup    360 frames,   0 direct=t     f=363     t=6.2s   disengage
+    phase settle   359 frames, 359 direct=t     f=723     t=12.2s  re-engage
+
+The disengagement is one frame, and it says everything the unit test claims:
+
+    f=363 front=->0 dmg=full chg=full cli=1280,720,240,160 req=empty draw=3.5ms cursor=plane
+    f=364 front=0->1 dmg=full chg=0,0,3840,2160 cli=0,0,3840,2160 req=full px=full
+    f=723 front=1->  dmg=full chg=full req=1548,720,370,364 direct=t draw=0.0ms cursor=plane
+
+`cli=1280,720,240,160` is the menu: the positioner anchored it at (640,360) in layout pixels,
+which is (1280,720) 240x160 on a scale-2 screen.  `dmg=full` on that frame is D84's rule doing
+its job -- the compositor's own buffers were not a description of the screen any more, so the
+first composited frame painted whole -- and `draw=3.5ms` is the 4K window composited once after
+360 frames of `draw=0.0ms`.  Frame 723 is the plane taking the same buffer back: `front=` goes
+to NIL (a direct frame is not one of our buffers, D98), the frame is full, and there is no lost
+frame this time -- D134's two ENOSPC refusals at the first engage did not recur.  Every line
+carries `cursor=plane` and `ud=n/n`, so no flip was refused and none was lost: 1082 frames,
+1082 completions.
+
+**The run also found two defects, both in the instrument.**  First, the script opened one log
+with `>` for the compositor and `>>` for the client: two file offsets in one file, so the
+compositor's next line was written *over* the client's, and every `dmabuf-popup:` phase line
+was silently clobbered -- `client.log` came out empty.  The frames survived (they are the
+compositor's own stream), which is how the run could still be read at all; the script now
+creates the log once and appends from both writers, and the analysis refuses a log without the
+fixture's own phase lines.  Second, the compositor never said *why* the plane was refused at
+the transition: the startup frame (an empty screen) had already been refused as `:items` with
+`0 things are drawn`, and a reason is reported once per *kind*, so the menu's `2 things are
+drawn` was not news.  That is the same classification mistake D134 fixed for ENOSPC, one place
+over: an empty scene is not a count.  The decision now answers **`:empty`** with
+`nothing is drawn: there is no client window to scan`, so a run's first refusal names the
+empty screen and the menu's `:items` is the second line.  The unit test asserts exactly that
+pair, and the card run's log would now carry it (this run's log has only the startup line).
+
+**What this does not do.**  It does not test a *nested* popup (a submenu of a menu), a
 popup dismissed by a click outside (that is clause 18's popup grab, and needs input), or a
 popup over a *windowed* dma-buf client (composited either way, so there is no transition to
 see).  It does not re-engage a different buffer: the fixture holds one, so the run proves

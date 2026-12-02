@@ -386,7 +386,9 @@ explicitly authorized step (it maps a window on the user's desktop).
       so the frame is lost and the same buffer is asked again, while EINVAL stays a verdict
       about that memory and is remembered (D121).  Measured on card1 at version 5: a
       fullscreen Vulkan client kept `direct=t` on 1460 of 1464 frames, and the two frames
-      lost at engage were refused for room
+      lost at engage were refused for room.  D135 added the same distinction one place over:
+      a screen with nothing on it is `:empty`, not `:items` with a count of zero, so the
+      menu's refusal is still news (the first card run of the popup measured the silence)
 - [x] atomic KMS (5f, D83): properties read from the driver's own tables and cached by
       object *and* type, one request per modeset (connector `CRTC_ID`, CRTC `ACTIVE` and
       `MODE_ID`, primary plane `FB_ID` and both rectangles) tested with `TEST_ONLY` before
@@ -461,14 +463,15 @@ explicitly authorized step (it maps a window on the user's desktop).
 - [x] direct scanout for fullscreen single-surface frames (D97-D126, measured on card1:
       891 of 893 frames for 30 s, then 1460 of 1464 at version 5 under D134) -- the engaging
       half
-- [ ] the disengaging half (D135): a menu over a directly scanned window is two things to
+- [x] the disengaging half (D135): a menu over a directly scanned window is two things to
       draw, so the decision answers `:items`, the frame composites, and the client's
-      framebuffer and import are given back and re-made when the menu closes.  The
-      mechanism, its unit test against a recording card and clause 29's eighth case (a C
-      fixture that holds a fullscreen dma-buf toplevel and an `xdg_popup` at once: 9,600
-      menu pixels over the window's, none left after the dismissal) are in; what is left
-      is the **card run**, `scripts/dmabuf-popup-run.sh` from the console, because the gate
-      sentence is a sentence about a screen
+      framebuffer and import are given back and re-made when the menu closes.  Clause 29's
+      eighth case runs the C fixture headless (9,600 menu pixels over the window's, none
+      left after the dismissal), the unit suite pins the transition against a recording
+      card, and **card1 measured it** (`/tmp/cl-wayland-popup-run.19EpnR/`): `direct=t` on
+      **360 of 360** frames with the window alone, **0 of 360** with the menu up, and **359
+      of 359** after it closed, 1082 frames with `flip=lost 0` and `cursor=plane` on every
+      line -- the whole of the phase-5 sentence, both halves
 - [x] equivalence: the same scene on both renderers, compared exactly -- seven cases plus
       the upload cache and its bound, byte-identical (gate clause 27, D70, D81, D82)
 - [x] a buffer's debt is copied from the other scanout buffer, not re-composited, so a
@@ -483,8 +486,8 @@ scanout engages/disengages.  The dmabuf half is met at version 3 and completed a
 all three third-party clients draw through dma-bufs, two of them in clause 29 automatically
 (D78-D80), and a fourth reads feedback objects and allocates from the table (D134).  The
 disengaging half of that sentence -- a menu over a fullscreen client, and `direct=` falling
-back -- now has its client and its automated case (D135, clause 29's eighth); what it still
-needs is the card run, which only the person at the console can take.
+back -- is measured too (D135): 360 of 360 frames direct, 0 of 360 with the menu up, 359 of
+359 after it closed, and no lost frame anywhere.
 
 **Demo:** 4K session with the CPU near idle.
 
