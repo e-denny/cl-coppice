@@ -468,10 +468,11 @@ explicitly authorized step (it maps a window on the user's desktop).
       framebuffer and import are given back and re-made when the menu closes.  Clause 29's
       eighth case runs the C fixture headless (9,600 menu pixels over the window's, none
       left after the dismissal), the unit suite pins the transition against a recording
-      card, and **card1 measured it** (`/tmp/cl-wayland-popup-run.19EpnR/`): `direct=t` on
-      **360 of 360** frames with the window alone, **0 of 360** with the menu up, and **359
-      of 359** after it closed, 1082 frames with `flip=lost 0` and `cursor=plane` on every
-      line -- the whole of the phase-5 sentence, both halves
+      card, and **card1 measured it twice** (`/tmp/cl-wayland-popup-run.{19EpnR,b1xGXR}/`):
+      1082 frames each, `flip=lost 0`, `cursor=plane` on every line; `direct=t` on every
+      frame the compositor decided before the menu mapped (358-360), **0** after it, and
+      every frame after the menu closed (360/359) -- the whole of the phase-5 sentence, both
+      halves
 - [x] equivalence: the same scene on both renderers, compared exactly -- seven cases plus
       the upload cache and its bound, byte-identical (gate clause 27, D70, D81, D82)
 - [x] a buffer's debt is copied from the other scanout buffer, not re-composited, so a
@@ -486,8 +487,8 @@ scanout engages/disengages.  The dmabuf half is met at version 3 and completed a
 all three third-party clients draw through dma-bufs, two of them in clause 29 automatically
 (D78-D80), and a fourth reads feedback objects and allocates from the table (D134).  The
 disengaging half of that sentence -- a menu over a fullscreen client, and `direct=` falling
-back -- is measured too (D135): 360 of 360 frames direct, 0 of 360 with the menu up, 359 of
-359 after it closed, and no lost frame anywhere.
+back -- is measured too (D135): every frame before the menu mapped went to the plane, none
+after it, and every frame after it closed, over two runs with no lost frame anywhere.
 
 **Demo:** 4K session with the CPU near idle.
 

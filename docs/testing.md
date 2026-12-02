@@ -1299,20 +1299,29 @@ Preconditions the automated clauses cannot arrange for themselves:
       `direct=t` frames; `phase popup` brought a
       `no direct scanout (items): 2 things are drawn, not one client window` -- the second
       refusal line of the run, after `(empty)` named the screen before the client -- and
-      **no** `direct=t` frame; and `phase settle` saw `direct=t` again, so the plane took
-      the window's buffer back.  **Walked on card1, 2026-12-02** (`/tmp/cl-wayland-popup-run.19EpnR/`,
-      `--hold 6`, 3840x2160 at scale 2): 1082 frames, `flip=lost 0`, `cursor=plane` on every
-      line, and the three phases at `f=3` (engage), `f=363` (disengage) and `f=723`
-      (re-engage) -- `direct=t` on **360 of 360** frames with the window alone, **0 of 360**
-      with the menu up, **359 of 359** after it closed.  The disengaging frame is worth
-      reading twice: `dmg=full ... cli=1280,720,240,160 draw=3.5ms` -- the menu's own box
-      (the positioner's (640,360) layout, doubled by the scale) and a whole-screen repaint,
-      because a frame after a direct one may not trust the buffers it paints into (D84).
-      That run also found two defects in the instrument, both fixed: the log was opened by
-      one writer and appended by the other, so the client's phase lines were overwritten
-      (both append now, and the analysis refuses a log without them), and the empty startup
-      frame shared the `:items` kind with the menu, so the menu's refusal was silent
-      (`:empty` is its own kind now, D135).  `--control` is the same run without the menu, and asks only
+      **no** `direct=t` frame after it; and `phase settle` saw `direct=t` again, so the
+      plane took the window's buffer back.  **Walked on card1, 2026-12-02, twice**
+      (`/tmp/cl-wayland-popup-run.19EpnR/` and `/tmp/cl-wayland-popup-run.b1xGXR/`,
+      `--hold 6`, 3840x2160 at scale 2): 1082 frames in each, `flip=lost 0`, `cursor=plane`
+      on every line, the engage at `f=3`, the disengagement at `f=362`/`f=363` and the
+      re-engagement at `f=722`/`f=723` -- `direct=t` on every frame the compositor decided
+      before the menu mapped (358-360), **0** after it, and every frame after the menu
+      closed (360/359).  The disengaging frame is worth reading twice:
+      `dmg=full ... cli=1280,720,240,160 draw=3.8ms` -- the menu's own box (the positioner's
+      (640,360) layout, doubled by the scale) and a whole-screen repaint, because a frame
+      after a direct one may not trust the buffers it paints into (D84).  **One frame may
+      already be in flight when the menu maps**, and it is direct and legitimate: the plane
+      cannot take the menu off a frame it is presenting.  The analysis therefore counts the
+      popup phase from the compositor's own `(items)` line, reports the in-flight frame
+      (more than two would be a compositor that cannot see a menu), and the two runs differ
+      only in which side of the *client's* phase line that one frame fell -- the same 1082
+      frames, 719 direct, either way.  The two runs also found three defects in the
+      instrument, all fixed: the log was opened by one writer and appended by the other, so
+      the client's phase lines were overwritten (both append now, and the analysis refuses a
+      log without them); the empty startup frame shared the `:items` kind with the menu, so
+      the menu's refusal was silent (`:empty` is its own kind now); and the phase
+      attribution counted that in-flight frame as a popup-phase frame, failing a run that
+      was right.  D135 records all three.  `--control` is the same run without the menu, and asks only
       that nothing disengaged.  Logs land under `/tmp/cl-wayland-popup-run.*/`
       (`tinywl.log` interleaved, plus `frames.log` and `client.log` split out), and
       `--analyse <log>` re-reads one without taking the screen -- which is how the

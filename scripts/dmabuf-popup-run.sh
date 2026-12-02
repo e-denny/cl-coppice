@@ -31,7 +31,9 @@
 #   2. the client hands over a buffer the size of the screen at the output's scale;
 #   3. phase direct: frames are `direct=t` -- the window's own memory is on the plane;
 #   4. phase popup: the compositor says `no direct scanout (items): 2 things are drawn`
-#      and no frame in the phase is direct -- the plane let the buffer go;
+#      and no frame after that line is direct -- the plane let the buffer go.  A frame
+#      already in flight when the menu mapped is direct and is counted separately: the
+#      plane cannot take the menu off a frame it is presenting;
 #   5. phase settle: frames are `direct=t` again, without a new import failing.
 #
 # Exit status: 0 every check passed, 1 something did not (the reason is printed),
@@ -84,19 +86,29 @@ stop() {
 # screen can be tested on a machine that is busy using one.
 analyse_log() {
   local log="$1" client_status="${2:-0}"
-  local direct_direct direct_popup direct_settle items_in_popup popup_phases
-  local settle_phases frames_popup renderer_line buffer_line summary
+  local direct_direct direct_popup direct_settle items_refusals items_in_popup popup_phases
+  local settle_phases frames_popup frames_in_flight renderer_line buffer_line summary
 
   summary="$(
     awk '
       /dmabuf-popup: phase direct/  { state = "direct" }
-      /dmabuf-popup: phase popup/   { state = "popup"; popup_phases++ }
+      # The menu is committed by the client here, but the compositor disengages when it
+      # sees it: a frame may already be in flight, prepared before the popup mapped.  So
+      # the popup phase is counted from the compositor refusal line, and the frames in
+      # between are counted separately -- they went to the plane, and were decided before
+      # the compositor could know about the menu.
+      /dmabuf-popup: phase popup/   { popup_phases++; popup_announced = 1 }
+      /no direct scanout \(items\)/ { items_refusals++
+                                     if (popup_announced) { items_in_popup++
+                                                            state = "popup"
+                                                            popup_announced = 0 } }
       /dmabuf-popup: phase settle/  { state = "settle"; settle_phases++ }
-      /no direct scanout \(items\)/ { items_refusals++; if (state == "popup") items_in_popup++ }
-      /^vt-frame /                  { if (state == "direct") frames_direct++;
+      /^vt-frame /                  { if (popup_announced) frames_in_flight++;
+                                      if (state == "direct") frames_direct++;
                                       if (state == "popup")  frames_popup++;
                                       if (state == "settle") frames_settle++ }
-      /direct=t/                    { if (state == "direct") direct_direct++;
+      /direct=t/                    { if (popup_announced) in_flight_direct++;
+                                      if (state == "direct") direct_direct++;
                                       if (state == "popup")  direct_popup++;
                                       if (state == "settle") direct_settle++ }
       /zwp_linux_dmabuf_v1 at version/ { print "dmabuf_version_line " $0 }
@@ -108,6 +120,8 @@ analyse_log() {
         printf "direct_settle %d\n", direct_settle + 0
         printf "frames_direct %d\n", frames_direct + 0
         printf "frames_popup %d\n",  frames_popup + 0
+        printf "frames_in_flight %d\n", frames_in_flight + 0
+        printf "in_flight_direct %d\n", in_flight_direct + 0
         printf "frames_settle %d\n", frames_settle + 0
         printf "items_refusals %d\n", items_refusals + 0
         printf "items_in_popup %d\n", items_in_popup + 0
@@ -119,10 +133,12 @@ analyse_log() {
   direct_direct="$(printf '%s\n' "$summary" | awk '$1 == "direct_direct" { print $2 }')"
   direct_popup="$(printf '%s\n' "$summary" | awk '$1 == "direct_popup" { print $2 }')"
   direct_settle="$(printf '%s\n' "$summary" | awk '$1 == "direct_settle" { print $2 }')"
+  items_refusals="$(printf '%s\n' "$summary" | awk '$1 == "items_refusals" { print $2 }')"
   items_in_popup="$(printf '%s\n' "$summary" | awk '$1 == "items_in_popup" { print $2 }')"
   popup_phases="$(printf '%s\n' "$summary" | awk '$1 == "popup_phases" { print $2 }')"
   settle_phases="$(printf '%s\n' "$summary" | awk '$1 == "settle_phases" { print $2 }')"
   frames_popup="$(printf '%s\n' "$summary" | awk '$1 == "frames_popup" { print $2 }')"
+  frames_in_flight="$(printf '%s\n' "$summary" | awk '$1 == "frames_in_flight" { print $2 }')"
   renderer_line="$(printf '%s\n' "$summary" | awk 'index($0, "renderer_line ") == 1 { sub("^[^ ]* ", ""); print }')"
   buffer_line="$(printf '%s\n' "$summary" | awk 'index($0, "buffer_line ") == 1 { sub("^[^ ]* ", ""); print }')"
 
@@ -131,6 +147,11 @@ analyse_log() {
 
   printf '\nphase summary: direct %s frame(s), popup %s, settle %s\n' \
     "${direct_direct:-0}" "${direct_popup:-0}" "${direct_settle:-0}"
+  if [ "${frames_in_flight:-0}" -gt 0 ]; then
+    printf '  (%s frame(s) were already in flight when the menu mapped: the pixels on the\n' \
+      "$frames_in_flight"
+    printf '   plane cannot change before the frame that is already being presented)\n'
+  fi
   grep -a 'no direct scanout' "$log" 2>/dev/null | sed 's/^/  /' | tail -n 5
 
   check "$(printf '%s' "$renderer_line" | grep -q 'drawing with gles2' && echo 1 || echo 0)" \
@@ -156,12 +177,15 @@ analyse_log() {
           "phase popup: the menu was opened" "${popup_phases:-0} popup phase(s)"
     check "$( [ "${items_in_popup:-0}" -eq 1 ] && echo 1 || echo 0)" \
           "the compositor named the menu as why the plane was refused" \
-          "${items_in_popup:-0} (items) refusal(s) during the popup"
+          "${items_in_popup:-0} (items) line(s) after the client mapped it"
     check "$( [ "${frames_popup:-0}" -gt 0 ] && echo 1 || echo 0)" \
           "the popup phase drew frames" "${frames_popup:-0} frame(s)"
     check "$( [ "${direct_popup:-0}" -eq 0 ] && echo 1 || echo 0)" \
-          "no frame in the popup phase went straight to the plane" \
+          "no frame after the refusal went straight to the plane" \
           "${direct_popup:-0} direct frame(s)"
+    check "$( [ "${frames_in_flight:-0}" -le 2 ] && echo 1 || echo 0)" \
+          "the compositor saw the menu within a frame or two of it mapping" \
+          "${frames_in_flight:-0} frame(s) in flight"
     check "$( [ "${settle_phases:-0}" -eq 1 ] && echo 1 || echo 0)" \
           "phase settle: the menu was dismissed" "${settle_phases:-0} settle phase(s)"
     check "$( [ "${direct_settle:-0}" -gt 0 ] && echo 1 || echo 0)" \

@@ -592,8 +592,8 @@ unexplained rather than fixed.
   plane, 30 fps -- D115, D118, D120-D126.  A fullscreen client is configured at the output's
   size, the dmabuf feedback is the plane's scannable set, the framebuffer is named with its
   modifier, and a client framebuffer is retired rather than released.  The disengage half is
-  measured too (D135): 360 of 360 frames direct, 0 of 360 with a menu up, 359 of 359 after
-  it closed.  What is left is a soak).
+  measured too (D135), twice: every frame before the menu mapped went to the plane, none
+  after it, and every frame after it closed.  What is left is a soak).
 - `wl_shm` gains the remaining formats and `wl_shm.release`.
 
 **Exit gate**
@@ -702,11 +702,13 @@ eighth case runs it headless and counts the menu's pixels over the window's and 
 the dismissal (43 checks), and the unit suite pins the transition itself against a recording
 card: the decision answers `:items`, the framebuffer and the import are given back, the
 screen contents are forgotten, and the same buffer is imported and named to the plane again
-when the menu closes.  The card run followed (`scripts/dmabuf-popup-run.sh`,
-`/tmp/cl-wayland-popup-run.19EpnR/`): engage, `0 of 360` direct frames with the menu up, and
-re-engage on 359 of 359, with no lost frame -- and it found two instrument defects, an
-overwritten log and a refusal kind (`:items`) that the empty startup screen had already
-burned (now `:empty`).  What it deliberately does not have yet:
+when the menu closes.  The card run followed, twice (`scripts/dmabuf-popup-run.sh`,
+`/tmp/cl-wayland-popup-run.{19EpnR,b1xGXR}/`): engage, no direct frame once the menu was in
+the scene, and re-engage on every frame after it closed, with no lost frame -- and the two
+runs found three instrument defects: an overwritten log, a refusal kind (`:items`) the empty
+startup screen had already burned (now `:empty`), and a phase attribution that counted the
+one frame in flight when the menu mapped as a popup-phase frame.  What it deliberately does
+not have yet:
 the v6 sampling-device request, multi-plane *fourccs* (YUV still needs the conversion
 shader), y-invert and interlaced flags.  Version 3 turned out to be enough for both kinds of GPU
 client, measured: nautilus on VT 2 draws through a `DMABUF-BUFFER` at buffer scale 2 (GTK
