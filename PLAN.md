@@ -593,7 +593,10 @@ unexplained rather than fixed.
   size, the dmabuf feedback is the plane's scannable set, the framebuffer is named with its
   modifier, and a client framebuffer is retired rather than released.  The disengage half is
   measured too (D135), twice: every frame before the menu mapped went to the plane, none
-  after it, and every frame after it closed.  What is left is a soak).
+  after it, and every frame after it closed.  And the frame's two costs are measured (D136):
+  §9's thresholds enforced off-machine by `scripts/perf-gate.sh`, the card's own time in the
+  frame log's `gpu=`, and a 4K session walked on card1 -- full repaint 3.1-4.2 ms of card time
+  against 0.1-3.7 ms of CPU.  What is left is a soak).
 - `wl_shm` gains the remaining formats and `wl_shm.release`.
 
 **Exit gate**

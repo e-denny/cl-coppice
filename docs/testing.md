@@ -1348,7 +1348,7 @@ Preconditions the automated clauses cannot arrange for themselves:
       `cl-tinywl`, `Ctrl+Alt+F2` back to it, window still open. **Walked 2026-11-27** (it
       did not work at first -- libinput grabs the keyboard, so the compositor has to bind
       the sequence: D60)
-- [ ] the frame's two costs, on a card, at 4K (D136, phase 5's exit-gate sentence
+- [x] the frame's two costs, on a card, at 4K (D136, phase 5's exit-gate sentence
       "measured: frame time, CPU time, GPU time"): `TINYWL_FRAME_LOG=/tmp/frames.log
       ./scripts/tinywl.sh --drm --gl --card /dev/dri/card1 --scale 2 --stats 5
       --launch weston-simple-vulkan -f -o`.  The startup line now has a third clause --
@@ -1361,8 +1361,18 @@ Preconditions the automated clauses cannot arrange for themselves:
       direct-scanout frame reads `draw=0.0ms` because *nothing is drawn* -- that is the
       plane's number and not the renderer's, which is why the walk should also be read on
       a frame that composites (the menu run of D135's script is one).
-      **Not yet walked**: everything above it is off-machine (`scripts/perf-gate.sh`) or
-      in-process.
+      **Walked 2026-12-02** as `scripts/dmabuf-popup-run.sh --hold 6` on card1 -- the menu
+      phase composites 360 frames at 3840x2160, which is a 4K frame the renderer really
+      draws (`/tmp/cl-wayland-popup-run.0E1nQj/`): the startup line says
+      `the card's frame time is measured (GL_EXT_disjoint_timer_query)`, `gpu=` is on 1081
+      of 1082 frame lines, `gap` p50 is 16.7 ms (~60 fps) in every phase, and a
+      whole-screen 4K repaint costs **0.1-3.7 ms of CPU (`draw=`) and 3.0-4.2 ms of card
+      time (`gpu=`)** while a partial 4K frame costs 0.1 ms on both.  The pairs are the
+      lesson: the frame that cost the CPU 3.7 ms cost the card 0.1 ms, and the frame that
+      cost the CPU 0.1 ms cost the card 3.1 ms -- which is why the threshold is about CPU
+      time and the card has a field of its own.  Against pixman's 7.30 ms p95 for the same
+      4K repaint (headless, `perf-gate`), the GPU path is roughly twice as cheap and the
+      card is doing 3-4 ms of work the CPU number does not show.
 - [ ] the hover flicker D64's walk reported (D64, D66). `TINYWL_FRAME_LOG=/tmp/frames.log
       ./scripts/tinywl.sh --drm --card /dev/dri/card1 --launch emacs`, then hover over an org
       link and a tabline item for ten seconds, then read the log. The line per frame

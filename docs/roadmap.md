@@ -487,7 +487,8 @@ explicitly authorized step (it maps a window on the user's desktop).
       rather than zero on a driver that cannot be asked.  Measured here: pixman 1080p
       0.55-0.70 ms p95, 4K 7.30 ms (reported); gles2 0.03-0.07 ms CPU (submission) with the
       card's own time in `gpu=` (0.029 ms for an 800x600 composite); idle 0.00 % CPU;
-      roundtrip p95 16 µs.  The 4K card walk is `docs/testing.md` §11's item
+      roundtrip p95 16 µs; on card1 at 4K a full repaint is 3.1-4.2 ms of card time against
+      0.1-3.7 ms of CPU, a partial 4K frame 0.1 ms on both
 - [x] two debts the popup slice left (D136): three docstrings whose quotes ended the string
       early (`(documentation ...)` returned half a sentence in the shipped image), and a
       refused buffer kept after the client destroyed it (now pruned on the question)
@@ -501,8 +502,9 @@ all three third-party clients draw through dma-bufs, two of them in clause 29 au
 disengaging half of that sentence -- a menu over a fullscreen client, and `direct=` falling
 back -- is measured too (D135): every frame before the menu mapped went to the plane, none
 after it, and every frame after it closed, over two runs with no lost frame anywhere.
-The measurement half of the first bullet is met off-machine (D136: the perf gate and `gpu=`),
-with the 4K card walk as the remaining step -- the item in `docs/testing.md` §11.
+The measurement half of the first bullet is met (D136): the perf gate enforces §9 off-machine,
+`gpu=` reports the card's own time, and the 4K session was walked on card1 -- so all three
+bullets of phase 5's exit gate are met.
 
 **Demo:** 4K session with the CPU near idle.
 

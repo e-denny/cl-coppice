@@ -2045,7 +2045,14 @@ the answer is NIL and the debt is painted, which is slower and always correct."
                         :cursor (headless:compositor-cursor-plane-p compositor)
                         :direct direct-frame
                         :draw-ms (headless:compositor-draw-ms compositor)
-                        :gpu-ms (vt-output-gpu-ms output)
+                        ;; Only a frame that drew something has a measurement to
+                        ;; report: a `px=empty' frame opens no query, and the number
+                        ;; still in hand belongs to a frame several lines back.  A
+                        ;; diagnostic that reads "the card took 0.1 ms to do nothing" is
+                        ;; worse than no field at all (D136).
+                        :gpu-ms (and (or (eq damage :full)
+                                         (not (render:region-empty-p damage)))
+                                     (vt-output-gpu-ms output))
                         :required (vt-output-current-required output)
                         :flip (if (eq event :lost) :lost present-p)
                         :kernel-sequence (and (consp event) (getf event :sequence))

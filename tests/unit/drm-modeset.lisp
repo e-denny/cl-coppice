@@ -1429,6 +1429,37 @@ descriptor back."
     (ok (null (search "gpu=" line))
         (format nil "a renderer that cannot ask prints no GPU field at all: ~A" line))))
 
+(defclass stub-gpu-renderer (render:renderer)
+  ()
+  (:documentation "A renderer that claims a GPU measurement, for the frame line's shape."))
+
+(defmethod render:gpu-frame-seconds ((renderer stub-gpu-renderer))
+  "Four milliseconds, always: the frame line must not print it on a frame that drew nothing."
+  0.004)
+
+(deftest a-frame-that-drew-nothing-reports-no-card-time
+  ;; D136: a frame that draws nothing opens no query, so the number still in hand belongs
+  ;; to a frame several lines back.  Printing it beside `px=empty' would read as "the card
+  ;; took 4 ms to do nothing" -- the kind of field a person trusts more than the comment
+  ;; next to it.  A shared-memory window, because the frame has to be *drawn* by the
+  ;; reference renderer for either line to exist.
+  (with-vt-frames (output compositor :width 200 :height 150)
+    (let* ((log (make-string-output-stream))
+           (renderer (make-instance 'stub-gpu-renderer :name "stub")))
+      (client-surface compositor (make-client-buffer 200 150 #xFF204060))
+      (setf (slot-value output 'vt::renderer) renderer)
+      (vt:install-vt-frame-hooks compositor output :frame-log log)
+      (cf:render-frame compositor)          ; paints whole: the card time is printed
+      (cf:render-frame compositor)          ; nothing changed: no field
+      (let* ((lines (uiop:split-string (get-output-stream-string log)
+                                       :separator '(#\Newline)))
+             (painted (find-if (lambda (line) (search "px=full" line)) lines))
+             (empty (find-if (lambda (line) (search "px=empty" line)) lines)))
+        (ok (and painted (search " gpu=4.0ms" painted))
+            (format nil "a frame that drew reports the card's time: ~A" painted))
+        (ok (and empty (null (search "gpu=" empty)))
+            (format nil "a frame that drew nothing reports none: ~A" empty))))))
+
 (deftest the-repair-is-the-debt-minus-what-the-frame-paints
   ;; D74 repaired the buffer's whole debt by copying it.  D75 subtracts what the frame is
   ;; about to paint, because on a steady animation those are the same pixels: copying them

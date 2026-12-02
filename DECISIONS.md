@@ -8401,13 +8401,16 @@ be able to say what memory that number is about.
 ## D136 -- The frame has two costs, and a gate that measures neither is a number nobody runs
 
 **Date:** 2026-12-02
-**Status:** changed and tested: **638 tests, 0 failed** (four new); `perf-gate` **10
-benchmarks, 0 failed** (new); `render-gles2-gate` 15 checks (two new, the timer query);
-`render-equivalence` 30; `render-gate` 47; `make check` gains a `perf` target.  Measured
-here: pixman 1080p p95 0.55-0.70 ms, 4K p95 7.30 ms (reported, not enforced); gles2 1080p
-p95 0.03-0.07 ms of *submission* time with the card's own time in `gpu=` (0.029 ms for an
-800x600 composite); idle compositor 0.00 % CPU; `wl_display.sync` roundtrip p95 16 µs.  The
-4K card walk is the one step left, and it is `docs/testing.md` §11's.
+**Status:** changed, tested and **measured on card1**: **639 tests, 0 failed** (five new);
+`perf-gate` **10 benchmarks, 0 failed** (new, and a `make check` target);
+`render-gles2-gate` 15 checks (two new, the timer query); `render-equivalence` 30;
+`render-gate` 47.  Measured off-machine: pixman 1080p p95 0.55-0.70 ms, 4K p95 7.30 ms
+(reported, not enforced); gles2 1080p p95 0.03-0.07 ms of *submission* time; idle compositor
+0.00 % CPU; a `wl_display.sync` roundtrip p95 16 µs.  Measured on card1, at 3840x2160 with a
+menu composited over a fullscreen dma-buf client: a **full 4K repaint is 3.1-4.2 ms of card
+time** (`gpu=`) against 0.1-3.7 ms of CPU time (`draw=`), a **partial 4K frame is 0.1 ms on
+both**, and the two clocks do not agree about which frame was expensive -- see the table
+below.  Phase 5's exit gate is now met on all three bullets.
 **Slice:** phase 5's exit-gate sentence, "measured: frame time, CPU time, GPU time" -- before
 phase 6, so that a new layer does not start on a gate nobody finished
 
@@ -8466,15 +8469,47 @@ client's `wl_buffer` after the client destroyed it -- a verdict about memory tha
 longer anyone's -- so `vt-buffer-refused-p` prunes dead entries on the question, the same
 shape as `prune-surfaces` (D26), with no registry of outputs and no weak pointers.
 
-**What this does not do.**  It does not walk the 4K card session: the numbers above are a
-headless GL context and a headless pixman one, which is where a threshold belongs and not
-where a mode is.  The card walk is written down (`docs/testing.md` §11) and needs a text
-console.  It does not time a message's encode or decode, or a pointer motion, which §9 still
-lists.  It does not measure the *composited* cost of a 4K client on the GL path from a card
-run -- the 4K row here is a synthetic window -- and it does not make `draw=` include the
-GPU's work: `draw=` stays CPU time, and `gpu=` is the other number, deliberately separate
-because they answer different questions.  It does not report GPU time in the soak's stats
-line; the frame log has it, and a soak that needs it reads the log.
+**The 4K card run: the two costs, on the machine, on different frames.**  Phase 5's exit
+gate asks for the *GL session* measured, and `scripts/dmabuf-popup-run.sh --hold 6` on card1
+is that session -- it composites 360 frames at 3840x2160 with a menu up, which is a 4K frame
+the renderer actually draws.  `/tmp/cl-wayland-popup-run.0E1nQj/`, startup line:
+
+    tinywl: drawing with gles2; zwp_linux_dmabuf_v1 at version 5; the card's frame time is
+    measured (GL_EXT_disjoint_timer_query)
+
+    1082 frames, gpu= on 1081 of them, gap p50 16.7 ms in every phase (~60 fps)
+    phase direct   358 frames, 358 direct   draw p50 0.10 p95 0.20   gpu p50 0.10 p95 0.10
+    phase popup    361 frames,   1 direct   draw p50 0.10 p95 0.20   gpu p50 0.10 p95 0.20
+    phase settle   360 frames, 360 direct   draw p50 0.10 p95 0.20   gpu p50 0.10 p95 0.10
+
+and the whole-screen repaints inside those phases, which are the frames the §9 threshold is
+about:
+
+    phase direct   (draw 6.9 ms, gpu 1.3 ms)   (draw 0.1 ms, gpu 3.9 ms)   first paints
+    phase popup    (draw 3.7 ms, gpu 0.1 ms)   (0.1, 3.1)   (0.2, 4.2)      menu, colour change
+    phase settle   (draw 0.1 ms, gpu 3.0 ms)                              the plane letting go
+
+Read the pairs: **the frame that cost the CPU 3.7 ms cost the card 0.1 ms, and the frame that
+cost the CPU 0.1 ms cost the card 3.1 ms.**  That is the argument of this decision in one
+table -- one clock calls a frame free that the other says is 4 ms of work -- and it is why
+the threshold's "CPU ms/frame" and the frame log's `gpu=` are two fields and not one.  A full
+4K repaint on the GL path is ~3-4 ms of card time against pixman's 7.30 ms of CPU p95
+(headless, D136's gate); a *partial* 4K frame is 0.1 ms on both clocks, and the direct frames
+carry `draw=0.1ms` because the compositor paints the client's damage into its own buffer and
+then presents the client's instead -- work the plane makes pointless, which is D132's subject
+and not this one's.  The same run is also the third confirmation of D135 (nothing after the
+refusal went direct, everything after the menu closed did).
+
+**What this does not do.**  It does not time a message's encode or decode, or a pointer
+motion, which §9 still lists.  It does not make `draw=` include the GPU's work: `draw=` stays
+CPU time and `gpu=` is the other number, deliberately separate because they answer different
+questions.  It does not measure a *copy* frame's GPU time: the repairer runs before the query
+is opened (the copy is outside `draw=` too, D74), so a frame repaired by copying prints
+`cpy=` and no `gpu=` -- the gap is the same one `draw=` has had since D74.  It does not report
+GPU time in the soak's stats line; the frame log has it, and a soak that needs it reads the
+log.  And it does not print `gpu=` on a frame that drew nothing: `px=empty` frames open no
+query, so the number in hand would belong to a frame several lines back (the frame line passes
+it only when the frame painted, which the unit suite pins).
 
 **The lesson.**  A threshold table with no script is a wish, and the number that looks like a
 measurement is the one to distrust: `draw=0.0ms` was true, was printed by the frame log, and
