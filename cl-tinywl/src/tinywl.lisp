@@ -349,6 +349,14 @@ special variable, and the running image is this compositor's control surface (D1
 (defvar *clients* '()
   "Processes LAUNCH started, newest first, so they can be stopped with the session.")
 
+(defun command-line-string (command)
+  "COMMAND as one line: the program and the arguments it was given.
+
+A launch log that names only the program answers `which client' and not `with what',
+and a client's behaviour -- fullscreen or windowed, opaque or alpha -- is exactly what
+its arguments decide (D134's second card run was read twice because of that)."
+  (format nil "~{~A~^ ~}" command))
+
 (defun launch (tinywl &key (command *terminal-command*))
   "Start COMMAND as a client of THIS compositor's own display.
 
@@ -384,11 +392,12 @@ it, and a terminal with no HOME is a terminal that cannot read its own config."
                 ;; launcher whose failures look like nothing happening.
                 :wait nil :search t :error *error-output*)
              (error (condition)
-               (srv:log-message :warn "could not start ~S: ~A" (first command) condition)
+               (srv:log-message :warn "could not start ~S: ~A"
+                                (command-line-string command) condition)
                nil))))
     (when process
       (srv:log-message :info "started ~S (pid ~D) on ~A"
-                       (first command) (sb-ext:process-pid process) name)
+                       (command-line-string command) (sb-ext:process-pid process) name)
       (push process *clients*))
     process))
 

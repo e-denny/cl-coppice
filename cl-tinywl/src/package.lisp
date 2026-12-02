@@ -29,6 +29,7 @@ compositor, and how a session starts and stops.")
    #:tinywl-compositor
    #:make-tinywl
    #:session-dmabuf-version
+   #:command-line-string
    #:focus-toplevel
    #:write-screenshot
    #:desktop-toplevel-at

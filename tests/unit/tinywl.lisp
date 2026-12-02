@@ -905,3 +905,10 @@ find the output size -- exactly the link WL_COMPOSITOR.CREATE_SURFACE makes."
   (with-tinywl (tinywl)
     (ok (null (tinywl:session-dmabuf-version tinywl))
         "a pixman session offers no zwp_linux_dmabuf_v1, and a caller can say so")))
+
+(deftest a-launch-log-names-the-arguments
+  ;; The second card run of D134's slice could not be read without this: the client was
+  ;; windowed and its buffer had alpha, and the log said only `started "weston-simple-vulkan"'.
+  (ok (string= "weston-simple-vulkan -f -o"
+               (tinywl:command-line-string '("weston-simple-vulkan" "-f" "-o"))))
+  (ok (string= "weston-terminal" (tinywl:command-line-string '("weston-terminal")))))

@@ -8146,6 +8146,33 @@ it` -- and a GL session prints the version it advertises, which is 3 headless an
 card.  That line is the same rule as `cursorerr=` and `hotmax=` before it: the one client
 that cannot fall back to `wl_shm` is the one whose failure says nothing about why.
 
+**The second card run saw the protocol work and the gate sentence still unanswered.**  The
+GL session was started with `weston-simple-vulkan`, and the log's first line is the new
+diagnostic doing its job: `drawing with gles2; zwp_linux_dmabuf_v1 at version 5`.  The client
+mapped, allocated from the table and presented through us for **1199 frames in 20 s** (~60
+fps, `flips=1199`, `lost=0`, `switches=0`, `cursorplane=257`, `cursorerr=0`,
+`cursorwait=1.0ms`), each frame composited from its dma-buf (`px=250000/1`).  So a real
+Vulkan client on a real card accepted the table and the tranches: the protocol half of this
+decision is confirmed on hardware.
+
+What the run did **not** answer is the engaging half of D97's sentence, and the log says
+why: every frame read `cli=0,0,500,500` with an ARGB buffer, so the decision refused at
+`:transparent` -- correctly, because a window with alpha needs what is behind it.  The client
+was windowed and alpha, i.e. not started with `-f -o`; the run's launch line named only the
+program, which is why the line now names the arguments too
+(`started "weston-simple-vulkan -f -o"`).  The `-f -o` run is the one that will say whether
+a v5 client's own allocation still reaches the plane, and D126's 891 of 893 frames are the
+number it has to match.
+
+One thing in that run is worth its own question: alongside `:transparent`, the refusal log
+says `:not-drawable` once -- "the client's buffer cannot be read right now" -- which is the
+first time this slice has seen it with a GL renderer and a buffer that was, on the frames
+around it, composited successfully.  D126's run had zero refusals, so either the windowed
+path exposes a buffer whose import lags its first use, or the reason cycled through a
+transient state; the refusal is said once per *kind*, so three lines is all the log can say.
+The `-f -o` run answers it by not happening, or by happening again with the client's buffers
+known to be opaque and covering.
+
 **The lesson.**  D118 narrowed one list because at version 3 there was one channel, and the
 fix was right for the protocol that existed.  The protocol's own answer to `two promises,
 one list` was a second channel, not a narrower list -- and the version number was the part
