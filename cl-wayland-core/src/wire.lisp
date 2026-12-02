@@ -125,6 +125,12 @@ silently byte-swapped codec is invisible until something subtle breaks."
           (ash (aref octets (+ offset 2)) 16)
           (ash (aref octets (+ offset 3)) 24)))
 
+(declaim (inline load-u64))
+(defun load-u64 (octets offset)
+  "Read a little-endian u64 from OCTETS at OFFSET."
+  (logior (load-u32 octets offset)
+          (ash (load-u32 octets (+ offset 4)) 32)))
+
 (declaim (inline store-u32-at))
 (defun store-u32-at (octets offset value)
   "Write VALUE as a little-endian u32 at OFFSET.  Does not move a fill pointer."
@@ -132,6 +138,17 @@ silently byte-swapped codec is invisible until something subtle breaks."
         (aref octets (+ offset 1)) (ldb (byte 8 8) value)
         (aref octets (+ offset 2)) (ldb (byte 8 16) value)
         (aref octets (+ offset 3)) (ldb (byte 8 24) value))
+  value)
+
+(declaim (inline store-u64-at))
+(defun store-u64-at (octets offset value)
+  "Write VALUE as a little-endian u64 at OFFSET.  Does not move a fill pointer.
+
+Two u32s side by side, so the table linux-dmabuf's format_table carries is written by
+the same assumption every other number on this wire is (little-endian, asserted at load
+time)."
+  (store-u32-at octets offset (ldb (byte 32 0) value))
+  (store-u32-at octets (+ offset 4) (ldb (byte 32 32) value))
   value)
 
 (defun pad4 (n)

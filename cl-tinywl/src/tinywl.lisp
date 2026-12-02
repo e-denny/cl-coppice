@@ -60,7 +60,9 @@ can disagree."))
                          (runtime-dir (uiop:getenv "XDG_RUNTIME_DIR"))
                          (renderer nil)
                          (reactor nil)
-                         (scanout-formats nil))
+                         (scanout-formats nil)
+                         (scanout-device nil)
+                         (main-device nil))
   "A tinywl compositor: CF's headless compositor with tinywl's class and keys.
 
 The display is `(cf:compositor-display ...)`; clients connect to its socket as they
@@ -76,6 +78,8 @@ name."
                                              :reactor reactor
                                              :renderer renderer
                                              :scanout-formats scanout-formats
+                                             :scanout-device scanout-device
+                                             :main-device main-device
                                              :compositor-class 'tinywl-compositor)))
     (install-keybindings tinywl)
     tinywl))
@@ -689,6 +693,12 @@ needs a seat that is usable now, which is what dispatch inside OPEN-SESSION is f
                                ;; only ever be composited (D118).
                                :scanout-formats
                                (vt:vt-output-scannable-formats output)
+                               ;; The two dev_t values feedback has to name (D134):
+                               ;; the card the plane belongs to, and the render node
+                               ;; of the same GPU, which is what this stack samples
+                               ;; on.  Both from the kernel, neither guessed.
+                               :scanout-device (drm:drm-device-number card)
+                               :main-device (drm:drm-render-node-number card)
                                ;; "tinywl-1" and not "wayland-0": on a VT the session's
                                ;; own compositor is very likely to still be alive on
                                ;; wayland-0 (Umbriel is, on this machine), and its lock

@@ -220,6 +220,8 @@ this one event is what makes a scale-2 output crisp instead of upscaled (D49)."
                                       (reactor nil)
                                       (renderer nil)
                                       (scanout-formats nil)
+                                      (scanout-device nil)
+                                      (main-device nil)
                                       (compositor-class 'headless-compositor))
   "A display offering wl_compositor, wl_shm, wl_output and xdg_wm_base, rendering
 into memory.
@@ -235,7 +237,12 @@ to the framework without a hook table (D7: classes, not vtables).
 SCANOUT-FORMATS is the primary plane's (FOURCC . MODIFIERS) table when the caller has a
 screen.  It narrows what a client is told it may allocate to what that plane will scan
 (D118), so `scan directly, or composite' is decided by the client's choice rather than
-discovered afterwards."
+discovered afterwards.
+
+SCANOUT-DEVICE and MAIN-DEVICE are two dev_t values -- the card's and its render node's --
+and they are what lets the dma-buf global offer feedback objects at v5 instead of the
+v3 format events (D134).  A caller with no screen and no GPU device passes neither, and
+the global stays at 3 rather than naming a device that does not exist."
   (let* ((display (srv:make-display :display-name display-name
                                                :runtime-dir runtime-dir
                                                :reactor (or reactor
@@ -286,7 +293,10 @@ discovered afterwards."
     ;; may allocate to what that screen's primary plane will scan (D118): a client
     ;; chooses from this list, so a layout it cannot pick is a buffer that can only
     ;; ever be composited.
-    (dmabuf:add-dmabuf-global display renderer :scanout-formats scanout-formats)
+    (dmabuf:add-dmabuf-global display renderer
+                               :scanout-formats scanout-formats
+                               :scanout-device scanout-device
+                               :main-device main-device)
     (srv:add-global display
                                :interface "wl_output"
                                :version 4

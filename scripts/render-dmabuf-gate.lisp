@@ -166,13 +166,21 @@ the first time it is seen."
 ;;; One compositor, one client, one mode
 ;;; ---------------------------------------------------------------------------
 
+(defparameter *compositor-arguments* nil
+  "Extra keyword arguments for WITH-COMPOSITOR's session.
+
+Only the feedback case uses any: naming the card's dev_t and its render node's is what
+lets the dma-buf global be version 5 instead of 3 (D134), and a headless session has no
+card of its own to ask.")
+
 (defmacro with-compositor (&body body)
-  `(let ((*compositor* (cf:make-headless-compositor
-                        :width *width* :height *height* :scale 1
-                        :display-name "wayland-0"
-                        :runtime-dir *directory*
-                        :background *background*
-                        :renderer *gl*))
+  `(let ((*compositor* (apply #'cf:make-headless-compositor
+                              :width *width* :height *height* :scale 1
+                              :display-name "wayland-0"
+                              :runtime-dir *directory*
+                              :background *background*
+                              :renderer *gl*
+                              *compositor-arguments*))
          (*frame* nil)
          (*captured* nil)
          (*client* nil))
@@ -367,8 +375,11 @@ installed: it is weston's, not ours."
           (when (sb-ext:process-alive-p process)
             (sb-ext:process-kill process 15)))))))
 
-(defun third-party-frame-checks (name process &key expected-buffer-type)
-  "The checks every real client's frame has to pass, whatever allocated its buffer."
+(defun third-party-frame-checks (name process &key expected-buffer-type (animated t))
+  "The checks every real client's frame has to pass, whatever allocated its buffer.
+
+ANIMATED is NIL for a client whose picture is deliberately static: weston's feedback
+client exists to exercise the parameters, and one commit is the whole of what it promises."
   (unless (pump (lambda () *captured*) :seconds 30)
     (error "~A never put a frame on screen" name))
   (let* ((surface (find-if (lambda (surface)
@@ -387,19 +398,20 @@ installed: it is weston's, not ours."
     (record-check (plusp (frame-nonblack *frame*))
                   (format nil "~A's window is on screen" name)
                   (format nil "~D non-black pixels" (frame-nonblack *frame*)))
-    (let ((first *frame*)
-          (commits *client-commits*))
-      ;; :MANUAL tells PUMP not to photograph on its next iteration: this picture is
-      ;; taken only once the client has said its pixels changed.
-      (setf *captured* :manual
-            *frame* nil)
-      (unless (pump (lambda () (> *client-commits* commits)) :seconds 10)
-        (error "~A stopped presenting" name))
-      (capture-frame)
-      (record-check (not (equalp first *frame*))
-                    (format nil "~A's next frame differs: it is animating" name)
-                    (format nil "~D non-black pixels, after a commit that damaged ~D"
-                            (frame-nonblack *frame*) (- *client-commits* commits))))
+    (when animated
+      (let ((first *frame*)
+            (commits *client-commits*))
+        ;; :MANUAL tells PUMP not to photograph on its next iteration: this picture is
+        ;; taken only once the client has said its pixels changed.
+        (setf *captured* :manual
+              *frame* nil)
+        (unless (pump (lambda () (> *client-commits* commits)) :seconds 10)
+          (error "~A stopped presenting" name))
+        (capture-frame)
+        (record-check (not (equalp first *frame*))
+                      (format nil "~A's next frame differs: it is animating" name)
+                      (format nil "~D non-black pixels, after a commit that damaged ~D"
+                              (frame-nonblack *frame*) (- *client-commits* commits)))))
     (unless (sb-ext:process-alive-p process)
       (error "~A exited before the gate finished with it" name))))
 
@@ -428,6 +440,46 @@ ours).  The cube spins for as long as the gate needs it and is killed afterwards
                                        :expected-buffer-type 'cf.render:dmabuf-buffer)
           (when (sb-ext:process-alive-p process)
             (sb-ext:process-kill process 15)))))))
+
+(defun the-feedback-case ()
+  "A client that allocates by the feedback it is given (D134).
+
+weston-simple-dmabuf-feedback reads the format table, the sampling device and the tranches,
+allocates a buffer with GBM that the first tranche says this plane will scan, and draws it.
+Its buffer arriving at all is the answer: a client that never heard the parameters, or heard
+a table it could not resolve, has no dma-buf to hand us.  Skipped, not failed, when the
+client is not installed -- it is weston's, not ours."
+  (format t "~%7. a client that allocates by feedback: weston-simple-dmabuf-feedback~%")
+  (let ((binary (find-executable "weston-simple-dmabuf-feedback")))
+    (unless binary
+      (format t "  skip  weston-simple-dmabuf-feedback is not installed~%")
+      (return-from the-feedback-case nil))
+    (let* ((card (or (uiop:getenv "CL_DMABUF_CARD") "/dev/dri/card1"))
+           (scanout-device (cf.backend.drm:drm-device-number card))
+           (main-device (cf.backend.drm:drm-render-node-number card)))
+      (unless (and scanout-device main-device)
+        (format t "  skip  ~A has no pair of device numbers to name~%" card)
+        (return-from the-feedback-case nil))
+      (let ((*compositor-arguments* (list :main-device main-device
+                                          :scanout-device scanout-device)))
+        (with-compositor
+          (let ((global (find-global (cf:compositor-display *compositor*)
+                                     "zwp_linux_dmabuf_v1")))
+            (record-check (eql 5 (and global (wayland.server:global-version global)))
+                          "a session that can name its devices offers version 5"
+                          (format nil "main_device #x~X, scanout #x~X"
+                                  main-device scanout-device)))
+          (let ((process (sb-ext:run-program binary nil :wait nil
+                                             :output *standard-output*
+                                             :error *standard-output*)))
+            (unwind-protect
+                 (third-party-frame-checks
+                  "weston-simple-dmabuf-feedback" process
+                  :expected-buffer-type 'cf.render:dmabuf-buffer
+                  ;; Its picture is a still: the protocol is what this case tests.
+                  :animated nil)
+              (when (sb-ext:process-alive-p process)
+                (sb-ext:process-kill process 15)))))))))
 
 (defun the-error-cases ()
   (format t "~%3. the XML's error codes, which are the validation checklist~%")
@@ -537,7 +589,8 @@ ours).  The cube spins for as long as the gate needs it and is killed afterwards
              (the-create-case)
              (the-error-cases)
              (the-third-party-case)
-             (the-vulkan-case))
+             (the-vulkan-case)
+             (the-feedback-case))
          (error (condition)
            (format t "  FAIL the gate itself failed: ~A~%" condition)
            (incf *failures*)))

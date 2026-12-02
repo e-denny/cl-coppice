@@ -368,9 +368,19 @@ explicitly authorized step (it maps a window on the user's desktop).
       allocation) draws through a `DMABUF-BUFFER` at buffer scale 2, confirmed on VT 2 and
       reproduced headless (598,010 non-black pixels); its INT_MAX damage is clipped to the
       surface before scaling (D79)
-- [ ] `linux-dmabuf` feedback objects (v4+): `main_device`, tranches and the fd-bearing
-      `format_table`, plus the v6 sampling-device request — a slice of its own, because
-      raising the advertised version deprecates the two events that carry the list today
+- [x] `linux-dmabuf` feedback objects (D134): `get_default_feedback` and
+      `get_surface_feedback`, the fd-bearing `format_table` (16-octet records, one memfd
+      per object), `main_device` as the render node's own dev_t, and two preference
+      tranches -- the plane's device with the `scanout` flag and the plane's list, then the
+      sampling device with the renderer's wider list and no flag.  The global is offered at
+      **5** (v5's modifier rule was already checked) and at **3**, with the deprecated
+      events, when the session has no device to name.  A v4 client's format+modifier pair
+      is checked against the union, `MOD_INVALID` always accepted.  `statx` and the kernel's
+      `/sys/class/drm/<card>/device/drm/` give the two numbers (clause 29 runs
+      `weston-simple-dmabuf-feedback` as its seventh case, 36 checks)
+- [ ] the v6 sampling-device request: a `sampling` tranche flag, no `main_device`, and
+      `set_sampling_device` -- only worth advertising if a session has more than one device
+      to sample on
 - [x] atomic KMS (5f, D83): properties read from the driver's own tables and cached by
       object *and* type, one request per modeset (connector `CRTC_ID`, CRTC `ACTIVE` and
       `MODE_ID`, primary plane `FB_ID` and both rectangles) tested with `TEST_ONLY` before
@@ -442,7 +452,9 @@ explicitly authorized step (it maps a window on the user's desktop).
       the same call a destroyed buffer uses -- eight buffers cycled under a three-buffer
       budget never held more than budget + one buffer (49,152 bytes), and the buffer drawn
       last was read once and then not at all (clause 27's ninth case)
-- [ ] direct scanout for fullscreen single-surface frames
+- [x] direct scanout for fullscreen single-surface frames (D97-D126, measured on card1:
+      891 of 893 frames for 30 s) -- the engaging half; the popup half of the gate sentence
+      is still unmeasured
 - [x] equivalence: the same scene on both renderers, compared exactly -- seven cases plus
       the upload cache and its bound, byte-identical (gate clause 27, D70, D81, D82)
 - [x] a buffer's debt is copied from the other scanout buffer, not re-composited, so a
@@ -453,9 +465,11 @@ explicitly authorized step (it maps a window on the user's desktop).
 **Gate:** phase 4 session on the GL renderer with measured frame/CPU/GPU times; dmabuf
 clients render and fall back correctly -- one GL (`weston-simple-dmabuf-egl`,
 nautilus/GTK 4) and one **Vulkan** (`vkcube`), because the toolkits' defaults moved; direct
-scanout engages/disengages.  The dmabuf half is met at version 3: all three third-party
-clients draw through dma-bufs, two of them in clause 29 automatically (D78-D80), and the
-feedback objects of v4+ are still unimplemented but not required by any of them.
+scanout engages/disengages.  The dmabuf half is met at version 3 and completed at version 5:
+all three third-party clients draw through dma-bufs, two of them in clause 29 automatically
+(D78-D80), and a fourth reads feedback objects and allocates from the table (D134).  The
+remaining half of the direct-scanout sentence is the popup: a run that shows a menu over a
+fullscreen client and watches `direct=` fall back (D126's closing paragraph).
 
 **Demo:** 4K session with the CPU near idle.
 

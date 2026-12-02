@@ -579,7 +579,10 @@ unexplained rather than fixed.
   the cursor plane, with the legacy SETCRTC/PAGE_FLIP path kept as a recorded fallback;
   overlay planes are still listed and unassigned.
 - `zwp_linux_dmabuf_v1`: params, plane fds and modifiers, `EGL_EXT_image_dma_buf_import`
-  (+`_modifiers`), format/modifier feedback, fallback to shm when import fails.
+  (+`_modifiers`), format/modifier feedback, fallback to shm when import fails.  **Landed
+  as 5d** (D77) and completed by the feedback objects of D134: the table, `main_device`
+  and two tranches at version 5, and the deprecated events at 3 for a session with no
+  device to name.
 - Hardware cursor plane with software fallback (**landed as 5f**, D83; **drawing on
   card1 since 5g**, D112-D114: a client's shm cursor image or the built-in arrow goes to
   the plane whole, a dma-buf image is sampled by it, a turned or scaled image keeps the
@@ -687,9 +690,12 @@ XRGB8888 buffer has two -- colour and compression metadata -- so "a one-plane fo
 a statement about how many planes a client sends.  The state machine now accepts the
 allocator's planes (consecutive, one modifier), imports every one of them, and the gate runs
 that real client itself as its fifth case (buffer is a `DMABUF-BUFFER`, its red and blue in
-the frame: 29 checks).  What it deliberately does not have yet: feedback objects (v4+), the
-sampling-device request (v6), multi-plane *fourccs* (YUV still needs the conversion shader),
-y-invert and interlaced flags.  Version 3 turned out to be enough for both kinds of GPU
+the frame: 29 checks).  Feedback objects landed as **D134**: version 5 when the session can
+name its two devices (the card's dev_t for the plane's tranche, the render node's for the
+sampling one), version 3 with the old events when it cannot, and clause 29's seventh case is
+`weston-simple-dmabuf-feedback` allocating from the table (36 checks).  What it deliberately
+does not have yet: the v6 sampling-device request, multi-plane *fourccs* (YUV still needs the
+conversion shader), y-invert and interlaced flags.  Version 3 turned out to be enough for both kinds of GPU
 client, measured: nautilus on VT 2 draws through a `DMABUF-BUFFER` at buffer scale 2 (GTK
 4, Mesa EGL, its own GBM allocation; D79), and `vkcube --wsi wayland` presents from
 `DMABUF-BUFFER` swapchain images under RADV (D80) -- the Vulkan path that never asks for

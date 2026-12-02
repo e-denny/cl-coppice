@@ -57,6 +57,10 @@ docs/protocol-layer.md §1 for the format it implements.")
    ;; helpers
    #:pad4
    #:fixed-to-rational
+   #:load-u32
+   #:load-u64
+   #:store-u32-at
+   #:store-u64-at
    ;; conditions
    #:wire-error
    #:encode-error
@@ -127,6 +131,10 @@ MSG_CMSG_CLOEXEC is a silent descriptor leak.")
    #:mapped-octets
    #:set-file-size
    #:file-size
+   #:device-number
+   #:make-dev-t
+   #:dev-t-major
+   #:dev-t-minor
    #:+seek-set+
    #:+seek-end+
    #:write-mapped-octets

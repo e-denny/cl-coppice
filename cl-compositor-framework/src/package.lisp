@@ -273,14 +273,32 @@ needs, so libgbm's allocator buys nothing here and costs an API and a dependency
 (defpackage #:cf.dmabuf
   (:use #:cl)
   (:local-nicknames (#:render #:cf.render)
-                    (#:srv #:wayland.server))
+                    (#:srv #:wayland.server)
+                    (#:wire #:wayland.wire))
   (:import-from #:linux-dmabuf-v1
                 #:zwp-linux-dmabuf-v1.destroy
                 #:zwp-linux-dmabuf-v1.create-params
+                #:zwp-linux-dmabuf-v1.get-default-feedback
+                #:zwp-linux-dmabuf-v1.get-surface-feedback
                 #:zwp-linux-dmabuf-v1.format
                 #:zwp-linux-dmabuf-v1.modifier
                 #:+zwp-linux-dmabuf-v1-format+
                 #:+zwp-linux-dmabuf-v1-modifier+
+                #:zwp-linux-dmabuf-feedback-v1.destroy
+                #:zwp-linux-dmabuf-feedback-v1.done
+                #:zwp-linux-dmabuf-feedback-v1.format-table
+                #:zwp-linux-dmabuf-feedback-v1.main-device
+                #:zwp-linux-dmabuf-feedback-v1.tranche-done
+                #:zwp-linux-dmabuf-feedback-v1.tranche-target-device
+                #:zwp-linux-dmabuf-feedback-v1.tranche-formats
+                #:zwp-linux-dmabuf-feedback-v1.tranche-flags
+                #:+zwp-linux-dmabuf-feedback-v1-done+
+                #:+zwp-linux-dmabuf-feedback-v1-format-table+
+                #:+zwp-linux-dmabuf-feedback-v1-main-device+
+                #:+zwp-linux-dmabuf-feedback-v1-tranche-done+
+                #:+zwp-linux-dmabuf-feedback-v1-tranche-target-device+
+                #:+zwp-linux-dmabuf-feedback-v1-tranche-formats+
+                #:+zwp-linux-dmabuf-feedback-v1-tranche-flags+
                 #:zwp-linux-buffer-params-v1.destroy
                 #:zwp-linux-buffer-params-v1.add
                 #:zwp-linux-buffer-params-v1.create
@@ -324,29 +342,52 @@ needs, so libgbm's allocator buys nothing here and costs an API and a dependency
                 #:release-buffer)
   (:documentation
    "zwp_linux_dmabuf_v1 on the server: the global, its params state machine and the
-wl_buffer resources whose pixels are dma-bufs (D72).
+wl_buffer resources whose pixels are dma-bufs (D72), and the feedback objects a client
+allocates by (D134).
 
 One rule decides everything here: a global is a promise.  ADD-DMABUF-GLOBAL offers
-nothing unless the renderer can import, and the format and modifier events are the
-driver's own list rather than a table this file curates.  The XML's error codes are
-the validation checklist, and each one is a check in VALIDATE-PARAMETERS -- every one
-of them a condition that would otherwise be a read of memory this process does not
-own.")
+nothing unless the renderer can import, and the format list a client hears is the driver's
+own rather than a table this file curates.  The XML's error codes are the validation
+checklist, and each one is a check in VALIDATE-PARAMETERS -- every one of them a condition
+that would otherwise be a read of memory this process does not own.")
   (:export
    #:dmabuf
    #:buffer-params
+   #:feedback
    #:buffer-params-owner
    #:buffer-params-planes
    #:buffer-params-used-p
+   #:feedback-owner
+   #:feedback-surface
+   #:feedback-sent
+   #:dmabuf-formats
+   #:dmabuf-scanout-formats
+   #:dmabuf-table
+   #:dmabuf-table-octets
+   #:format-table-octets
+   #:dmabuf-tranches
+   #:dmabuf-main-device
+   #:dmabuf-scanout-device
    #:add-dmabuf-global
    #:send-dmabuf-formats
+   #:send-feedback
+   #:make-feedback
+   #:dmabuf-advertisement
    #:supported-formats
-   #:dmabuf-feedback-formats
+   #:scannable-formats
+   #:format-pairs
+   #:pairs->formats
+   #:dmabuf-table-octets
+   #:dev-t-octets
    #:dmabuf-modifier-planes
    #:+drm-format-mod-vendor-amd+
    #:format-name
    #:format-opaque-p
    #:+dmabuf-version+
+   #:+dmabuf-legacy-version+
+   #:+dmabuf-format-table-entry-size+
+   #:+dmabuf-dev-t-size+
+   #:+dmabuf-tranche-flag-scanout+
    #:+dmabuf-max-dimension+
    #:+dmabuf-max-planes+
    #:+drm-format-mod-invalid+))
@@ -659,6 +700,9 @@ project keeps rather than works around.")
    #:note-atomic-property
    #:drm-descriptor-open-p
    #:drm-device-path
+   #:drm-device-number
+   #:drm-render-node-path
+   #:drm-render-node-number
    #:drm-device-fd
    #:drm-device-driver-name
    #:drm-device-version

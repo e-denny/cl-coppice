@@ -14,6 +14,7 @@
                     (#:nested #:cf.backend.nested)
                     (#:headless #:cf.backend.headless)
                     (#:vt #:cf.backend.vt)
+                    (#:drm #:cf.backend.drm)
                     (#:seat #:cf.session)
                     (#:ffi #:wayland.ffi))
   (:documentation

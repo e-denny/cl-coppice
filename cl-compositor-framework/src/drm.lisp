@@ -803,6 +803,45 @@ never reports a disconnect."
 ;;; The device
 ;;; ---------------------------------------------------------------------------
 
+;;; The two numbers linux-dmabuf feedback needs (D134).  A client matches the dev_t in a
+;;; tranche against the DRM nodes it can open, so it has to be the number the kernel gave
+;;; the node -- stat(2)'s st_rdev -- and the render node has to be the one belonging to the
+;;; same card, which is the kernel's own topology in /sys, not a guess from the name.
+
+(defun drm-device-number (path)
+  "The dev_t of the DRM node at PATH (card or render node), or NIL when it is not one.
+
+This is the number a linux-dmabuf feedback tranche carries: a client compares it with the
+nodes it can open, so it has to be the kernel's own (WAYLAND.FFI:DEVICE-NUMBER, statx)."
+  (ffi:device-number path))
+
+(defun drm-render-node-path (card-path)
+  "The render node beside CARD-PATH, from /sys/class/drm/<node>/device/drm/, or NIL.
+
+The kernel lists every node of one GPU in that directory, so the answer is the same
+renderD node whether the caller named the card or the render node, and a machine with two
+GPUs gets the one that belongs to the card that was opened."
+  (let* ((name (file-namestring (pathname (string-right-trim "/" (princ-to-string card-path)))))
+         (directory (format nil "/sys/class/drm/~A/device/drm/" name)))
+    (handler-case
+        ;; The nodes are directories in sysfs, so DIRECTORY with a trailing slash is
+        ;; what finds them; UIOP:DIRECTORY-FILES would answer NIL for every one.
+        (let ((entries (directory (format nil "~ArenderD*/" directory))))
+          (when entries
+            ;; The name is a *directory* component once the pathname carries the trailing
+            ;; slash that found it, so the last component is the node's name.
+            (format nil "/dev/dri/~A"
+                    (car (last (pathname-directory (first entries)))))))
+      (error () nil))))
+
+(defun drm-render-node-number (card-path)
+  "The sampling device's dev_t for the GPU behind CARD-PATH, or NIL when there is none.
+
+This is MAIN-DEVICE in linux-dmabuf feedback: the device buffers are imported to and
+sampled from, which on this stack is the render node Mesa renders on (D134)."
+  (let ((path (drm-render-node-path card-path)))
+    (and path (ffi:device-number path))))
+
 (defclass drm-device ()
   ((path :initarg :path :reader drm-device-path)
    (fd :initarg :fd :accessor drm-device-fd)
@@ -3434,7 +3473,7 @@ Which path: the **legacy cursor ioctls**, which are asynchronous, and the blocki
 atomic commit only when the card refuses them (D129).  That choice is not an
 optimisation -- a blocking commit completes at the vblank that shows it, so a pointer
 driven by one sets the pace of the whole loop; 23 cycles a second on a 30 Hz screen is
-what "the window is jagged" looks like (D128).
+what `the window is jagged' looks like (D128).
 
 Returns true when the plane is showing the pointer, NIL when there is nothing to show."
   (multiple-value-bind (buffer buffer-width buffer-height)

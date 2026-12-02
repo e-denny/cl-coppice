@@ -958,7 +958,14 @@ Phase 5's fourth piece adds the twenty-ninth:
     present through `wl_shm`, so the buffer's type is the evidence, not the client's
     success — with its window on screen and its next frame different.  Measured: RADV
     RENOIR, `DMABUF-BUFFER`, 30,000 non-black pixels (the 500x500 cube filling the
-    200x150 output), animating (D80).  A machine with no card or no usable EGL answers **77** and the
+    200x150 output), animating (D80).  The **seventh** case is the one D134 added:
+    `weston-simple-dmabuf-feedback` (skipped when absent) against a headless GL session
+    that names card1's dev_t and its render node's, so the global is **version 5**.  Its own
+    debug output lists the two tranches it received, it allocates a GBM buffer from the
+    preferred one, and the gate requires the surface's buffer to be a `DMABUF-BUFFER` with
+    its window on screen (7,500 non-black pixels).  Its picture is deliberately still, so
+    the animation check is off for this case: the protocol is what it tests.  **Thirty-six
+    checks** in all.  A machine with no card or no usable EGL answers **77** and the
     clause skips.
     The client and the compositor share one image but not one reactor: the gate pumps both
     sockets each turn and photographs the frame the first time the client's surface is

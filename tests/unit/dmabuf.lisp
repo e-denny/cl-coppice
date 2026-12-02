@@ -17,6 +17,10 @@
   (:local-nicknames (#:render #:cf.render)
                     (#:dmabuf #:cf.dmabuf)
                     (#:srv #:wayland.server)
+                    (#:wc #:wayland.client)
+                    (#:wire #:wayland.wire)
+                    (#:reactor #:wayland.reactor)
+                    (#:ffi #:wayland.ffi)
                     (#:wp #:wayland.protocol))
   (:documentation "Tests for linux-dmabuf's format filtering and buffer drawability."))
 
@@ -105,29 +109,38 @@
                                 (list #x34324152)                    ; RA24: no modifier list
                                 (list #x34325241 0))))               ; AR24: linear only
     (let ((importable (dmabuf:supported-formats (make-instance 'test-renderer))))
-      (ok (equal importable (dmabuf:dmabuf-feedback-formats importable nil))
+      (ok (equal importable (dmabuf:scannable-formats importable nil))
           "with no screen described, the renderer's list is the honest answer")
-      (let ((answer (dmabuf:dmabuf-feedback-formats
+      (let ((answer (dmabuf:scannable-formats
                      importable (list (cons #x34325258 (list 0))))))
+        (multiple-value-bind (scrutinised honoured-p)
+            (dmabuf:scannable-formats importable (list (cons #x34325258 (list 0))))
+          (declare (ignore scrutinised))
+          (ok honoured-p "the plane's table was honoured, so a tranche may say `scanout'"))
         (ok (= 1 (length answer)) "a format and a modifier both sides know survives")
         (ok (= #x34325258 (caar answer)))
         (ok (equal (list 0) (cdar answer))
             "and DCC -- importable but not scannable -- is not offered")
         (ok (null (assoc #x34324152 answer))
             "a format the plane never listed is not offered at all"))
-      (let ((answer (dmabuf:dmabuf-feedback-formats
+      (let ((answer (dmabuf:scannable-formats
                      importable (list (cons #x34324152 (list 0 #x1234))))))
         (ok (equal (list 0 #x1234) (cdr (assoc #x34324152 answer)))
             "a format the renderer can import `whatever the tiling' gets the plane's list"))
       (let* ((log (make-string-output-stream))
              (srv:*log-level* :info)
              (srv:*log-stream* log)
-             (answer (dmabuf:dmabuf-feedback-formats
+             (answer (dmabuf:scannable-formats
                       importable (list (cons #x3231564E (list 0))))))
         (ok (equal importable answer)
             "nothing in common: the importable list, because no list is no client")
         (ok (search "direct scanout will decline" (get-output-stream-string log))
-            "and the fallback says why it is a fallback")))))
+            "and the fallback says why it is a fallback")
+        (multiple-value-bind (scrutinised honoured-p)
+            (dmabuf:scannable-formats importable (list (cons #x3231564E (list 0))))
+          (declare (ignore scrutinised))
+          (ok (not honoured-p)
+              "and nothing was scanned, so nothing may claim the scanout flag"))))))
 
 (deftest a-layout-that-needs-more-than-one-plane-is-not-offered
   ;; D120: the client's ADDFB2 was refused because its XRGB8888 buffer was DCC-RETILED --
@@ -150,7 +163,7 @@
       (ok (equal (list 0 #x200000000401901 #x200000440517901)
                  (cdr (first importable)))
           "the renderer imports all three")
-      (let ((answer (dmabuf:dmabuf-feedback-formats
+      (let ((answer (dmabuf:scannable-formats
                      importable
                      (list (cons #x34325258 (list 0 #x200000000401901
                                                  #x200000440517901))))))
@@ -222,3 +235,321 @@
     (unwind-protect
          (ok (signals (render:composite-buffer target buffer) 'error))
       (render:destroy-target target))))
+
+;;; ---------------------------------------------------------------------------
+;;; Feedback objects (D134): the table, the devices and the tranches
+;;; ---------------------------------------------------------------------------
+
+(deftest a-table-record-is-sixteen-octets
+  ;; The XML: u32 format, four unused octets, u64 modifier, native endianness.  A client
+  ;; memcpy's these, so a record that is 12 octets long or that puts the modifier at 4 is
+  ;; a client reading somebody else's bytes.
+  (let* ((pairs (list (cons #x34325258 0)
+                      (cons #x34325258 #x200000000401901)))
+         (octets (dmabuf:format-table-octets pairs)))
+    (ok (= 32 (length octets)) "two pairs, two records")
+    (ok (= #x34325258 (wire:load-u32 octets 0)) "the first record's format")
+    (ok (= 0 (wire:load-u32 octets 4)) "the four unused octets are zero")
+    (ok (= 0 (wire:load-u64 octets 8)) "the first record's modifier")
+    (ok (= #x34325258 (wire:load-u32 octets 16)) "the second record's format")
+    (ok (= #x200000000401901 (wire:load-u64 octets 24))
+        "and its modifier, eight octets in")
+    (ok (equal pairs (loop for offset from 0 below (length octets) by 16
+                           collect (cons (wire:load-u32 octets offset)
+                                         (wire:load-u64 octets (+ offset 8)))))
+        "the table reads back as the pairs it was made from")))
+
+(deftest a-device-argument-is-one-dev-t
+  ;; `main_device' and `tranche_target_device' are an array of sizeof(dev_t); libwayland
+  ;; hands the bytes to a client that memcpy's them into a dev_t.
+  (let ((octets (dmabuf:dev-t-octets 57857)))
+    (ok (= dmabuf:+dmabuf-dev-t-size+ (length octets))
+        "eight octets on this platform, which is sizeof(dev_t)")
+    (ok (= 57857 (wire:load-u64 octets 0))
+        "and it is the kernel's own number, not a hash of the path")))
+
+(deftest the-preferred-tranche-is-the-plane-and-the-fallback-is-the-sampler
+  ;; The order is the promise: the first tranche says "a buffer from here can go straight
+  ;; to this plane", and it names the plane's device.  The second names the render node
+  ;; and the renderer's wider list -- importable, not necessarily scannable -- and
+  ;; carries no flag, because it makes no scanout promise (D118, D134).
+  (let* ((importable (list (list #x34325258 0 #x200000000401901 #x200000440517901)
+                           (list #x34324152 0)))
+         (scanout (list (cons #x34325258 (list 0 #x200000000401901))))
+         (main-device 57984)
+         (scanout-device 57857))
+    (multiple-value-bind (formats scannable table octets tranches device)
+        (dmabuf:dmabuf-advertisement importable scanout scanout-device main-device)
+      (ok (= main-device device) "the event names the sampling device")
+      (ok (equal (list (cons #x34325258 (list 0 #x200000000401901 #x200000440517901))
+                       (cons #x34324152 (list 0)))
+                 formats)
+          "every pair a client may hand back is in the union, preferred ones first")
+      (ok (equal (list (cons #x34325258 (list 0 #x200000000401901))) scannable)
+          "the scanout list stays the plane's own")
+      (ok (equal (list (cons #x34325258 0)
+                       (cons #x34325258 #x200000000401901)
+                       (cons #x34325258 #x200000440517901)
+                       (cons #x34324152 0))
+                 table)
+          "the table is the union, one record per pair")
+      (ok (= (* 4 dmabuf:+dmabuf-format-table-entry-size+) (length octets))
+          "four pairs, four records")
+      (ok (= 2 (length tranches)) "two tranches, in preference order")
+      (destructuring-bind (preferred fallback) tranches
+        (ok (= scanout-device (getf preferred :device))
+            "the first tranche belongs to the plane")
+        (ok (= dmabuf:+dmabuf-tranche-flag-scanout+ (getf preferred :flags))
+            "and says a buffer from it may be scanned")
+        (ok (equal '(0 1) (getf preferred :indices))
+            "with the plane's pairs, by table index")
+        (ok (= main-device (getf fallback :device))
+            "the second belongs to the device buffers are sampled on")
+        (ok (= 0 (getf fallback :flags))
+            "and promises no scanout")
+        (ok (equal '(2 3) (getf fallback :indices))
+            "only the pairs the plane cannot take")))))
+
+(deftest a-tranche-without-a-plane-does-not-claim-scanout
+  ;; The nested and headless backends have a renderer and no plane.  One tranche, no
+  ;; flag: what a client allocates can be imported, and nothing says it will be scanned.
+  (let ((importable (list (list #x34325258 0))))
+    (multiple-value-bind (formats scannable table octets tranches device)
+        (dmabuf:dmabuf-advertisement importable nil nil 57984)
+      (declare (ignore scannable table octets))
+      (ok (= 57984 device))
+      (ok (equal (list (cons #x34325258 (list 0))) formats))
+      (ok (= 1 (length tranches)))
+      (ok (= 0 (getf (first tranches) :flags)))
+      (ok (= 57984 (getf (first tranches) :device)))
+      (ok (equal '(0) (getf (first tranches) :indices))))))
+
+(deftest a-scanout-flag-needs-a-plane-that-honoured-its-table
+  ;; An intersection empty enough to fall back to the importable list is not a promise
+  ;; that those layouts scan; the tranche says so by carrying no flag (D118, D134).
+  (let* ((importable (list (list #x34325258 0)))
+         (scanout (list (cons #x34325258 (list #x200000440517901)))))
+    (multiple-value-bind (formats scannable table octets tranches device)
+        (dmabuf:dmabuf-advertisement importable scanout 57857 57857)
+      (declare (ignore formats scannable table octets))
+      (ok (= 57857 device))
+      (ok (= 1 (length tranches)) "one tranche, because the wider list is all of it")
+      (ok (= 0 (getf (first tranches) :flags)) "and it carries no scanout flag"))))
+
+;;; ---------------------------------------------------------------------------
+;;; A session with a dma-buf global, over a real socket
+;;; ---------------------------------------------------------------------------
+;;
+;; The events a client is sent depend on the version it bound, and the table crosses as a
+;; descriptor: neither is testable without a client.  This is the smallest loopback the
+;; project has (tests/unit/server.lisp is the large one): one socket, one timer that gives
+;; the server a cycle whenever the client's reactor runs, and a client that does the
+;; asking.
+
+(defmethod render:renderer-dmabuf-p ((renderer importing-renderer))
+  (declare (ignore renderer))
+  t)
+
+(defvar *directory-counter* 0)
+
+(defun make-test-directory ()
+  "A private directory to put a socket in, the way $XDG_RUNTIME_DIR is private."
+  (let ((path (format nil "/tmp/cl-wayland-dmabuf-test-~D-~D/"
+                      (get-universal-time) (incf *directory-counter*))))
+    (ensure-directories-exist path)
+    (ffi:chmod-path (string-right-trim "/" path) #o700)
+    path))
+
+(defun clean-test-directory (directory)
+  (handler-case (uiop:delete-empty-directory directory)
+    (error () nil)))
+
+(defmacro with-dmabuf-display ((display &key main-device scanout-device scanout-formats
+                                             formats) &body body)
+  "DISPLAY with only zwp_linux_dmabuf_v1 on it, offered from *DRIVER-FORMATS*."
+  (let ((directory (gensym "DIRECTORY")))
+    `(let ((,directory (make-test-directory))
+           (,display nil)
+           (srv:*log-level* :warn))
+       (unwind-protect
+            (let ((*driver-formats* (or ,formats *driver-formats*)))
+              (setf ,display (srv:make-display :display-name "test-0"
+                                               :runtime-dir ,directory))
+              (dmabuf:add-dmabuf-global ,display (make-instance 'importing-renderer)
+                                        :scanout-formats ,scanout-formats
+                                        :main-device ,main-device
+                                        :scanout-device ,scanout-device)
+              (locally ,@body))
+         (when ,display (srv:close-display ,display))
+         (clean-test-directory ,directory)))))
+
+(defmacro with-dmabuf-loopback ((client display) &body body)
+  "CLIENT connected to DISPLAY, with DISPLAY pumped from CLIENT's reactor."
+  (let ((reactor (gensym "REACTOR")) (timer (gensym "TIMER")))
+    `(let* ((,client (wc:connect :path (srv:display-socket-path ,display)))
+            (,reactor (wc:display-reactor ,client))
+            (,timer (reactor:add-timer
+                     ,reactor 0.001
+                     (lambda (timer)
+                       (declare (ignore timer))
+                       (srv:run-once ,display :timeout 0))
+                     :repeat 0.001)))
+       (unwind-protect (locally ,@body)
+         (reactor:cancel-timer ,reactor ,timer)
+         (wc:disconnect ,client)))))
+
+(defun bind-factory (client display &key (version 5))
+  "A v5 (or VERSION) zwp_linux_dmabuf_v1 proxy, after the registry's list has arrived."
+  (let* ((registry (wc:wl-display.get-registry client))
+         (globals '()))
+    (push (lambda (event &rest arguments)
+            (when (eq event :global) (push arguments globals)))
+          (wc:proxy-hooks registry))
+    (wc:roundtrip client)
+    (values (wc:wl-registry.bind registry 1 "zwp_linux_dmabuf_v1" version)
+            (reverse globals))))
+
+(deftest a-five-client-is-sent-feedback-and-never-the-deprecated-events
+  ;; v4 deprecated `format' and `modifier': a compositor must not send them, so a client
+  ;; that can ask is told the table, the device and the tranches instead -- once (D134).
+  (with-dmabuf-display (display
+                        :main-device 57984
+                        :scanout-device 57857
+                        :scanout-formats (list (cons #x34325258 (list 0
+                                                                  #x200000000401901)))
+                        :formats (list (list #x34325258 0
+                                             #x200000000401901
+                                             #x200000440517901)
+                                       (list #x34324152 0)))
+    (with-dmabuf-loopback (client display)
+      (multiple-value-bind (factory globals)
+          (bind-factory client display :version 5)
+        (ok (equal '(("zwp_linux_dmabuf_v1" 5)) (mapcar #'cdr globals))
+            "the registry offers version 5, not 3")
+        (let ((deprecated '()))
+          (push (lambda (event &rest arguments)
+                  (declare (ignore arguments))
+                  (push event deprecated))
+                (wc:proxy-hooks factory))
+          (let ((feedback (wc:zwp-linux-dmabuf-v1.get-default-feedback factory)))
+            (ok (wc:roundtrip client))
+            (ok (null deprecated)
+                "a v5 client hears no format or modifier event")
+            (ok (wc:feedback-done-p feedback)
+                "the parameters ended with done, exactly once")
+            (ok (= 1 (wc:feedback-done-count feedback)))
+            (ok (= 57984 (wc:feedback-main-device feedback))
+                "main_device is the render node's dev_t")
+            (ok (= 64 (wc:feedback-table-size feedback))
+                "four pairs, four 16-octet records")
+            (ok (equal '((#x34325258 . 0)
+                         (#x34325258 . #x200000000401901)
+                         (#x34325258 . #x200000440517901)
+                         (#x34324152 . 0))
+                       (wc:feedback-table feedback))
+                "the table the client maps is the one the compositor described")
+            (let ((tranches (reverse (wc:feedback-tranches feedback))))
+              (ok (= 2 (length tranches)) "two preference tranches")
+              (ok (= 57857 (getf (first tranches) :device))
+                  "the preferred one is the plane's device")
+              (ok (= dmabuf:+dmabuf-tranche-flag-scanout+ (getf (first tranches) :flags)))
+              (ok (equal '((#x34325258 . 0) (#x34325258 . #x200000000401901))
+                         (getf (first tranches) :formats))
+                  "with the plane's pairs, resolved through the table")
+              (ok (= 57984 (getf (second tranches) :device))
+                  "the fallback is the sampling device")
+              (ok (= 0 (getf (second tranches) :flags)))
+              (ok (equal '((#x34325258 . #x200000440517901) (#x34324152 . 0))
+                         (getf (second tranches) :formats))
+                  "and carries only the layouts the plane cannot scan"))
+            (wc:zwp-linux-dmabuf-feedback-v1.destroy feedback)
+            (ok (wc:roundtrip client) "the feedback object can be destroyed")))))))
+
+(deftest a-three-client-is-told-the-same-list-with-the-old-events
+  ;; Below 4 the two events are all there is, so the list narrows to the plane's -- the
+  ;; same promise D118 measured, said in the only words a v3 client understands.
+  (with-dmabuf-display (display
+                        :main-device 57984
+                        :scanout-device 57857
+                        :scanout-formats (list (cons #x34325258 (list 0)))
+                        :formats (list (list #x34325258 0 #x200000440517901)
+                                       (list #x34324152 0)))
+    (with-dmabuf-loopback (client display)
+      (multiple-value-bind (factory globals)
+          (bind-factory client display :version 3)
+        (ok (equal '(("zwp_linux_dmabuf_v1" 5)) (mapcar #'cdr globals))
+            "the session can name a device, so the global is offered at 5")
+        (ok (= 3 (wc:proxy-version factory))
+            "and this client asked for 3, which is what it gets")
+        (let ((events '()))
+          (push (lambda (event &rest arguments)
+                  (push (cons event arguments) events))
+                (wc:proxy-hooks factory))
+          (ok (wc:roundtrip client))
+          (ok (equal '((:format #x34325258)
+                       (:modifier #x34325258 0 0))
+                     (reverse events))
+              "one format, one advertised pair -- and the wider list is not in it"))))))
+
+(deftest a-session-that-cannot-name-a-device-offers-no-feedback
+  ;; `main_device' is not optional before v6, and a made-up dev_t would be a promise a
+  ;; client acts on.  A surfaceless session therefore advertises 3 (D134).
+  (with-dmabuf-display (display :formats (list (list #x34325258 0)))
+    (with-dmabuf-loopback (client display)
+      (multiple-value-bind (factory globals)
+          (bind-factory client display :version 3)
+        (ok (equal '(("zwp_linux_dmabuf_v1" 3)) (mapcar #'cdr globals))
+            "the session cannot name a device, so it advertises 3")
+        (ok (= 3 (wc:proxy-version factory)))))))
+
+(deftest a-modifier-the-client-was-never-offered-is-refused
+  ;; Since v4 the pair, not the format, is the promise: `add' raises invalid_format for a
+  ;; layout that was not advertised.  At 5 the client has the table, so it can know
+  ;; better; at 3 it never saw one, and the format alone is what it was told.
+  (with-dmabuf-display (display
+                        :main-device 57984
+                        :scanout-device 57857
+                        :scanout-formats (list (cons #x34325258 (list 0)))
+                        :formats (list (list #x34325258 0)))
+    (with-dmabuf-loopback (client display)
+      (multiple-value-bind (factory globals)
+          (bind-factory client display :version 5)
+        (declare (ignore globals))
+        (let* ((params (wc:zwp-linux-dmabuf-v1.create-params factory))
+               (fd (ffi:memfd-create "cl-wayland-dmabuf-test")))
+          (unwind-protect
+               (progn
+                 (ffi:set-file-size fd 65536)
+                 (wc:zwp-linux-buffer-params-v1.add params fd 0 0 512 #x0 #x1234)
+                 (ok (signals (progn
+                                (wc:zwp-linux-buffer-params-v1.create-immed
+                                 params 16 16 #x34325258 0)
+                                (wc:roundtrip client))
+                              'wc:display-error)
+                     "an unadvertised modifier is invalid_format, not an import attempt"))
+            (ignore-errors (ffi:close-fd fd))))))))
+
+(deftest an-advertised-pair-is-imported
+  ;; The other side of the same check: the pair the plane listed is not refused, and the
+  ;; buffer reaches the renderer.
+  (with-dmabuf-display (display
+                        :main-device 57984
+                        :scanout-device 57857
+                        :scanout-formats (list (cons #x34325258 (list 0)))
+                        :formats (list (list #x34325258 0)))
+    (with-dmabuf-loopback (client display)
+      (multiple-value-bind (factory globals)
+          (bind-factory client display :version 5)
+        (declare (ignore globals))
+        (let* ((params (wc:zwp-linux-dmabuf-v1.create-params factory))
+               (fd (ffi:memfd-create "cl-wayland-dmabuf-test")))
+          (unwind-protect
+               (progn
+                 (ffi:set-file-size fd 65536)
+                 (wc:zwp-linux-buffer-params-v1.add params fd 0 0 512 #x0 #x0)
+                 (let ((buffer (wc:zwp-linux-buffer-params-v1.create-immed
+                                params 16 16 #x34325258 0)))
+                   (ok buffer "create_immed answered with a buffer")
+                   (ok (wc:roundtrip client) "and the connection is still healthy")
+                   (ok (not (wc:buffer-params-failed-p params)))) )
+            (ignore-errors (ffi:close-fd fd))))))))

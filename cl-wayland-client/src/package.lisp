@@ -61,6 +61,8 @@ generated event generic functions, whichever the caller prefers.")
                 #:put-new-id
                 #:put-array
                 #:put-fd
+                #:load-u32
+                #:load-u64
                 #:reader
                 #:read-int
                 #:read-uint
@@ -148,8 +150,18 @@ generated event generic functions, whichever the caller prefers.")
   (:import-from #:linux-dmabuf-v1
                 #:zwp-linux-dmabuf-v1.create-params
                 #:zwp-linux-dmabuf-v1.destroy
+                #:zwp-linux-dmabuf-v1.get-default-feedback
+                #:zwp-linux-dmabuf-v1.get-surface-feedback
                 #:zwp-linux-dmabuf-v1.format
                 #:zwp-linux-dmabuf-v1.modifier
+                #:zwp-linux-dmabuf-feedback-v1.destroy
+                #:zwp-linux-dmabuf-feedback-v1.done
+                #:zwp-linux-dmabuf-feedback-v1.format-table
+                #:zwp-linux-dmabuf-feedback-v1.main-device
+                #:zwp-linux-dmabuf-feedback-v1.tranche-done
+                #:zwp-linux-dmabuf-feedback-v1.tranche-target-device
+                #:zwp-linux-dmabuf-feedback-v1.tranche-formats
+                #:zwp-linux-dmabuf-feedback-v1.tranche-flags
                 #:zwp-linux-buffer-params-v1.add
                 #:zwp-linux-buffer-params-v1.create
                 #:zwp-linux-buffer-params-v1.create-immed
@@ -203,13 +215,31 @@ generated event generic functions, whichever the caller prefers.")
    ;; linux-dmabuf: a descriptor, a plane, a wl_buffer (D72)
    #:dmabuf
    #:buffer-params
+   #:dmabuf-feedback
    #:dmabuf-formats
    #:buffer-params-created-buffer
    #:buffer-params-failed-p
+   #:feedback-table
+   #:feedback-table-size
+   #:feedback-main-device
+   #:feedback-tranches
+   #:feedback-pending
+   #:feedback-done-p
+   #:feedback-done-count
    #:zwp-linux-dmabuf-v1.create-params
    #:zwp-linux-dmabuf-v1.destroy
+   #:zwp-linux-dmabuf-v1.get-default-feedback
+   #:zwp-linux-dmabuf-v1.get-surface-feedback
    #:zwp-linux-dmabuf-v1.format
    #:zwp-linux-dmabuf-v1.modifier
+   #:zwp-linux-dmabuf-feedback-v1.destroy
+   #:zwp-linux-dmabuf-feedback-v1.done
+   #:zwp-linux-dmabuf-feedback-v1.format-table
+   #:zwp-linux-dmabuf-feedback-v1.main-device
+   #:zwp-linux-dmabuf-feedback-v1.tranche-done
+   #:zwp-linux-dmabuf-feedback-v1.tranche-target-device
+   #:zwp-linux-dmabuf-feedback-v1.tranche-formats
+   #:zwp-linux-dmabuf-feedback-v1.tranche-flags
    #:zwp-linux-buffer-params-v1.add
    #:zwp-linux-buffer-params-v1.create
    #:zwp-linux-buffer-params-v1.create-immed

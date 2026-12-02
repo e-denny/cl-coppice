@@ -546,3 +546,32 @@ not silently the cursor"))
         "a client that drew at buffer scale 2 is shown at its layout size")
     (ok (equal '(-4 -4 24 24) (rect 10 20 14 24 24 24))
         "a pointer hanging off the top-left corner is a negative position, not a wrap")))
+
+;;; ---------------------------------------------------------------------------
+;;; The device numbers linux-dmabuf feedback names (D134)
+;;; ---------------------------------------------------------------------------
+;;
+;; A client compares the dev_t in a tranche with the DRM nodes it can open, so the number
+;; has to be the kernel's own st_rdev and the render node has to belong to the card that was
+;; opened.  Both are environment questions; a machine without card1 asserts what can be
+;; asserted without one (a path that is not a device has no number) and skips the rest.
+
+(deftest a-device-number-is-the-kernel-s-own
+  (ok (null (ffi:device-number "/tmp"))
+      "a directory is not a device, so there is no number rather than a zero")
+  (ok (null (ffi:device-number "/dev/dri/no-such-card-here"))
+      "and a path that does not exist is not a device either")
+  (let ((card "/dev/dri/card1"))
+    (if (probe-file card)
+        (progn
+          (ok (= (sb-posix:stat-rdev (sb-posix:stat card))
+                 (drm:drm-device-number card))
+              "the card's number is stat(2)'s st_rdev, not a re-invention of it")
+          (let ((render-node (drm:drm-render-node-path card)))
+            (ok (and render-node
+                     (string= "renderD" (subseq (file-namestring render-node) 0 7)))
+                "the render node is the one the kernel lists for this card, not a guessed name")
+            (ok (= (sb-posix:stat-rdev (sb-posix:stat render-node))
+                   (drm:drm-render-node-number card))
+                "and its number is that node's st_rdev")))
+        (ok t "no card1 on this machine; the two equality checks need one"))))

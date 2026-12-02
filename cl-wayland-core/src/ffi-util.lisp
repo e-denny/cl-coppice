@@ -235,6 +235,12 @@ which is the proof we want; other implementations simply run the check."
 (cffi:defcfun ("ftruncate" %ftruncate) :int
   (fd :int) (length :long))
 
+;; statx(2) rather than stat(3): the struct is the kernel's own, the same layout on every
+;; architecture (linux/stat.h), so the fields this project needs do not depend on a libc's
+;; struct stat.  ONLY the two at a fixed offset are read; see DEVICE-NUMBER.
+(cffi:defcfun ("statx" %statx) :int
+  (dirfd :int) (path :string) (flags :int) (mask :unsigned-int) (buffer :pointer))
+
 (cffi:defcfun ("lseek" %lseek) :long
   (fd :int) (offset :long) (whence :int))
 
@@ -532,6 +538,62 @@ later as SIGBUS, so asking first turns a crash into a protocol error."
   (when (minusp (%ftruncate fd size))
     (syscall-failed 'ftruncate (errno)))
   fd)
+
+;;; ---------------------------------------------------------------------------
+;;; Device numbers
+;;; ---------------------------------------------------------------------------
+
+(defconstant +at-fdcwd+ -100 "AT_FDCWD: a path relative to the working directory.")
+(defconstant +statx-basic-stats+ #x7ff
+  "STATX_BASIC_STATS: the fields stat(2) always fills, rdev among them.")
+
+;; struct statx is fixed by linux/stat.h for every architecture, and these are the
+;; offsets it names: stx_rdev_major at 128, stx_rdev_minor at 132.  The buffer is read
+;; only there, so nothing else about the layout has to be right -- and a wrong struct
+;; stat (which differs between libcs and architectures) cannot enter into it.
+(defconstant +statx-rdev-major-offset+ 128)
+(defconstant +statx-rdev-minor-offset+ 132)
+(defconstant +statx-size+ 256)
+
+(defun device-number (path)
+  "The dev_t of the device node at PATH, or NIL when PATH is not a device.
+
+A Wayland compositor needs this for one thing: linux-dmabuf's feedback objects carry a
+`dev_t' so a client can match the device the compositor samples on and the device its
+plane scans against the DRM nodes it can open (D134).  statx(2)'s buffer is the kernel's
+constant layout, so this answers without assuming anything about struct stat."
+  (cffi:with-foreign-object (buffer :unsigned-char +statx-size+)
+    (dotimes (index +statx-size+)
+      (setf (cffi:mem-aref buffer :unsigned-char index) 0))
+    (when (minusp (%statx +at-fdcwd+ path 0 +statx-basic-stats+ buffer))
+      (return-from device-number nil))
+    (let ((major (cffi:mem-aref buffer :unsigned-int (/ +statx-rdev-major-offset+ 4)))
+          (minor (cffi:mem-aref buffer :unsigned-int (/ +statx-rdev-minor-offset+ 4))))
+      (unless (and (zerop major) (zerop minor))
+        (make-dev-t major minor)))))
+
+(defun make-dev-t (major minor)
+  "glibc's gnu_dev_makedev: the 64-bit value a client compares against st_rdev.
+
+libwayland hands the array's bytes to a client that memcpy's them into a `dev_t', so the
+number has to be spelled the way a C program spells it -- the kernel's own encoding, not a
+number that merely round-trips inside this image."
+  (let ((major (logand major #xFFFFFFFF))
+        (minor (logand minor #xFFFFFFFF)))
+    (logior (ash (logand major #xFFF) 8)
+            (logand minor #xFF)
+            (ash (logand major (lognot #xFFF)) 32)
+            (ash (logand minor (lognot #xFF)) 12))))
+
+(defun dev-t-major (device)
+  "The major number of a glibc dev_t (the inverse of MAKE-DEV-T)."
+  (logior (logand (ash device -8) #xFFF)
+          (logand (ash device -32) (lognot #xFFF))))
+
+(defun dev-t-minor (device)
+  "The minor number of a glibc dev_t (the inverse of MAKE-DEV-T)."
+  (logior (logand device #xFF)
+          (logand (ash device -12) (lognot #xFF))))
 
 (defun write-mapped-octets (pointer offset octets)
   "Copy OCTETS into a mapping at OFFSET.  For tests and for filling our own
