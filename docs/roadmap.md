@@ -381,6 +381,12 @@ explicitly authorized step (it maps a window on the user's desktop).
 - [ ] the v6 sampling-device request: a `sampling` tranche flag, no `main_device`, and
       `set_sampling_device` -- only worth advertising if a session has more than one device
       to sample on
+- [x] a refusal is classified by what it is about, not by the call that raised it (D134):
+      ENOSPC -- the driver's "no VRAM or IOMMU space to pin the framebuffer" -- is `:room`,
+      so the frame is lost and the same buffer is asked again, while EINVAL stays a verdict
+      about that memory and is remembered (D121).  Measured on card1 at version 5: a
+      fullscreen Vulkan client kept `direct=t` on 1460 of 1464 frames, and the two frames
+      lost at engage were refused for room
 - [x] atomic KMS (5f, D83): properties read from the driver's own tables and cached by
       object *and* type, one request per modeset (connector `CRTC_ID`, CRTC `ACTIVE` and
       `MODE_ID`, primary plane `FB_ID` and both rectangles) tested with `TEST_ONLY` before

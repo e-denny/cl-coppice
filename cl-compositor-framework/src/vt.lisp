@@ -974,8 +974,11 @@ to paint the pointer), `:items' (not exactly one thing is drawn), `:not-a-buffer
 (a shared-memory buffer nothing can scan), `:not-drawable', `:transparent' (a buffer with
 alpha needs what is behind it), `:offset' (the window is not at the origin), `:covering'
 (an edge is left bare) and `:layout' (the plane's table does not list this format and
-modifier).  One more is the presenter's own, after this function said yes: `:import' -- the
-card refused to name the buffer to the plane, and its own words are the detail (D119)."
+modifier).  Three more are the presenter's own, after this function said yes: `:import` --
+the card refused to name the buffer to the plane (D119); `:commit` -- the plane refused the
+flip, which is a verdict about that memory and is remembered (D121); and `:room` -- the
+driver had no VRAM or IOMMU space to pin the framebuffer for that flip, which is a fact
+about the card at that moment and is *not* remembered (D134)."
   (let ((scanout (vt-output-scanout output)))
     (cond
       ((null scanout)
@@ -1044,6 +1047,20 @@ card refused to name the buffer to the plane, and its own words are the detail (
                   (values nil nil :commit
                           "the plane refused this buffer's framebuffer, so it is painted"))
                  (t (values buffer item))))))))))
+
+(defun vt-buffer-description (buffer)
+  "BUFFER as one line a refusal can carry: layout, size and how many planes it names.
+
+A refusal that says only `the card refused the commit' leaves the reader asking which
+buffer: a layout the plane's table accepted, a size the plane's scaling limits refused, or
+a compressed buffer that needs planes the framebuffer path cannot name are three different
+answers, and only the second is about the size (D120, D134)."
+  (format nil "~A modifier #x~X ~Dx~D, ~D plane~:P"
+          (cf.dmabuf:format-name (render:dmabuf-buffer-fourcc buffer))
+          (render:dmabuf-buffer-modifier buffer)
+          (render:dmabuf-buffer-width buffer)
+          (render:dmabuf-buffer-height buffer)
+          (length (render:dmabuf-buffer-planes buffer))))
 
 (defun vt-direct-scanout-candidate (output scene)
   "The one client buffer that can go straight to the plane for this frame, or NIL.
@@ -1347,6 +1364,19 @@ hide in it."
                      ((or (drm:drm-error-not-master-p condition)
                           (eq :await-flip (drm:drm-error-operation condition)))
                       (values :lost nil))
+                     ((eql (drm:drm-error-errno condition) ffi:+enospc+)
+                      ;; Not a fact about this buffer: the driver had no VRAM or IOMMU
+                      ;; space to pin the framebuffer *for this flip*, which the DRM
+                      ;; documentation names as what ENOSPC means from an atomic commit.
+                      ;; Remembering the buffer would retire memory that the next attempt
+                      ;; can pin -- measured on card1, where the first two engage flips of
+                      ;; a 4K client were refused ENOSPC and the frames after them went
+                      ;; straight to the plane (D134).
+                      (vt-note-direct-refusal
+                       output :room
+                       (format nil "~A (~A)" (princ-to-string condition)
+                               (vt-buffer-description buffer)))
+                      (values :lost nil))
                      (t
                       (setf (vt-output-direct-p output) nil
                             (vt-output-direct-refused output)
@@ -1354,8 +1384,10 @@ hide in it."
                                   (remove buffer (vt-output-direct-refused output)
                                           :test #'eq)))
                       (release-vt-direct-framebuffer output)
-                      (vt-note-direct-refusal output :commit
-                                              (princ-to-string condition))
+                      (vt-note-direct-refusal
+                       output :commit
+                       (format nil "~A (~A)" (princ-to-string condition)
+                               (vt-buffer-description buffer)))
                       (values :lost nil)))))))))
       (t
        (when (vt-output-direct-p output)

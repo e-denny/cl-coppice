@@ -1333,6 +1333,7 @@ the compositor's (D58's DRM-SCANOUT-RENDER is what draws into the buffer).")
    #:vt-output-cursor-errors
    #:vt-output-lost-frames
    #:vt-direct-scanout-candidate
+   #:vt-buffer-description
    #:vt-direct-scanout-decision
    #:vt-output-scannable-formats
    #:vt-output-cursor-buffer

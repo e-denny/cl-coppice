@@ -8026,13 +8026,14 @@ away.
 ## D134 -- Feedback is the promise, and a tranche is who it is made to
 
 **Date:** 2026-12-01
-**Status:** changed and tested: **630 tests, 0 failed** (11 new); `tinywl-parity` passes
+**Status:** changed and tested: **633 tests, 0 failed** (12 new); `tinywl-parity` passes
 (headless 53 checks, nested 62); `drm-gate` 55 checks, 0 failed; `render-dmabuf-gate` 36
 checks, 0 failed -- including **`weston-simple-dmabuf-feedback`**, a real client that reads
 the table, picks a pair and allocates a dma-buf this compositor then draws (7,500 non-black
-pixels); `check-loads` and purity clean.  Not yet read on a card in a session: the VT path
-now offers version 5, and the first direct-scanout run after this is what says whether the
-client's own allocation changed.
+pixels); `check-loads` and purity clean.  **Measured on card1**: a v5 GL session with a
+fullscreen Vulkan client kept `direct=t` on **1460 of 1464 frames** (D126's number was 891
+of 893 at v3), with the two frames it lost refused for *room* rather than for their layout --
+see the third run below.  The popup half of the gate sentence is still unmeasured.
 **Slice:** the last phase-5 protocol item -- `linux-dmabuf` feedback objects, roadmap 5d's
 remaining half
 
@@ -8173,10 +8174,63 @@ transient state; the refusal is said once per *kind*, so three lines is all the 
 The `-f -o` run answers it by not happening, or by happening again with the client's buffers
 known to be opaque and covering.
 
-**The lesson.**  D118 narrowed one list because at version 3 there was one channel, and the
-fix was right for the protocol that existed.  The protocol's own answer to `two promises,
-one list` was a second channel, not a narrower list -- and the version number was the part
-that had to be earned first: a session that cannot name a device is a session that must not
-advertise 5.  The second lesson is about where device numbers come from: a compositor that
-spells a `dev_t` its own way has told every Vulkan client on the machine that the GPU it is
-rendering on is not the one it is presenting to.
+**The third card run: the picture is the client's memory again, and two frames were lost for
+room.**  `--drm --gl --scale 2 --connector HDMI-A-1 --launch "weston-simple-vulkan -f -o"`,
+3840x2160, 20 s:
+
+    frames 1198   flips 1196   sequence 1198   lost=2   direct=1194   switches=0
+    draw=0.0ms on every direct frame, px=8294400/1 and cli-px=8294400/1 when a change came
+    cursor=plane, cursorplane=1, cursorerr=0, cursorwait=1.0ms, fds=36
+    direct=t on 1460 of the frame log's 1464 lines
+
+The four lines that are not direct are the two startup frames (`cli=empty`) and **two lost
+frames at the engage transition**:
+
+    f=3 flip=lost   f=4 flip=lost   f=5 ... flip=ud=5/5 direct=t
+
+and the log says what refused them: `the card refused an atomic commit (errno 28)` with the
+plane's `FB_ID=161`, then `FB_ID=162`, then `vt: no direct scanout (commit): ... No space
+left on device (errno 28)`.  ENOSPC is the errno the DRM documentation defines as the
+driver having run out of "vram, iommu space or similar GPU address space needed for
+framebuffer" -- a fact about the card's memory at that instant, on the frames where a 4K
+client's two buffers were first pinned while the compositor's own buffers, the client's
+imports and the modeset repair were all still fresh.  The frames after them went straight to
+the plane, so the run recovered on its own: the refusals were about *room*, not about the
+buffers.
+
+**What changed.**  D121's memory of refused buffers is a verdict about memory (a layout the
+plane will not take, a scaling limit), and it was written for a refusal that says
+`drmModeAtomicCommit failed` -- which is where every such refusal is noticed, and not what
+any of them are about.  ENOSPC is now its own answer, `:room`: the frame is lost, the buffer
+is *not* remembered, and the same buffer is asked again; the line is said once per kind like
+the rest, and it carries the buffer's layout and plane count --
+`(XR24 modifier #x0 3840x2160, 1 plane)` -- because the two explanations that were on the
+table (a DCC layout with planes the framebuffer path cannot name, and TTM pinning running
+out) are told apart by exactly those numbers.  Everything else is unchanged: EINVAL is still
+a verdict and still remembered, and not-master or a flip that never completed is still the
+VT-switch case and still neither.
+
+**Evidence.**  633 tests, 0 failed.  The new one refuses a flip with ENOSPC on a recording
+card: the frame is `:lost`, `vt-output-direct-refused` stays empty, the refusal is `:room`,
+the logged line names the layout and the plane count, and the same buffer goes direct as
+soon as the card has room.  Under D121's classification it was remembered and the next frame
+composited -- which is what the card run's *other* buffer did, and why the two lost frames
+did not become a composited session.
+
+**What this still does not do.**  It does not know how long the room will be missing: a card
+out of space for a whole run loses every direct frame and says `(room)` once.  It does not
+try a *permanent* refusal again (D121's rule stands -- that memory will not scan).  And it
+cannot say which of the two 4K buffers was refused beyond the framebuffer id, because the
+frame log does not carry the client's layout; the refusal line now does.
+
+**The lesson.**  D118 narrowed one list because at version 3 there is one channel, and the
+fix was right for the protocol that existed: the protocol's own answer to `two promises, one
+list` was a second channel, not a narrower list -- and the version number was the part that
+had to be earned first, because a session that cannot name a device is a session that must
+not advertise 5.  The second lesson is about where device numbers come from: a compositor
+that spells a `dev_t` its own way has told every Vulkan client on the machine that the GPU it
+is rendering on is not the one it is presenting to.  The third is D121's, corrected here: a
+refusal is classified by what it is *about*, not by the call that raised it -- the call only
+says a commit failed, and one errno is the whole difference between a composited session and
+the client's memory on the screen.  The moment a client engages is the moment the GPU's
+memory is most crowded, so a refusal there is the least surprising one there is.

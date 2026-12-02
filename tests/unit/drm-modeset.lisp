@@ -2794,6 +2794,40 @@ plane is drawing (D83), which is the state a fullscreen client leaves the deskto
         (ok (not direct-p)
             "a buffer whose commit was refused is composited on its return")))))
 
+(deftest a-flip-refused-for-room-is-not-a-buffer's-fault
+  ;; D134's third card run: the first two engage flips of a 4K Vulkan client were refused
+  ;; with ENOSPC -- the driver had no VRAM or IOMMU space to pin the framebuffer for that
+  ;; flip -- and the frames after them went straight to the plane.  A verdict about room
+  ;; is not a verdict about the layout, which is what D121's memory is for, so this frame
+  ;; is lost and the same buffer is asked again.
+  (with-vt-frames (output compositor :width 200 :height 150)
+    (let* ((scene (direct-scanout-scene output compositor))
+           (surface (dmabuf-client-surface compositor 200 150))
+           (device (vt:vt-output-device output))
+           (log (make-string-output-stream))
+           (srv:*log-level* :info)
+           (srv:*log-stream* log))
+      (declare (ignore scene surface))
+      (setf (recording-flip-error device) t
+            (recording-flip-error-errno device) ffi:+enospc+)
+      (multiple-value-bind (event direct-p)
+          (vt:vt-output-present-frame output compositor)
+        (declare (ignore event))
+        (ok (not direct-p) "a flip the card had no room for is a lost frame"))
+      (ok (null (vt:vt-output-direct-refused output))
+          "and the buffer is not remembered: nothing was learnt about its layout")
+      (ok (eq :room (vt:vt-output-direct-refusal output))
+          "the refusal is named as room, not as the buffer's commit")
+      (let ((line (get-output-stream-string log)))
+        (ok (search "(room)" line) "and said once, as a kind")
+        (ok (search "XR24" line) "the line names the layout the card had no room for")
+        (ok (search "1 plane" line) "and how many planes it names"))
+      (setf (recording-flip-error device) nil)
+      (multiple-value-bind (event direct-p)
+          (vt:vt-output-present-frame output compositor)
+        (declare (ignore event))
+        (ok direct-p "the same buffer goes to the plane once the card has room")))))
+
 (deftest the-scannable-format-table-is-the-plane-s-own
   ;; D118: the dmabuf global offers the intersection of this table with what the renderer
   ;; can import, so what a client allocates is what the plane can show.

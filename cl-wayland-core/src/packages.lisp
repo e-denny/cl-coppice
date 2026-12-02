@@ -107,6 +107,7 @@ MSG_CMSG_CLOEXEC is a silent descriptor leak.")
    #:+enosys+
    #:+eaddrinuse+
    #:+ebusy+
+   #:+enospc+
    ;; descriptors
    #:make-socket-pair
    #:connect-unix-socket

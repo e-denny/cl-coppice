@@ -1257,7 +1257,14 @@ Preconditions the automated clauses cannot arrange for themselves:
       `direct=t` on **891 of 893** frames for 30 s, `lost=0`, zero refusals, zero modesets,
       `cursor=plane` 893/893, 30 fps, `fds` constant (D126).  The earlier logs are the
       diagnosis: `/tmp/console18.log` (one direct frame, four refusals, one modeset repair).
-      Still unwalked: the disengage half -- a popup over the directly scanned client.
+      `(room)` is the third kind: the driver had no VRAM or IOMMU space to pin the
+      framebuffer for that flip (ENOSPC), which is a lost frame the next attempt can win --
+      the buffer is not remembered, unlike a `(commit)` verdict (D134).  **Walked at
+      version 5, 2026-12-01**: `/tmp/out22.log` + `/tmp/frames22.log`, GL, 3840x2160 at
+      scale 2, `weston-simple-vulkan -f -o`: `direct=t` on **1460 of 1464** frames,
+      `lost=2`, both at the engage transition and both refused `(room)`; every direct frame
+      reads `draw=0.0ms` with the client's pixels on the plane.  Still unwalked: the
+      disengage half -- a popup over the directly scanned client.
       **Look at the screen** as well:
       `direct=` proves the card took the buffer, not that it holds the right picture
 - [x] the VT keys with a compositor holding the keyboard: `Ctrl+Alt+F1` away from

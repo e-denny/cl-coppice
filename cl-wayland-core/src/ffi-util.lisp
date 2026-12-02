@@ -68,6 +68,11 @@
 ;; EBUSY is how a card says somebody else is driving it, which is a different
 ;; answer from "not allowed" and from "not there".
 (defconstant +ebusy+ 16)
+;; ENOSPC is what an atomic commit answers when the driver had no VRAM or IOMMU space to
+;; pin the framebuffer for the flip -- the DRM documentation names it as the refinement of
+;; ENOMEM for exactly that.  It is a fact about the card's memory at that moment, not
+;; about the buffer's layout (D134's third card run).
+(defconstant +enospc+ 28)
 
 ;; poll(2) events.  POLLIN and POLLOUT are the two a caller asks for; the rest
 ;; only ever appear in REVENTS.
