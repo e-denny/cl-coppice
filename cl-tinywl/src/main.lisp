@@ -134,6 +134,27 @@ is the one interface that must not need a library to read."
   (let ((path (parent-socket-path (uiop:getenv "WAYLAND_DISPLAY"))))
     (and path (probe-file path) t)))
 
+(defun format-renderer-line (renderer dmabuf-version)
+  "The startup line: what draws, what a client may hand it, and whether the card is timed.
+
+Three facts a run cannot be diagnosed without, in one line each (D113's rule).  The
+renderer: a pixman session offers no dma-buf at all, and a Vulkan client's failure says
+nothing about the renderer that withheld it (D72).  The dma-buf version: 3 without a
+device to name, 5 when the session can name its own (D134).  And whether the frame log
+will ever have a `gpu=' column -- a driver with no timer query is not a slow card, and a
+run without the number must not read as a run with a free frame (D136)."
+  (format nil "tinywl: drawing with ~A; zwp_linux_dmabuf_v1 ~A; ~A"
+          (cf.render:renderer-name (or renderer (cf.render:reference-renderer)))
+          (if dmabuf-version
+              (format nil "at version ~D" dmabuf-version)
+              (concatenate
+               'string
+               "is not offered (this renderer cannot import a dma-buf), so a GPU client "
+               "has no way to present -- --gl offers it"))
+          (if (and renderer (cf.render:gpu-timing-available-p renderer))
+              "the card's frame time is measured (GL_EXT_disjoint_timer_query)"
+              "the card's frame time is not measured by this renderer")))
+
 (defun main (&optional (arguments (uiop:command-line-arguments)))
   "Run tinywl; returns the exit code.
 
@@ -159,12 +180,9 @@ compositor's control surface (D14)."
              ;; on a Wayland surface has no way to present without a dma-buf, and the
              ;; failure it prints says nothing about the renderer that withheld it.
              (let* ((compositor (session-compositor session))
-                    (dmabuf (session-dmabuf-version compositor)))
-               (format t "tinywl: drawing with ~A; zwp_linux_dmabuf_v1 ~
-~:[is not offered (this renderer cannot import a dma-buf), so a GPU client has no ~
-way to present -- --gl offers it~;at version ~D~]~%"
-                       (cf.render:renderer-name (headless:compositor-renderer compositor))
-                       dmabuf dmabuf))
+                    (renderer (headless:compositor-renderer compositor)))
+               (format t "~A~%" (format-renderer-line
+                                 renderer (session-dmabuf-version compositor))))
              (finish-output)
              (unwind-protect
                   (progn (run session) 0)

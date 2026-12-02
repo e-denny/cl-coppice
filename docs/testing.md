@@ -1184,15 +1184,31 @@ because prose about the library we are replacing is the point of the rule.
 
 Benchmarks with explicit thresholds; a regression fails the build.
 
-| Benchmark | Metric | Threshold |
-|---|---|---|
-| encode/decode small message | ns/message | encode < 150, decode < 1000 |
-| dispatch a pointer motion | µs, bytes consed | < 2 µs, 0 consed |
-| frame with 1 / 5 / 20 surfaces at 1080p | CPU ms/frame | 1.5 / 4 / 12 |
-| 4K frame, 1 opaque client | CPU ms/frame | < 5 |
-| idle compositor | CPU % | < 1 |
-| roundtrip latency | µs | < 200 |
-| 100 idle clients | RSS | flat over 10k cycles |
+| Benchmark | Metric | Threshold | Enforced by |
+|---|---|---|---|
+| encode/decode small message | ns/message | encode < 150, decode < 1000 | **not built** |
+| dispatch a pointer motion | µs, bytes consed | < 2 µs, 0 consed | allocation only (unit suite) |
+| frame with 1 / 5 / 20 surfaces at 1080p | CPU ms/frame (p95) | 1.5 / 4 / 12 | `scripts/perf-gate.sh` |
+| 4K frame, 1 opaque client | CPU ms/frame (p95) | < 5 (GL; pixman reported) | `scripts/perf-gate.sh` |
+| idle compositor | CPU % | < 1 | `scripts/perf-gate.sh` |
+| roundtrip latency | µs (p95) | < 200 | `scripts/perf-gate.sh` |
+| 100 idle clients | RSS | flat over 10k cycles | `scripts/soak.sh` |
+
+The first two rows are still thresholds without an instrument -- the input path's zero
+consing is asserted in the unit suite, but nothing times a message -- and they are marked so
+rather than counted as met (D136 says why the frame rows came first: phase 5's exit gate
+names them).
+
+`perf-gate.sh` (D136) builds each scene itself -- opaque shm windows tiled over a headless
+output, their pixels in a real memfd, so the GL path uploads them and the pixman path reads
+them -- and measures **p95**, because a threshold about "a frame" is about the frames a
+person notices and a mean hides them.  It runs every case on both renderers and reports the
+pixman 4K row without enforcing it: the 4K thresholds are the GPU path's promise, and pixman
+is the fallback that exists so a machine without a GPU still works.  What a frame costs the
+*card* is a separate number and a separate instrument: `gpu=` in the frame log, from
+`GL_EXT_disjoint_timer_query` (D136), which reports the most recently *completed*
+measurement -- one or two frames behind the line, because a query waited for is a query that
+changes what it measures -- and is absent, never zero, on a driver with no timer query.
 
 Allocation is measured, not assumed: `sb-ext:get-bytes-consed` around a fixed interaction,
 asserted zero in steady state for the input, commit and render paths.
@@ -1332,11 +1348,26 @@ Preconditions the automated clauses cannot arrange for themselves:
       `cl-tinywl`, `Ctrl+Alt+F2` back to it, window still open. **Walked 2026-11-27** (it
       did not work at first -- libinput grabs the keyboard, so the compositor has to bind
       the sequence: D60)
+- [ ] the frame's two costs, on a card, at 4K (D136, phase 5's exit-gate sentence
+      "measured: frame time, CPU time, GPU time"): `TINYWL_FRAME_LOG=/tmp/frames.log
+      ./scripts/tinywl.sh --drm --gl --card /dev/dri/card1 --scale 2 --stats 5
+      --launch weston-simple-vulkan -f -o`.  The startup line now has a third clause --
+      `the card's frame time is measured (GL_EXT_disjoint_timer_query)` -- and if it says
+      *not measured* then the frame log will have no `gpu=` and that is the driver, not a
+      free frame.  Read: `draw=` (the compositor's CPU time to draw and submit), `gpu=`
+      (the card's own time for that frame, one or two frames behind because a query is
+      never waited for), `gap=` against the mode's period, and from the stats line
+      `cyclemax=`, `dispmax=`, `rss`/`consed` (CPU and memory).  A fullscreen client on a
+      direct-scanout frame reads `draw=0.0ms` because *nothing is drawn* -- that is the
+      plane's number and not the renderer's, which is why the walk should also be read on
+      a frame that composites (the menu run of D135's script is one).
+      **Not yet walked**: everything above it is off-machine (`scripts/perf-gate.sh`) or
+      in-process.
 - [ ] the hover flicker D64's walk reported (D64, D66). `TINYWL_FRAME_LOG=/tmp/frames.log
       ./scripts/tinywl.sh --drm --card /dev/dri/card1 --launch emacs`, then hover over an org
       link and a tabline item for ten seconds, then read the log. The line per frame
       (`vt-frame f=… buf=… front=A->B dmg=… chg=… cli=… req=… flip=ud=…/… draw=…ms wait=…ms
-      gap=…ms`) is read
+      gap=…ms [gpu=…ms]`) is read
       against the mode's period (`drm-mode-refresh-milli-hz`, 16.7 ms at 60 Hz): a `wait` at a
       vblank and a band of lines lighter than their neighbours is our buffer bookkeeping, and
       the `ud` field says whether the flip we waited for was ours; a `wait` near zero is the

@@ -110,7 +110,27 @@
                        (cf.render.gles2:fourcc-string #x34325258)
                        (cf.render.gles2:fourcc-string #x34325241)))
              (check (cf.render.gles2:check-gles2-renderer renderer)
-                    "the renderer answers yes to the three things phase 5 needs"))
+                    "the renderer answers yes to the three things phase 5 needs")
+             ;; D136: the card's own cost of a frame.  A driver without a timer query is
+             ;; not a failure -- the frame log then has no `gpu=' and the startup line
+             ;; says why -- but a driver that has one must produce a positive number, and
+             ;; it must be positive *after* a frame rather than on the first ask.
+             (when (cf.render:gpu-timing-available-p renderer)
+               (check (not (cf.render:gpu-frame-seconds renderer))
+                      "no GPU measurement exists before a frame has been drawn")
+               (let ((target (cf.render:make-target 256 128 :renderer renderer)))
+                 (unwind-protect
+                      (dotimes (index 4)
+                        (declare (ignore index))
+                        (cf.render:begin-gpu-timing renderer)
+                        (cf.render:fill-target target #xFF204060)
+                        (cf.render:flush-target target)
+                        (cf.render:end-gpu-timing renderer))
+                   (cf.render:destroy-target target)))
+               (let ((seconds (cf.render:gpu-frame-seconds renderer)))
+                 (check (and seconds (plusp seconds))
+                        "and a drawn frame has one, measured on the card"
+                        (format nil "~,3F ms" (* 1000.0 (or seconds 0)))))))
         (cf.render.gles2:close-gles2-renderer renderer))
       ;; A compositor restarts; opening twice must work and closing twice must be
       ;; harmless, or the second session starts on a dead driver.

@@ -41,6 +41,10 @@ libpixman is this package's dependency and its only one: the seam draws nothing.
    #:make-target-over-pointer
    #:destroy-target
    #:flush-target
+   #:begin-gpu-timing
+   #:end-gpu-timing
+   #:gpu-frame-seconds
+   #:gpu-timing-available-p
    #:target-octets-copy
    #:target-set-clip
    #:target-clear-clip
@@ -118,6 +122,10 @@ libpixman is this package's dependency and its only one: the seam draws nothing.
                 #:make-render-target-over-mapping
                 #:destroy-target
                 #:flush-target
+                #:begin-gpu-timing
+                #:end-gpu-timing
+                #:gpu-frame-seconds
+                #:gpu-timing-available-p
                 #:target-octets-copy
                 #:target-set-clip
                 #:target-clear-clip
@@ -181,6 +189,10 @@ wl_shm buffers, which are read in place: no copy, no texture, no upload.")
                 #:make-render-target
                 #:destroy-target
                 #:flush-target
+                #:begin-gpu-timing
+                #:end-gpu-timing
+                #:gpu-frame-seconds
+                #:gpu-timing-available-p
                 #:target-octets-copy
                 #:target-set-clip
                 #:target-clear-clip
@@ -1334,6 +1346,7 @@ the compositor's (D58's DRM-SCANOUT-RENDER is what draws into the buffer).")
    #:vt-output-lost-frames
    #:vt-direct-scanout-candidate
    #:vt-buffer-description
+   #:vt-output-gpu-ms
    #:vt-direct-scanout-decision
    #:vt-output-scannable-formats
    #:vt-output-cursor-buffer

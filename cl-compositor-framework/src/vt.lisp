@@ -1074,6 +1074,16 @@ client lets go (the same shape as PRUNE-SURFACES, D26)."
             (vt-output-direct-refused output) refused))
     (not (null (member buffer refused :test #'eq)))))
 
+(defun vt-output-gpu-ms (output)
+  "The most recent completed GPU measurement of a frame, in milliseconds, or NIL.
+
+NIL is *no timer query on this driver* or *no frame measured yet*, and the startup line
+says which renderer this is; the frame log prints `gpu=' only when there is a number, so
+a run without one cannot be mistaken for a run with a free frame (D136)."
+  (let* ((renderer (vt-output-renderer output))
+         (seconds (and renderer (render:gpu-frame-seconds renderer))))
+    (when seconds (* 1000.0 seconds))))
+
 (defun vt-buffer-description (buffer)
   "BUFFER as one line a refusal can carry: layout, size and how many planes it names.
 
@@ -1810,7 +1820,7 @@ call would cons per motion (docs/memory-and-rendering.md §11)."
                                   user-data expected-user-data draw-ms wait-ms gap-ms
                                   elapsed damage-area damage-rectangles
                                   client-area client-rectangles cursor
-                                  copy copy-area copy-rectangles direct)
+                                  copy copy-area copy-rectangles direct gpu-ms)
   "One frame as one line; pure, so its shape is a test.
 
 FLIP is false for a frame that painted nothing and was not presented.  The two
@@ -1871,6 +1881,11 @@ and `flip=lost' is what a screen that vanished mid-frame looks like in a log."
 gap=~,1Fms"
                    user-data expected-user-data kernel-sequence
                    (or draw-ms 0.0) (or wait-ms 0.0) (or gap-ms -1.0))))
+   ;; The card's own cost of the most recent *completed* measurement (D136): one or two
+   ;; frames behind this line, because a query waited for is a query that would change
+   ;; what it measures.  Absent means no timer query on this driver, which is a
+   ;; different statement from zero (and the startup line says which it is).
+   (if gpu-ms (format nil " gpu=~,1Fms" gpu-ms) "")
    (if (eq cursor :plane)
        " cursor=plane"
        " cursor=frame")
@@ -2030,6 +2045,7 @@ the answer is NIL and the debt is painted, which is slower and always correct."
                         :cursor (headless:compositor-cursor-plane-p compositor)
                         :direct direct-frame
                         :draw-ms (headless:compositor-draw-ms compositor)
+                        :gpu-ms (vt-output-gpu-ms output)
                         :required (vt-output-current-required output)
                         :flip (if (eq event :lost) :lost present-p)
                         :kernel-sequence (and (consp event) (getf event :sequence))

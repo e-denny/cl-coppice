@@ -707,7 +707,11 @@ long before the machine is.")
    (upload-bytes :initform 0 :type integer :accessor gles2-renderer-upload-bytes)
    ;; (BUFFER . IMPORT) for every client dma-buf this context has imported, so that
    ;; closing the context can free what a client never destroyed (D72).
-   (imports :initform nil :accessor renderer-imports))
+   (imports :initform nil :accessor renderer-imports)
+   ;; What the card spends on a frame, when the driver can be asked (D136).  NIL means
+   ;; there is no timer query here, which is a fact the frame log prints as *nothing*
+   ;; rather than as a zero.
+   (gpu-timer :initarg :gpu-timer :initform nil :accessor gles2-renderer-gpu-timer))
   (:documentation
    "A GLES2 context on the machine's GPU, with its shader programs and capabilities.
 
@@ -716,6 +720,146 @@ its own framebuffer and texture and is freed by DESTROY-TARGET.  The capability
 slots are what the driver said at open time: they do not change while the context
 lives, and asking them once is why a client's format feedback can be answered
 without a round trip."))
+
+;;; ---------------------------------------------------------------------------
+;;; What the card spends: GL_EXT_disjoint_timer_query
+;;; ---------------------------------------------------------------------------
+;;
+;; The GPU time of a frame is the one cost this side of the driver cannot infer: a
+;; frame can issue in 20 µs and take 12 ms on the card, and DRAW= would call it free.
+;; The query is a pair of commands -- one at the first draw, one after the last -- and
+;; the driver reports the microseconds between them, measured on the card.
+;;
+;; Three slots and no waiting.  A query's result is only read once the driver says it
+;; is available, and a frame that finds all three busy simply measures nothing; waiting
+;; for a query would stall the pipeline it is measuring, which changes the number.  So
+;; the answer arrives one or two frames after the frame it is about, and the frame
+;; log's `gpu=' is the most recent measurement rather than this frame's.
+;;
+;; GL_GPU_DISJOINT_EXT is the driver saying the clock was disturbed (a power event, a
+;; context switch): that sample is discarded rather than reported, and the count of
+;; discards is kept -- a run with many of them is a run whose `gpu=' is not a rate.
+
+(defconstant +gl-time-elapsed-ext+ #x88BF)
+(defconstant +gl-gpu-disjoint-ext+ #x8FBB)
+(defconstant +gl-query-result-ext+ #x8866)
+(defconstant +gl-query-result-available-ext+ #x8867)
+(defconstant +gpu-timer-slots+ 3)
+
+(cffi:defcfun ("glGetIntegerv" %gl-get-integer-v) :void
+  (pname :unsigned-int) (params :pointer))
+
+(defstruct (gpu-timer (:constructor %make-gpu-timer))
+  "The entry points and the query ring of one context's timer (D136)."
+  gen delete begin end result
+  (ids (cffi:null-pointer) :type cffi:foreign-pointer)
+  ;; :FREE, :OPEN (this frame is being measured) or :BUSY (issued, not ready).
+  (states (make-array +gpu-timer-slots+ :initial-element :free) :type simple-vector)
+  (open-slot -1 :type fixnum)
+  (next 0 :type fixnum)
+  (seconds nil)
+  (measurements 0 :type integer)
+  (disjoints 0 :type integer))
+
+(defun make-gpu-timer ()
+  "A timer for this context, or NIL when the driver has no timer query."
+  (unless (search "GL_EXT_disjoint_timer_query" (gl-string +gl-extensions+)
+                  :test #'char-equal)
+    (return-from make-gpu-timer nil))
+  (let* ((ids (cffi:foreign-alloc :unsigned-int :count +gpu-timer-slots+))
+         (timer (%make-gpu-timer
+                 :gen (egl-proc "glGenQueriesEXT")
+                 :delete (egl-proc "glDeleteQueriesEXT")
+                 :begin (egl-proc "glBeginQueryEXT")
+                 :end (egl-proc "glEndQueryEXT")
+                 :result (egl-proc "glGetQueryObjectuivEXT")
+                 :ids ids)))
+    (dotimes (index +gpu-timer-slots+)
+      (setf (cffi:mem-aref ids :unsigned-int index) 0))
+    (cffi:foreign-funcall-pointer (gpu-timer-gen timer) ()
+      :int +gpu-timer-slots+ :pointer ids :void)
+    timer))
+
+(defun free-gpu-timer (timer)
+  "Delete TIMER's queries and its array; a second call is a no-op."
+  (when timer
+    (unless (cffi:null-pointer-p (gpu-timer-ids timer))
+      (cffi:foreign-funcall-pointer (gpu-timer-delete timer) ()
+        :int +gpu-timer-slots+ :pointer (gpu-timer-ids timer) :void)
+      (cffi:foreign-free (gpu-timer-ids timer))
+      (setf (gpu-timer-ids timer) (cffi:null-pointer)))
+    nil))
+
+(defun gpu-timer-harvest (timer)
+  "Take every result the driver has finished; return the newest in seconds, or NIL.
+
+The disjoint flag is read once per call, before any result: it is the driver saying the
+whole interval is suspect, and a number taken beside it would be a rate nobody can use."
+  (let ((disjoint nil))
+    (cffi:with-foreign-object (flag :int)
+      (setf (cffi:mem-ref flag :int) 0)
+      (%gl-get-integer-v +gl-gpu-disjoint-ext+ flag)
+      (setf disjoint (not (zerop (cffi:mem-ref flag :int)))))
+    (let ((newest nil))
+      (cffi:with-foreign-object (value :unsigned-int)
+        (dotimes (index +gpu-timer-slots+)
+          (when (eq (aref (gpu-timer-states timer) index) :busy)
+            (setf (cffi:mem-ref value :unsigned-int) 0)
+            (cffi:foreign-funcall-pointer (gpu-timer-result timer) ()
+              :unsigned-int (cffi:mem-aref (gpu-timer-ids timer) :unsigned-int index)
+              :unsigned-int +gl-query-result-available-ext+
+              :pointer value :void)
+            (when (plusp (cffi:mem-ref value :unsigned-int))
+              (setf (cffi:mem-ref value :unsigned-int) 0)
+              (cffi:foreign-funcall-pointer (gpu-timer-result timer) ()
+                :unsigned-int (cffi:mem-aref (gpu-timer-ids timer) :unsigned-int index)
+                :unsigned-int +gl-query-result-ext+
+                :pointer value :void)
+              (let ((nanoseconds (cffi:mem-ref value :unsigned-int)))
+                (if disjoint
+                    (incf (gpu-timer-disjoints timer))
+                    (progn
+                      (setf newest (* 1.0e-9 nanoseconds)
+                            (gpu-timer-seconds timer) newest)
+                      (incf (gpu-timer-measurements timer)))))
+              (setf (aref (gpu-timer-states timer) index) :free))))
+        newest))))
+
+(defmethod begin-gpu-timing ((renderer gles2-renderer))
+  "Open a query for the frame about to be drawn, if a slot is free; returns the slot or NIL."
+  (let ((timer (gles2-renderer-gpu-timer renderer)))
+    (when timer
+      ;; A frame that starts with all slots busy measures nothing, and says so by not
+      ;; moving `gpu=': waiting here would stall the pipeline being measured.
+      (gpu-timer-harvest timer)
+      (let ((slot (position :free (gpu-timer-states timer))))
+        (when slot
+          (setf (aref (gpu-timer-states timer) slot) :open
+                (gpu-timer-open-slot timer) slot)
+          (cffi:foreign-funcall-pointer (gpu-timer-begin timer) ()
+            :unsigned-int +gl-time-elapsed-ext+
+            :unsigned-int (cffi:mem-aref (gpu-timer-ids timer) :unsigned-int slot)
+            :void)
+          slot)))))
+
+(defmethod end-gpu-timing ((renderer gles2-renderer))
+  "Close the open query and harvest whatever the driver has finished."
+  (let ((timer (gles2-renderer-gpu-timer renderer)))
+    (when timer
+      (let ((slot (gpu-timer-open-slot timer)))
+        (when (>= slot 0)
+          (cffi:foreign-funcall-pointer (gpu-timer-end timer) ()
+            :unsigned-int +gl-time-elapsed-ext+ :void)
+          (setf (aref (gpu-timer-states timer) slot) :busy
+                (gpu-timer-open-slot timer) -1)))
+      (gpu-timer-harvest timer))))
+
+(defmethod gpu-frame-seconds ((renderer gles2-renderer))
+  (let ((timer (gles2-renderer-gpu-timer renderer)))
+    (and timer (gpu-timer-seconds timer))))
+
+(defmethod gpu-timing-available-p ((renderer gles2-renderer))
+  (not (null (gles2-renderer-gpu-timer renderer))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Targets
@@ -1725,6 +1869,7 @@ machine without libEGL is a fact about the machine, not a compositor bug."
                                       (egl-error-string (%egl-get-error)))))
              (setf renderer
                    (make-instance 'gles2-renderer
+                                  :gpu-timer (make-gpu-timer)
                                   :name "gles2"
                                   :description "EGL surfaceless, GLES2"
                                   :display display
@@ -1787,6 +1932,8 @@ A second call is a no-op, which is the promise a compositor restart needs."
             (setf (cffi:mem-aref ids :unsigned-int 0) scratch)
             (%gl-delete-textures 1 ids))
           (setf (renderer-scratch-texture renderer) 0)))
+      (free-gpu-timer (gles2-renderer-gpu-timer renderer))
+      (setf (gles2-renderer-gpu-timer renderer) nil)
       (unless (cffi:null-pointer-p context)
         (%egl-destroy-context display context))
       (%egl-terminate display))

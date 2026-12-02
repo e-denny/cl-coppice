@@ -906,6 +906,31 @@ find the output size -- exactly the link WL_COMPOSITOR.CREATE_SURFACE makes."
     (ok (null (tinywl:session-dmabuf-version tinywl))
         "a pixman session offers no zwp_linux_dmabuf_v1, and a caller can say so")))
 
+(deftest the-startup-line-says-what-draws-and-what-can-be-measured
+  ;; D134's line, widened by D136: a run must be able to say which renderer it has, what a
+  ;; client may hand it, and whether the frame log will ever carry a `gpu=' -- a driver
+  ;; with no timer query is not a slow card, and it must not read like one.
+  (let ((pixman (tinywl:format-renderer-line nil nil)))
+    (ok (search "drawing with pixman" pixman) (format nil "the renderer is named: ~A" pixman))
+    (ok (search "is not offered" pixman) "a pixman session offers no dma-buf")
+    (ok (search "the card's frame time is not measured" pixman)
+        "and says the card's time is not measured, rather than printing nothing"))
+  (let ((v3 (tinywl:format-renderer-line nil 3)))
+    (ok (search "at version 3" v3) "a session with a device says which version it offers"))
+  (handler-case
+      (let ((gl (cf.render.gles2:make-gles2-renderer)))
+        (unwind-protect
+             (let ((line (tinywl:format-renderer-line gl 5)))
+               (ok (search "drawing with gles2" line) (format nil "the GPU is named: ~A" line))
+               (ok (search "at version 5" line) "and the version it offers")
+               (ok (if (cf.render:gpu-timing-available-p gl)
+                       (search "the card's frame time is measured" line)
+                       (search "the card's frame time is not measured" line))
+                   "and whether this driver can be asked what the card spent"))
+          (cf.render.gles2:close-gles2-renderer gl)))
+    (cf.render.gles2:gles2-error ()
+      (ok t "no GPU on this machine, so the GL half of this test is skipped"))))
+
 (deftest a-launch-log-names-the-arguments
   ;; The second card run of D134's slice could not be read without this: the client was
   ;; windowed and its buffer had alpha, and the log said only `started "weston-simple-vulkan"'.

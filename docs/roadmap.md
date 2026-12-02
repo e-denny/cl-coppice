@@ -480,6 +480,18 @@ explicitly authorized step (it maps a window on the user's desktop).
 - [x] and only the part of it the frame will not paint, so an animation copies nothing
       (D75)
 
+- [x] the frame cost, measured (D136): `scripts/perf-gate.sh` turns §9's thresholds into a
+      gate (1080p at 1/5/20 surfaces, 4K, idle CPU, roundtrip; p95, both renderers, and the
+      4K row enforced only where the GPU path is the promise), and `gpu=` in the frame log
+      reports what the card spent on a frame through `GL_EXT_disjoint_timer_query`, absent
+      rather than zero on a driver that cannot be asked.  Measured here: pixman 1080p
+      0.55-0.70 ms p95, 4K 7.30 ms (reported); gles2 0.03-0.07 ms CPU (submission) with the
+      card's own time in `gpu=` (0.029 ms for an 800x600 composite); idle 0.00 % CPU;
+      roundtrip p95 16 µs.  The 4K card walk is `docs/testing.md` §11's item
+- [x] two debts the popup slice left (D136): three docstrings whose quotes ended the string
+      early (`(documentation ...)` returned half a sentence in the shipped image), and a
+      refused buffer kept after the client destroyed it (now pruned on the question)
+
 **Gate:** phase 4 session on the GL renderer with measured frame/CPU/GPU times; dmabuf
 clients render and fall back correctly -- one GL (`weston-simple-dmabuf-egl`,
 nautilus/GTK 4) and one **Vulkan** (`vkcube`), because the toolkits' defaults moved; direct
@@ -489,6 +501,8 @@ all three third-party clients draw through dma-bufs, two of them in clause 29 au
 disengaging half of that sentence -- a menu over a fullscreen client, and `direct=` falling
 back -- is measured too (D135): every frame before the menu mapped went to the plane, none
 after it, and every frame after it closed, over two runs with no lost frame anywhere.
+The measurement half of the first bullet is met off-machine (D136: the perf gate and `gpu=`),
+with the 4K card walk as the remaining step -- the item in `docs/testing.md` §11.
 
 **Demo:** 4K session with the CPU near idle.
 

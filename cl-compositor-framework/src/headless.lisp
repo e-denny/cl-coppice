@@ -1585,8 +1585,14 @@ because those are answers to clients, not to pixels (D48)."
              (full (eq damage :full))
              (empty (and (not full) (render:region-empty-p damage)))
              (drawn '()))
-        (let ((draw-start (ffi:monotonic-seconds)))
+        (let ((draw-start (ffi:monotonic-seconds))
+              (renderer (compositor-renderer compositor)))
           (unless empty
+            ;; The card's own cost of this frame, if the renderer can ask for it (D136):
+            ;; opened before the first draw and closed after the last, so the answer is
+            ;; the GPU's time for *this* frame's commands and not for the flip or the
+            ;; vblank that follows them.
+            (when renderer (render:begin-gpu-timing renderer))
             ;; The background is the bottom layer, so it is painted only where no item
             ;; paints over it opaquely: a client's opaque region covers its whole
             ;; window, and filling under it is a write the next composite overwrites
@@ -1606,6 +1612,7 @@ because those are answers to clients, not to pixels (D48)."
           ;; give back the parent buffer it was holding (D25, D48).
           (setf drawn (scene:scene-render-items scene target :items items
                                                       :damage (unless full damage)))
+          (when renderer (render:end-gpu-timing renderer))
           (setf (compositor-draw-ms compositor)
                 (* 1000 (- (ffi:monotonic-seconds) draw-start))))
         ;; The pixels are in the target now, so this is the first moment at which

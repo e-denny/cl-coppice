@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: 2026 Edgar Denny
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-.PHONY: check test fuzz fuzz-client loads purity server c-probe frame xdg seat scene grab nested popup focus render switcher drm drm-modeset drm-tinywl drm-demo input xkb tinywl soak gate clean
+.PHONY: check test fuzz fuzz-client loads purity server c-probe frame xdg seat scene grab nested popup focus render perf switcher drm drm-modeset drm-tinywl drm-demo input xkb tinywl soak gate clean
 
-check: test fuzz fuzz-client loads purity server c-probe frame xdg seat scene grab nested popup focus render switcher drm drm-modeset drm-tinywl input xkb tinywl
+check: test fuzz fuzz-client loads purity server c-probe frame xdg seat scene grab nested popup focus render perf switcher drm drm-modeset drm-tinywl input xkb tinywl
 
 test:
 	./scripts/run-tests.sh
@@ -59,6 +59,9 @@ nested:
 # scale 1 and 2, then an incremental frame that must equal a full one.
 render:
 	./scripts/render-gate.sh
+
+perf:
+	./scripts/perf-gate.sh
 
 # A real client opens menus: a positioner's answer, the flipped constrained one,
 # pixels, Escape, and a click outside that dismisses without reaching the client.

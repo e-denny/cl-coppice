@@ -641,6 +641,52 @@ call returns -- and a scanout buffer is read by the *CRTC*, not by us, so a fram
 has not finished reaching the memory is a torn or stale screen.  A frame that is only
 read back through the renderer needs no flush; a frame that is flipped does."))
 
+;;; ---------------------------------------------------------------------------
+;;; What a frame cost the *card*
+;;; ---------------------------------------------------------------------------
+;;
+;; A frame has two costs and they are measured by different clocks.  The compositor's
+;; own is CPU time -- what DRAW-MS counts, and what a frame log's DRAW= reports (D113).
+;; The other is the GPU's: the microseconds between the first and the last command the
+;; card executes for that frame, which no number on this side of the driver can infer.
+;; It is asked for with a timer query when the driver has one (GL_EXT_disjoint_timer_query
+;; is the GLES2 spelling), and the answer arrives one or two frames late -- a query
+;; cannot be waited for without stalling the very pipeline it is measuring, so a frame
+;; line reports the most recent *completed* measurement.  A renderer that cannot ask
+;; answers NIL and nothing is printed: a made-up GPU time is worse than none (D136).
+
+(defgeneric begin-gpu-timing (renderer)
+  (:documentation
+   "Start measuring the GPU time of the frame about to be drawn, if this renderer can.
+
+Called by a frame before its first draw and paired with END-GPU-TIMING.  A renderer that
+has no timer query does nothing, and every call is a no-op that costs nothing.")
+  (:method ((renderer renderer)) nil))
+
+(defgeneric end-gpu-timing (renderer)
+  (:documentation
+   "Stop measuring this frame's GPU time; harvest any result older queries now hold.
+
+Answers the number of seconds of the most recently completed measurement, or NIL when
+there is none yet -- the caller of a fresh measurement gets the previous frame's.")
+  (:method ((renderer renderer)) nil))
+
+(defgeneric gpu-frame-seconds (renderer)
+  (:documentation
+   "The most recent completed GPU measurement, in seconds, or NIL if there is none.
+
+The one-frame lag is the price of not stalling the pipeline (see BEGIN-GPU-TIMING).")
+  (:method ((renderer renderer)) nil))
+
+(defgeneric gpu-timing-available-p (renderer)
+  (:documentation
+   "Can this renderer measure the card's time, or only the CPU's?
+
+The diagnostic a startup line needs: a run whose frame log has no `gpu=' must be able to
+say whether that is because the driver has no timer query or because the compositor never
+asked it.")
+  (:method ((renderer renderer)) nil))
+
 (defgeneric destroy-target (target)
   (:documentation "Give TARGET's resources back.  A second call is a no-op."))
 

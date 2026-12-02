@@ -1411,6 +1411,24 @@ descriptor back."
     (ok (search " px=empty cpy=empty flip=none" line)
         (format nil "a frame that copied nothing says empty, not zero: ~A" line))))
 
+(deftest a-frame-line-names-the-card-s-cost-when-it-knows-it
+  ;; D136: the CPU cost of a frame is DRAW= and the card's is GPU=.  The number is the most
+  ;; recently *completed* measurement (a query waited for would stall what it measures), so
+  ;; the field is printed when the renderer has one and left out when it has not -- a run
+  ;; without a timer query must not read as a run with a free frame.
+  (let ((line (vt:format-vt-frame-line
+               :frame 7 :sequence 7 :buffer 0 :damage :full :flip t
+               :user-data 7 :expected-user-data 7 :draw-ms 0.1 :wait-ms 16.6
+               :gpu-ms 4.25 :elapsed 2.0)))
+    (ok (search " draw=0.1ms" line) (format nil "the CPU cost is drawn as before: ~A" line))
+    (ok (search " gpu=4.3ms" line) "and the card's time is named after it (4.25 to one place)"))
+  (let ((line (vt:format-vt-frame-line
+               :frame 8 :sequence 8 :buffer 1 :damage :full :flip t
+               :user-data 8 :expected-user-data 8 :draw-ms 0.1 :wait-ms 16.6
+               :elapsed 2.1)))
+    (ok (null (search "gpu=" line))
+        (format nil "a renderer that cannot ask prints no GPU field at all: ~A" line))))
+
 (deftest the-repair-is-the-debt-minus-what-the-frame-paints
   ;; D74 repaired the buffer's whole debt by copying it.  D75 subtracts what the frame is
   ;; about to paint, because on a steady animation those are the same pixels: copying them

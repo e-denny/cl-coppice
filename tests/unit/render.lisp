@@ -750,6 +750,18 @@ tests can read."
                "the geometry the seam promises: width, height and stride"))
       (render:destroy-target target))))
 
+(deftest a-renderer-that-cannot-ask-for-the-card-s-time-says-so
+  ;; D136: the four GPU-timing generics are asked of every renderer by every frame, so a
+  ;; renderer without a timer query must answer in a way a caller can tell apart from a
+  ;; free frame: NIL, not zero, and begin/end are no-ops that answer NIL.
+  (let ((renderer (render:reference-renderer)))
+    (ok (null (render:gpu-timing-available-p renderer))
+        "the reference renderer has no card to ask")
+    (ok (null (render:gpu-frame-seconds renderer))
+        "so it reports no measurement, rather than 0.0 seconds")
+    (ok (null (render:begin-gpu-timing renderer)) "opening a measurement is a no-op")
+    (ok (null (render:end-gpu-timing renderer)) "and closing one is a no-op")))
+
 (deftest a-second-renderer-needs-nothing-from-the-first
   (let* ((renderer (make-recording-renderer))
          (target (render:make-render-target renderer 20 10)))
