@@ -1,0 +1,383 @@
+;;;; SPDX-FileCopyrightText: 2026 Edgar Denny
+;;;; SPDX-License-Identifier: GPL-3.0-or-later
+;;;;
+;;;; coppice's model: layout arithmetic, workspaces, and where a window lands.
+;;;;
+;;;; The geometry is checked on numbers, because a wrong ratio or a missing gap is
+;;;; arithmetic and not a picture.  Placement is checked on a headless compositor
+;;;; with faked toplevels: the scene node's position is the compositor's answer, and
+;;;; a recording toplevel is the client's view of the configure it was sent.  The
+;;;; two-client story -- typing in one window while another is visible -- needs real
+;;;; clients and belongs to a gate.
+
+(in-package #:cl-user)
+
+(defpackage #:wayland.test.coppice
+  (:use #:cl #:rove)
+  (:local-nicknames (#:srv #:wayland.server)
+                    (#:scene #:cf.scene)
+                    (#:xdg #:xdg-shell)
+                    (#:ffi #:wayland.ffi))
+  (:documentation "Tests for coppice: layouts, workspaces and placement."))
+
+(in-package #:wayland.test.coppice)
+
+;;; ---------------------------------------------------------------------------
+;;; Fixtures
+;;; ---------------------------------------------------------------------------
+
+(defvar *directory-counter* 0)
+
+(defun make-test-directory ()
+  (let ((path (format nil "/tmp/cl-wayland-coppice-test-~D-~D/"
+                      (get-universal-time) (incf *directory-counter*))))
+    (ensure-directories-exist path)
+    (wayland.ffi:chmod-path (string-right-trim "/" path) #o700)
+    path))
+
+(defmacro with-coppice ((compositor &key (width 1000) (height 600)
+                                      (workspace-count 3)) &body body)
+  "A coppice compositor on a private socket, with a quiet server."
+  (let ((directory (gensym "DIRECTORY")))
+    `(let ((,directory (make-test-directory))
+           (srv:*log-level* :warn))
+       (unwind-protect
+            (let ((,compositor (coppice:make-coppice
+                                :width ,width :height ,height
+                                :workspace-count ,workspace-count
+                                :display-name "coppice-test-0"
+                                :runtime-dir ,directory)))
+              (unwind-protect (locally ,@body)
+                (coppice:stop ,compositor)))
+         (ignore-errors (uiop:delete-directory-tree (pathname ,directory)
+                                                    :validate t))))))
+
+(defclass recording-toplevel (srv:xdg-toplevel)
+  ((configures :initform nil :accessor recording-toplevel-configures))
+  (:documentation "An xdg_toplevel that keeps its configures, newest first."))
+
+(defclass recording-shell (srv:xdg-surface)
+  ((configures :initform nil :accessor recording-shell-configures))
+  (:documentation "An xdg_surface that keeps the serials it was configured with."))
+
+(defmethod xdg:xdg-toplevel.configure ((toplevel recording-toplevel)
+                                       width height states)
+  (push (list width height states) (recording-toplevel-configures toplevel)))
+
+(defmethod xdg:xdg-surface.configure ((shell recording-shell) serial)
+  (push serial (recording-shell-configures shell)))
+
+(defun configure-shapes (toplevel)
+  "Every configure TOPLEVEL recorded, newest first, as (WIDTH HEIGHT STATES)."
+  (loop for (width height states) in (recording-toplevel-configures toplevel)
+        collect (list width height
+                      (loop for i from 0 below (length states) by 4
+                            collect (+ (aref states i)
+                                       (ash (aref states (+ i 1)) 8)
+                                       (ash (aref states (+ i 2)) 16)
+                                       (ash (aref states (+ i 3)) 24))))))
+
+(defun make-mapped-buffer (width height)
+  "A wl_shm buffer whose pool is mapped, so a frame can be drawn from it.
+
+The pixels are zeroes: the compositor only has to composite them, and a test that
+reads them back is the renderer's, not this file's."
+  (let* ((stride (* 4 width))
+         (size (* stride height))
+         (fd (ffi:memfd-create "cl-wayland-coppice-test")))
+    (ffi:set-file-size fd size)
+    (let* ((mapping (ffi:map-file fd size
+                                  :protection (logior ffi:+prot-read+
+                                                      ffi:+prot-write+)))
+           (pool (make-instance 'srv:shm-pool :client nil :id 20 :interface nil
+                                             :version 1 :fd fd :size size))
+           (buffer (make-instance 'srv:shm-buffer :pool pool :offset 0
+                                                  :width width :height height
+                                                  :stride stride :format 0)))
+      (setf (srv:shm-pool-mapping pool) mapping
+            (srv::shm-pool-mapping-length pool) size)
+      buffer)))
+
+(defun fake-window (compositor &key (width 200) (height 150))
+  "A mapped toplevel given to COMPOSITOR's placement policy.
+
+Returns (values surface node toplevel shell).  The surface carries a buffer of WIDTH
+by HEIGHT, an xdg_surface and a toplevel, and the recording classes are what a client
+would have read.  The surface's owner points back at COMPOSITOR, which is the link
+WL_COMPOSITOR.CREATE_SURFACE makes in a real session."
+  (let* ((display (cf:compositor-display compositor))
+         (client (make-instance 'srv:client :id 99 :display display :fd -1))
+         (surface (make-instance 'cf:cf-surface
+                                 :client client :id 9 :interface nil :version 1))
+         (buffer (make-mapped-buffer width height))
+         (owner (make-instance 'cf.backend.headless:cf-compositor
+                               :client client :id 3 :interface nil :version 3
+                               :surface-class 'cf.backend.headless:cf-surface
+                               :headless compositor))
+         (shell (make-instance 'recording-shell
+                               :client client :id 11 :interface nil :version 1))
+         (toplevel (make-instance 'recording-toplevel
+                                  :client client :id 12 :interface nil :version 1)))
+    (setf (srv:surface-owner surface) owner
+          (srv:surface-current-buffer surface) buffer
+          (srv:surface-mapped-p surface) t
+          (srv:xdg-surface-surface shell) surface
+          (srv:surface-shell-surface surface) shell
+          (srv:xdg-surface-role-name shell) :toplevel
+          (srv:xdg-surface-role shell) toplevel
+          (srv:xdg-toplevel-shell-surface toplevel) shell)
+    (let ((node (cf:on-new-toplevel compositor surface)))
+      (values surface node toplevel shell))))
+
+(defun run-idles (compositor)
+  "Run one cycle with no wait, which is enough for a queued configure to go out."
+  (srv:run-once (cf:compositor-display compositor) :timeout 0))
+
+(defun node-position (surface)
+  (multiple-value-list (scene:node-position (cf:surface-scene-node surface))))
+
+;;; ---------------------------------------------------------------------------
+;;; Layout arithmetic
+;;; ---------------------------------------------------------------------------
+
+(deftest one-window-fills-the-output
+  (let ((rectangles (coppice:layout-rectangles
+                     (coppice:make-master-stack-layout) 1280 800 1)))
+    (ok (equal '((0 0 1280 800)) rectangles)
+        (format nil "one window is the whole output, got ~S" rectangles))))
+
+(deftest a-master-and-a-stack-share-the-width
+  (let ((rectangles (coppice:layout-rectangles
+                     (coppice:make-master-stack-layout :master-ratio 0.55)
+                     1000 600 3)))
+    (ok (= 3 (length rectangles)) "three windows get three rectangles")
+    (destructuring-bind ((mx my mw mh) (sx sy sw sh) (sx2 sy2 sw2 sh2)) rectangles
+      (ok (equal (list 0 0 550 600) (list mx my mw mh))
+          (format nil "the master fills the left 55% at full height, got ~S"
+                  (list mx my mw mh)))
+      (ok (equal (list 550 0 450 300) (list sx sy sw sh))
+          (format nil "the first stack window is the top right half, got ~S"
+                  (list sx sy sw sh)))
+      (ok (equal (list 550 300 450 300) (list sx2 sy2 sw2 sh2))
+          (format nil "the second stack window is the bottom right half, got ~S"
+                  (list sx2 sy2 sw2 sh2))))))
+
+(deftest a-master-count-two-makes-two-master-tiles
+  (let ((rectangles (coppice:layout-rectangles
+                     (coppice:make-master-stack-layout :master-count 2)
+                     1000 600 3)))
+    (destructuring-bind ((mx my mw mh) (mx2 my2 mw2 mh2) (sx sy sw sh)) rectangles
+      (ok (equal (list 0 0 550 300) (list mx my mw mh))
+          (format nil "the first master is the top left tile, got ~S"
+                  (list mx my mw mh)))
+      (ok (equal (list 0 300 550 300) (list mx2 my2 mw2 mh2))
+          (format nil "the second master is below it, got ~S"
+                  (list mx2 my2 mw2 mh2)))
+      (ok (equal (list 550 0 450 600) (list sx sy sw sh))
+          (format nil "the stack is one full-height window, got ~S"
+                  (list sx sy sw sh))))))
+
+(deftest a-master-count-beyond-the-windows-uses-what-there-is
+  (let ((rectangles (coppice:layout-rectangles
+                     (coppice:make-master-stack-layout :master-count 5)
+                     800 400 2)))
+    (ok (= 2 (length rectangles))
+        "two windows stay two rectangles however many masters were asked for")
+    (ok (equal '(0 0 800 200) (first rectangles))
+        "with no stack the masters split the full width, not a fifth of it")))
+
+(deftest gaps-and-margins-are-outside-the-tiles
+  (let ((rectangles (coppice:layout-rectangles
+                     (coppice:make-master-stack-layout :gap 10 :margin 20
+                                                       :master-ratio 0.5)
+                     100 100 2)))
+    (destructuring-bind ((mx my mw mh) (sx sy sw sh)) rectangles
+      (ok (equal (list 20 20 25 60) (list mx my mw mh))
+          (format nil "the master starts at the margin and ends at the gap, got ~S"
+                  (list mx my mw mh)))
+      (ok (equal (list 55 20 25 60) (list sx sy sw sh))
+          (format nil "the stack starts after the gap and ends at the margin, got ~S"
+                  (list sx sy sw sh))))))
+
+(deftest no-windows-no-rectangles
+  (ok (null (coppice:layout-rectangles (coppice:make-master-stack-layout) 800 600 0))
+      "an empty workspace has no slots"))
+
+(deftest a-layout-refuses-parameters-it-cannot-honour
+  (ok (signals (coppice:make-master-stack-layout :master-count 0))
+      "a master count of zero is a mistake, not a layout")
+  (ok (signals (coppice:make-master-stack-layout :gap -1))
+      "a negative gap is a mistake")
+  (ok (signals (coppice:make-master-stack-layout :margin -1))
+      "a negative margin is a mistake"))
+
+;;; ---------------------------------------------------------------------------
+;;; Workspaces
+;;; ---------------------------------------------------------------------------
+
+(deftest a-workspace-keeps-its-windows-in-layout-order
+  (let* ((workspace (coppice:make-workspace :name "1"))
+         (a 'a) (b 'b) (c 'c))
+    (coppice:workspace-add-window workspace a)
+    (coppice:workspace-add-window workspace b)
+    (coppice:workspace-add-window workspace c)
+    (ok (equal (list a b c) (coppice:workspace-windows workspace))
+        "windows are appended in the order they arrive")
+    (ok (eq c (coppice:workspace-focused workspace))
+        "the newest window is the focused one")
+    (coppice:workspace-add-window workspace a)
+    (ok (equal (list a b c) (coppice:workspace-windows workspace))
+        "adding a window twice does not duplicate it")))
+
+(deftest removing-the-focused-window-hands-the-focus-on
+  (let* ((workspace (coppice:make-workspace :name "1"))
+         (a 'a) (b 'b) (c 'c))
+    (dolist (window (list a b c))
+      (coppice:workspace-add-window workspace window))
+    (coppice:workspace-focus-window workspace b)
+    (coppice:workspace-remove-window workspace b)
+    (ok (eq c (coppice:workspace-focused workspace))
+        "the window after the removed one takes the focus")
+    (coppice:workspace-focus-window workspace c)
+    (coppice:workspace-remove-window workspace c)
+    (ok (eq a (coppice:workspace-focused workspace))
+        "at the end of the list the focus moves backwards")
+    (coppice:workspace-remove-window workspace a)
+    (ok (null (coppice:workspace-focused workspace))
+        "an empty workspace has no focused window")))
+
+(deftest a-window-not-in-the-workspace-cannot-be-focused
+  (let ((workspace (coppice:make-workspace :name "1")))
+    (ok (null (coppice:workspace-focus-window workspace 'stray))
+        "focusing a window the layout does not contain is refused")))
+
+(deftest removing-a-window-that-was-never-there-is-nil
+  (let ((workspace (coppice:make-workspace :name "1")))
+    (ok (null (coppice:workspace-remove-window workspace 'stray))
+        "removing an absent window reports that it was absent")))
+
+;;; ---------------------------------------------------------------------------
+;;; Placement on a compositor
+;;; ---------------------------------------------------------------------------
+
+(deftest a-new-window-joins-the-current-workspace
+  (with-coppice (compositor :width 800 :height 600)
+    (multiple-value-bind (surface node) (fake-window compositor)
+      (declare (ignore node))
+      (let ((workspace (coppice:current-workspace compositor)))
+        (ok (equal (list surface) (coppice:workspace-windows workspace))
+            "the mapped window is in workspace 1, where the session started")
+        (ok (eq surface (coppice:workspace-focused workspace))
+            "and it has the keyboard")
+        (ok (equal '(0 0) (node-position surface))
+            "a single window is placed at the output's origin")))))
+
+(deftest a-second-window-is-configured-for-its-slot
+  (with-coppice (compositor :width 1000 :height 600)
+    (fake-window compositor)
+    (multiple-value-bind (surface node toplevel) (fake-window compositor)
+      (declare (ignore node))
+      (run-idles compositor)
+      (ok (equal '(550 0) (node-position surface))
+          "the stack window is moved to the right column at once")
+      (ok (some (lambda (configure)
+                  (and (= 450 (first configure)) (= 600 (second configure))))
+                (configure-shapes toplevel))
+          (format nil "the client was asked for its slot's size, got ~S"
+                  (configure-shapes toplevel))))))
+
+(deftest closing-a-window-leaves-the-rest-tiled
+  (with-coppice (compositor :width 1000 :height 600)
+    (multiple-value-bind (first-surface) (fake-window compositor)
+      (multiple-value-bind (second-surface) (fake-window compositor)
+        (declare (ignore second-surface))
+        (setf (srv:surface-mapped-p first-surface) nil)
+        (ok (coppice:prune-workspaces compositor)
+            "the unmapped window is noticed")
+        (coppice:apply-layout compositor)
+        (let* ((workspace (coppice:current-workspace compositor))
+               (windows (coppice:workspace-windows workspace)))
+          (ok (= 1 (length windows)) "one window is left in the workspace")
+          (ok (eq (first windows) second-surface) "and it is the one still mapped")
+          (ok (equal '(0 0) (node-position second-surface))
+              "the survivor takes the full output again"))))))
+
+(deftest switching-a-workspace-hides-and-shows-its-windows
+  (with-coppice (compositor :width 800 :height 600)
+    (multiple-value-bind (surface node) (fake-window compositor)
+      (declare (ignore node))
+      (let* ((first (coppice:current-workspace compositor))
+             (second (coppice:switch-workspace "2" compositor)))
+        (ok (eq second (coppice:current-workspace compositor))
+            "workspace 2 is current after the switch")
+        (ok (null (scene:node-visible-p (cf:surface-scene-node surface)))
+            "the window of workspace 1 is hidden")
+        (ok (member surface (coppice:workspace-windows first))
+            "but it is still in workspace 1")
+        (coppice:switch-workspace "1" compositor)
+        (ok (scene:node-visible-p (cf:surface-scene-node surface))
+            "switching back shows it again")
+        (ok (eq surface (coppice:workspace-focused first))
+            "and it gets the keyboard back")))))
+
+(deftest a-workspace-can-be-chosen-by-name-or-index
+  (with-coppice (compositor :workspace-count 3)
+    (ok (eq (coppice:workspace-named "3" compositor)
+            (coppice:switch-workspace 2 compositor))
+        "index 2 is workspace 3")
+    (ok (eq (coppice:workspace-named "1" compositor)
+            (coppice:switch-workspace "1" compositor))
+        "a name switches back")
+    (ok (signals (coppice:switch-workspace "12" compositor))
+        "a workspace that does not exist is an error worth hearing about")
+    (ok (signals (coppice:switch-workspace 7 compositor))
+        "so is an index past the end")))
+
+(deftest switching-to-an-empty-workspace-clears-the-keyboard
+  (with-coppice (compositor)
+    (fake-window compositor)
+    (coppice:switch-workspace "2" compositor)
+    (ok (null (srv:seat-keyboard-focus
+               (cf:compositor-seat compositor)))
+        "an empty workspace focuses nothing")))
+
+(deftest focus-window-cycles-through-the-current-workspace
+  (with-coppice (compositor)
+    (multiple-value-bind (first-surface) (fake-window compositor)
+      (multiple-value-bind (second-surface) (fake-window compositor)
+        (ok (eq second-surface (coppice:workspace-focused
+                                (coppice:current-workspace compositor)))
+            "the newest window starts focused")
+        (ok (eq first-surface (coppice:focus-window :direction :next
+                                                    :compositor compositor))
+            "next wraps forward to the first window")
+        (ok (eq second-surface (coppice:focus-window :direction :next
+                                                     :compositor compositor))
+            "and forward again to the second")
+        (ok (eq first-surface (coppice:focus-window :direction :previous
+                                                    :compositor compositor))
+            "previous goes back")))))
+
+(deftest a-new-window-goes-to-the-workspace-that-is-showing
+  (with-coppice (compositor :workspace-count 3)
+    (coppice:switch-workspace "2" compositor)
+    (multiple-value-bind (surface) (fake-window compositor)
+      (ok (member surface (coppice:workspace-windows
+                           (coppice:workspace-named "2" compositor)))
+          "it joins workspace 2, the current one")
+      (ok (not (member surface (coppice:workspace-windows
+                                (coppice:workspace-named "1" compositor))))
+          "and not the one that started current"))))
+
+(deftest alt-with-a-digit-switches-workspaces
+  (with-coppice (compositor :workspace-count 3)
+    (cf:inject-key compositor "Alt_L" :pressed)
+    (ok (cf:handle-key compositor "2" :pressed)
+        "Alt+2 belongs to the compositor")
+    (cf:handle-key compositor "2" :released)
+    (ok (eq (coppice:workspace-named "2" compositor)
+            (coppice:current-workspace compositor))
+        "and it shows workspace 2")
+    (ok (null (cf:handle-key compositor "4" :pressed))
+        "a digit past the last workspace is not a binding")
+    (cf:inject-key compositor "Alt_L" :released)))

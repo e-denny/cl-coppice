@@ -1,33 +1,69 @@
 ;;;; SPDX-FileCopyrightText: 2026 Edgar Denny
 ;;;; SPDX-License-Identifier: GPL-3.0-or-later
 
-;;;; The package of the compositor itself, `coppice`.
-;;;;
-;;;; This file defines that package and its export list.  The export list is the
-;;;; compositor's control surface: a REPL attached to the running image calls the
-;;;; exported functions directly, so control travels as Lisp forms and needs no IPC
-;;;; message layer, command registry or wire protocol (docs/config-and-control.md).
-;;;;
-;;;; The exports are ordinary functions with lambda lists and docstrings rather than
-;;;; a command table.  That shape is what lets a caller find and inspect the surface
-;;;; with LIST-EXTERNAL-SYMBOLS, DESCRIBE and APROPOS instead of reading a protocol
-;;;; specification.
-;;;;
-;;;; Keep the exports narrow.  Each one is a promise that its calling convention
-;;;; stays stable, and this package is the whole public boundary of the compositor.
-
 (in-package #:cl-user)
 
 (defpackage #:coppice
   (:use #:cl)
+  (:local-nicknames (#:scene #:cf.scene)
+                    (#:srv #:wayland.server)
+                    (#:reactor #:wayland.reactor)
+                    (#:input #:cf.input)
+                    (#:ffi #:wayland.ffi))
   (:documentation
-   "The compositor's own package and its public interface.
+   "The compositor: outputs, workspaces, layouts and the commands that change them.
 
-The symbols exported from this package are the compositor's control surface.  A REPL
-attached to the running image calls them directly, so there is no IPC message layer:
-the running image is already addressable from outside, and a Lisp form is the message
-(docs/config-and-control.md).
+The exported functions are the control surface.  A REPL attached to the running image
+calls them directly, and the eval channel reaches the same functions from a script or
+a bar, so there is no second command protocol (docs/config-and-control.md).  Queries
+default to *COMPOSITOR*, the running session, and commands take the session as their
+last optional argument so a test can drive a session it made itself.
 
-The exports live here rather than in a separate interface package so that the boundary
-is one list in one file.  Each export commits the maintainer to keeping that symbol's
-calling convention stable."))
+COPPICE-COMPOSITOR extends CF:HEADLESS-COMPOSITOR with placement policy.
+COPPICE-OUTPUT owns a vector of WORKSPACE objects, each with a LAYOUT; a window that
+maps joins the current workspace of the focused output.")
+  (:export
+   ;; the session
+   #:*compositor*
+   #:coppice-compositor
+   #:make-coppice
+   #:run
+   #:advance
+   #:stop
+   #:main
+   ;; outputs and workspaces
+   #:coppice-output
+   #:make-coppice-output
+   #:compositor-outputs
+   #:focused-output
+   #:output-name
+   #:output-width
+   #:output-height
+   #:output-workspaces
+   #:output-current-workspace
+   #:workspace
+   #:make-workspace
+   #:workspace-name
+   #:workspace-layout
+   #:workspace-windows
+   #:workspace-focused
+   #:workspace-add-window
+   #:workspace-remove-window
+   #:workspace-focus-window
+   #:switch-workspace
+   #:apply-layout
+   #:prune-workspaces
+   ;; queries
+   #:workspaces
+   #:workspace-named
+   #:current-workspace
+   #:focus-window
+   ;; layouts
+   #:layout
+   #:master-stack
+   #:make-master-stack-layout
+   #:master-count
+   #:master-ratio
+   #:layout-gap
+   #:layout-margin
+   #:layout-rectangles))

@@ -513,7 +513,9 @@ bullets of phase 5's exit gate are met.
 ## Phase 6 — `coppice` v1 (14-20 weeks)
 
 Core
-- [ ] compositor object, backend/output/seat wiring, crash-safe shutdown, state file
+- [x] compositor object, one output per session, named workspaces, a master/stack layout,
+      and a headless session that takes real clients (D137)
+- [ ] nested and DRM sessions, backend/output/seat wiring, crash-safe shutdown, state file
 - [ ] config: safe reader (`*read-eval*` nil, dedicated package, size cap, line index),
       per-section schema with suggestions, referential checks
 - [ ] config reload: inotify watcher + SIGHUP + `(coppice:reload-config)`, diff-then-apply,

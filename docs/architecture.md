@@ -53,8 +53,7 @@ cl-wayland-project/
 ├── cl-wayland-asdf/              the :wayland-protocol ASDF component (build time)
 ├── cl-wayland-protocols/         generated metadata, one component per XML file
 ├── cl-tinywl/       tinywl.lisp  main.lisp
-├── coppice/         compositor.lisp  layouts/  workspaces.lisp  rules.lisp
-│                    config/  control/  session.lisp
+├── coppice/         package.lisp  layout.lisp  workspace.lisp  compositor.lisp  main.lisp
 ├── tests/           cl-wayland-tests.asd  runner.lisp  unit/  fuzz/  interop/
 │                    golden/  perf/  scripts/
 ├── scripts/         gate.sh  gate-protocols.lisp  wayland-info-server.sh  soak.sh
@@ -189,7 +188,7 @@ clause it failed, and the only claim left for the card to make is that it accept
 | `wayland.server` | `wl.server` | display, globals, resources, clients |
 | `cl-compositor-framework` | `cf` | framework, one sub-package per module (`cf.backend`, `cf.scene`, …) |
 | `tinywl` | — | the tutorial compositor |
-| `coppice` | — | the daily-driver compositor |
+| `coppice` | `coppice` | the daily-driver compositor: outputs, workspaces, layouts and the control surface |
 
 Generated protocol symbols (`wl-surface`, `xdg-toplevel`, `+wl-surface-error-invalid-scale+`,
 `wl-surface.attach`) live in a package named after the protocol (`WAYLAND`, `XDG-SHELL`),
@@ -376,7 +375,7 @@ any GUI framework, any JSON library or IPC framework (there is no IPC layer to f
 - Request functions: `wl-surface.attach` (client side sends, server side handles).
 - Events: keyword `:configure`, dispatched through `on-configure` generic functions.
 - Framework: `cf-surface`, `cf-output`, `cf:render-frame`.
-- Compositor policy: `coppice.layout:master`, `coppice.workspace:switch`.
+- Compositor policy: `coppice:master-count`, `coppice:switch-workspace`, `coppice:layout-rectangles`.
 - Predicates end in `-p`; `p`/`mapped-p` written out (`mapped-p`, not `mapped?`).
 
 ## 11. What is deliberately absent

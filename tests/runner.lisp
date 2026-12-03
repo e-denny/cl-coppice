@@ -49,7 +49,8 @@
     wayland.test.libinput
     wayland.test.switcher
     wayland.test.data-device
-    wayland.test.tinywl)
+    wayland.test.tinywl
+    wayland.test.coppice)
   "Test packages, in dependency order.  Each holds one file's tests.")
 
 (defun suite-result (suite style)

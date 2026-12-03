@@ -8,4 +8,8 @@ and a control surface that is just the running Lisp image."
   :version "0.0.1"
   :depends-on ("cl-compositor-framework")
   :serial t
-  :components ((:file "src/package")))
+  :components ((:file "src/package")
+               (:file "src/layout")
+               (:file "src/workspace")
+               (:file "src/compositor")
+               (:file "src/main")))
