@@ -1,35 +1,54 @@
 ;;;; SPDX-FileCopyrightText: 2026 Edgar Denny
 ;;;; SPDX-License-Identifier: GPL-3.0-or-later
+;;;;
+;;;; The package definitions for the compositor framework: one package per module,
+;;;; and CF as the face a compositor author writes against.
+;;;;
+;;;; A module is its own package with its own export list, and its docstring here is
+;;;; the module's summary.  The renderer seam comes first, then the two renderers
+;;;; behind it, then the pieces a frame is built from (dma-buf protocol, input,
+;;;; font, scene, grabs, keybindings), then the backends -- DRM, seat, VT output,
+;;;; libinput, headless, nested -- and the switcher that joins the scene and the
+;;;; focus stack.
+;;;;
+;;;; A module reaches the rest of the tree through short local nicknames (RENDER,
+;;;; SCENE, SRV, WIRE and so on) rather than by using those packages, so a form says
+;;;; which module it belongs to; CL is the only package a module uses outright.
+;;;; Each native library is loaded in one place: libpixman by the renderer seam,
+;;;; which needs it for regions, and the rest by the module that calls them.
+;;;;
+;;;; CF imports the names it re-exports from the modules, so the modules have to be
+;;;; defined first.
 
 (in-package #:cl-user)
-
-;;; The modules come first, and CF re-exports their public names: one package per
-;;; module is how docs/framework.md §1 lays the framework out, and CF is the face
-;;; a compositor author writes against.
 
 (defpackage #:cf.render
   (:use #:cl)
   (:documentation
-   "The renderer seam: what a frame is drawn *with*, as opposed to what is in it
-(docs/memory-and-rendering.md §6-§7, D69).
+   "The renderer seam: what a frame is drawn with, as opposed to what is in it
+(docs/memory-and-rendering.md §6-§7).
 
-A renderer owns whatever it takes to draw -- nothing for the reference pixman
+A renderer owns whatever it takes to draw: nothing for the reference pixman
 renderer, a device and a context for a GPU one.  A target is one drawable surface:
 a renderer behind it, a size and a stride in device pixels, and whatever that
 renderer keeps in order to write into it.
 
-Regions live here because they are the currency of *where* to draw -- frame
-damage, an item's clip, the area an opaque surface hides -- and every renderer
-consumes the same rectangles, so there is one implementation of one answer.
-libpixman is this package's dependency and its only one: the seam draws nothing.")
+Regions live here because they are the currency of where to draw: frame damage, an
+item's clip, the area an opaque surface hides.  Every renderer consumes the same
+rectangles, so there is one implementation of one answer.  libpixman, which supplies
+the region arithmetic, is this package's only native dependency.
+
+The geometry both renderers must agree about -- a buffer's display size, its
+transform, the mapping from surface to buffer coordinates -- is decided here too, so
+a difference between two frames of one scene is a renderer's own bug.")
   (:export
-   ;; renderers
+   ;; Renderers
    #:renderer
    #:renderer-name
    #:renderer-description
    #:reference-renderer
    #:*reference-renderer*
-   ;; targets
+   ;; Targets
    #:render-target
    #:target-renderer
    #:target-width
@@ -55,12 +74,12 @@ libpixman is this package's dependency and its only one: the seam draws nothing.
    #:composite-buffer
    #:composite-bitmap
    #:renderer-begin-pass
-   ;; geometry both renderers must agree about
+   ;; Geometry both renderers must agree about
    #:buffer-display-size
    #:transform-matrix
    #:surface-rect-to-buffer-rect
    #:note-buffer-damage
-   ;; client buffers, and the questions both renderers answer about them
+   ;; Client buffers, and the questions both renderers answer about them
    #:buffer-pixel-width
    #:buffer-pixel-height
    #:buffer-opaque-p
@@ -89,7 +108,7 @@ libpixman is this package's dependency and its only one: the seam draws nothing.
    #:release-buffer-caches
    #:renderer-dmabuf-p
    #:renderer-dmabuf-formats
-   ;; regions: damage, clip, opaque
+   ;; Regions: damage, clip, and the area an opaque surface hides
    #:region
    #:make-region
    #:destroy-region
@@ -160,11 +179,16 @@ libpixman is this package's dependency and its only one: the seam draws nothing.
                 #:transform-matrix
                 #:buffer-display-size)
   (:documentation
-   "The pixman renderer: the reference implementation, and by definition the
-renderer golden tests compare against (docs/memory-and-rendering.md §6-§7, D69).
+   "The pixman renderer: CPU compositing through libpixman, and the reference for
+what a frame looks like (docs/memory-and-rendering.md §6-§7).
 
 It draws into a `pixman-target' -- a pixman image over foreign memory -- from
-wl_shm buffers, which are read in place: no copy, no texture, no upload.")
+wl_shm buffers, which are read in place: no copy, no texture, no upload.
+
+This renderer settles what correct means, so a golden test of the GPU renderer
+compares its frame against one of these.  The file also holds the nearest-neighbour
+scaler the pointer uses to write an image into a cursor picture at the size that
+picture is shown at.")
   (:export
    #:make-pixman-renderer
    #:pixman-renderer
@@ -227,19 +251,25 @@ wl_shm buffers, which are read in place: no copy, no texture, no upload.")
                 #:region-rectangles
                 #:region-empty-p)
   (:documentation
-   "The GPU renderer: EGL on the render node, GLES2 (D69).
+   "The GPU renderer: EGL on the render node and GLES2, drawing the same scene pixman
+draws (docs/memory-and-rendering.md §6-§7).
 
-A GPU renderer needs a device and a context before it can be asked anything, and
-this package's first slice is exactly that: the renderer object, the device it
-opened, the context it made current, and what that context can do -- the EGL and
-GL versions, the driver's name, and the dma-buf formats and modifiers it can
-import.  It draws nothing yet: MAKE-RENDER-TARGET on a GLES2 renderer is a shape
-of the next slice, not of this one.
+The renderer object owns the device it opened and the context it made current, plus
+what that context can do: the EGL and GL versions, the driver's name, and the
+dma-buf formats and modifiers it can import.  A target is a framebuffer object over
+a texture of the renderer's own, or over a dma-buf -- a scanout buffer or a client's
+linux-dmabuf buffer -- imported as an EGLImage once and sampled every frame.
 
-The context is surfaceless (EGL_PLATFORM_SURFACELESS_MESA) rather than GBM, and
-that is a measured choice (D69): Mesa imports a linear dma-buf into a texture and
-renders into it through a framebuffer, which is the whole path a scanout buffer
-needs, so libgbm's allocator buys nothing here and costs an API and a dependency.")
+The context is surfaceless (EGL_PLATFORM_SURFACELESS_MESA) rather than GBM: Mesa
+imports a linear dma-buf into a texture and renders into it through a framebuffer,
+which is the whole path a scanout buffer needs, so libgbm's allocator buys nothing
+here and costs an API and a dependency.
+
+Shared-memory content is uploaded into a per-buffer texture cache bounded by a
+budget, so a buffer drawn again pays for no second upload and a client that
+allocates a buffer per frame cannot grow the cache without limit.  The geometry the
+two renderers must agree about -- quad positions, texture coordinates, scissor
+rectangles, byte order -- is pure and testable without a GPU.")
   (:export
    #:gles2-renderer
    #:make-gles2-renderer
@@ -260,7 +290,7 @@ needs, so libgbm's allocator buys nothing here and costs an API and a dependency
    #:make-target-from-dmabuf
    #:gles2-renderer-upload-count
    #:gles2-renderer-upload-bytes
-   ;; the per-buffer texture cache: what it costs, and the policy that bounds it
+   ;; The per-buffer texture cache: what it costs and the policy that bounds it
    #:gles2-renderer-shm-cache-pass
    #:gles2-renderer-shm-cache-budget
    #:gles2-renderer-shm-cache-bytes
@@ -274,7 +304,7 @@ needs, so libgbm's allocator buys nothing here and costs an API and a dependency
    #:+drm-format-argb8888+
    #:+drm-format-xrgb8888+
    #:+drm-format-mod-linear+
-   ;; the pure geometry a golden comparison rests on, testable without a GPU
+   ;; The pure geometry a golden comparison rests on, testable without a GPU
    #:premultiplied-components
    #:quad-positions
    #:quad-texcoords
@@ -353,15 +383,17 @@ needs, so libgbm's allocator buys nothing here and costs an API and a dependency
                 #:claim-buffer
                 #:release-buffer)
   (:documentation
-   "zwp_linux_dmabuf_v1 on the server: the global, its params state machine and the
-wl_buffer resources whose pixels are dma-bufs (D72), and the feedback objects a client
-allocates by (D134).
+   "zwp_linux_dmabuf_v1 on the server: the global, the params state machine, the
+wl_buffer resources whose pixels are dma-bufs, and the feedback objects a client uses
+to ask what this renderer can import.
 
 One rule decides everything here: a global is a promise.  ADD-DMABUF-GLOBAL offers
-nothing unless the renderer can import, and the format list a client hears is the driver's
-own rather than a table this file curates.  The XML's error codes are the validation
-checklist, and each one is a check in VALIDATE-PARAMETERS -- every one of them a condition
-that would otherwise be a read of memory this process does not own.")
+nothing unless the renderer can import, and the format list a client hears is the
+driver's own answer, not a table this file curates.  Feedback has to name a device, so
+a session that cannot name one advertises version 3 and no feedback at all.  The XML's
+error codes are the validation checklist, and each one is a check in
+VALIDATE-PARAMETERS, because each is a condition that would otherwise be a read of
+memory this process does not own.")
   (:export
    #:dmabuf
    #:buffer-params
@@ -407,14 +439,15 @@ that would otherwise be a read of memory this process does not own.")
 (defpackage #:cf.input
   (:use #:cl)
   (:documentation
-   "Keymaps, keycodes and modifier state (docs/framework.md §5).
+   "Keymaps, keycodes and modifier state, through libxkbcommon (docs/framework.md §5).
 
-Phase 3 needs a small, self-contained XKB keymap generated from a table, and the
-modifier mask each key sets.  Phase 4 adds libxkbcommon here, for real layouts and
-device-specific keymaps from libinput; the protocol and the rest of the framework
-already speak in keycodes and masks, so that change stays inside this package.")
+A client never sees a keysym: wl_keyboard carries an evdev keycode and a keymap, and
+the client translates for itself.  So this package compiles a keymap from rules,
+model, layout, variant and options and serializes it, reads each modifier's mask out
+of the compiled keymap instead of assuming one, and keeps the xkb_state a seat
+updates per key.  XKB keycodes are evdev plus 8 and are computed, never stored.")
   (:export
-   ;; the keymap
+   ;; The keymap
    #:keymap
    #:keymap-error
    #:keymap-error-detail
@@ -431,7 +464,7 @@ already speak in keycodes and masks, so that change stays inside this package.")
    #:keymap-options
    #:keymap-min-keycode
    #:keymap-max-keycode
-   ;; names and codes
+   ;; Names and codes
    #:keycode
    #:xkb-keycode
    #:key-name-for-code
@@ -439,7 +472,7 @@ already speak in keycodes and masks, so that change stays inside this package.")
    #:keysym-name
    #:keymap-syms
    #:key-repeats-p
-   ;; modifiers
+   ;; Modifiers
    #:key-modifier-mask
    #:modifier-mask
    #:keymap-modifier-mask
@@ -462,12 +495,13 @@ already speak in keycodes and masks, so that change stays inside this package.")
 (defpackage #:cf.font
   (:use #:cl)
   (:documentation
-   "A 5x7 bitmap font and its rasteriser (docs/framework.md §4, D51).
+   "A 5x7 bitmap font and its rasteriser (docs/framework.md §4).
 
-The only text the framework draws, and the smallest thing that can: 95 glyphs,
-one size, printable ASCII, no library.  A raster is premultiplied ARGB8888 with
-one font cell per SCALE x SCALE device pixels, so text is drawn bigger at scale 2
-rather than upscaled.")
+The only text the framework draws, and the smallest thing that can draw it: 95
+glyphs, one size, printable ASCII, no library.  One font cell is one layout pixel and
+a raster is made at the output's scale in premultiplied ARGB8888, so a glyph is
+SCALE x SCALE device pixels per cell and text is crisp at scale 2 by being drawn
+bigger rather than by upscaling a small picture.")
   (:export
    #:+glyph-width+
    #:+glyph-height+
@@ -487,9 +521,9 @@ rather than upscaled.")
   (:use #:cl)
   (:local-nicknames (#:render #:cf.render)
                     (#:font #:cf.font)
-                    ;; A surface's buffer as a buffer, for the damage a renderer keeps
-                    ;; a copy of (NOTE-BUFFER-DAMAGE, D81), which is stated on the
-                    ;; server's object rather than only through the imported names.
+                    ;; SRV names the server's buffer objects: the scene keeps a copy of
+                    ;; the damage a renderer reports, on the shm buffer itself
+                    ;; (NOTE-BUFFER-DAMAGE), which the imported accessors do not reach.
                     (#:srv #:wayland.server))
   (:import-from #:wayland.server
                 #:surface-current-buffer
@@ -503,11 +537,25 @@ rather than upscaled.")
                 #:surface-damage-since-frame
                 #:resource-destroyed-p)
   (:documentation
-   "The scene graph: nodes with positions, a stacking order, hit testing and
-compositing (docs/framework.md §4).  Policy stays outside; this package knows
-nothing about seats, toplevels or focus.")
+   "The scene graph: a retained node tree per output, hit testing, and the draw list
+a renderer consumes (docs/framework.md §4).
+
+The root arranges what a compositor places.  The overlay is a second root drawn above
+every window and below the cursor, never hit-tested, so a panel like the switcher can
+cover the screen without becoming part of the desktop.  Positions are in the parent's
+space, so a root child's position is output-local; a node's position plus its
+surface's attach offset is where its pixels go, which keeps window placement the
+compositor's and the attach offset the client's.
+
+The scene is retained in layout coordinates and converted to the target's device
+pixels once per frame, in SCENE-DRAW-LIST, dividing out a client's buffer scale on
+the way: a scale-2 buffer on a scale-2 output is a 1:1 copy.  The tree is retained
+rather than rebuilt per frame because rules, workspaces and overviews need a node to
+exist between frames.
+
+Policy stays outside: this package knows nothing about seats, toplevels or focus.")
   (:export
-   ;; the scene and its two ends
+   ;; The scene and its two ends
    #:scene
    #:make-scene
    #:scene-width
@@ -544,9 +592,9 @@ nothing about seats, toplevels or focus.")
    #:draw-item-height
    #:draw-item-buffer
    #:draw-item-cursor-p
-   ;; the content damage a client reported for this frame's item, in device pixels
+   ;; The content damage a client reported for this frame's item, in device pixels
    #:draw-item-damage
-   ;; nodes
+   ;; Nodes
    #:scene-node
    #:node-parent
    #:node-x
@@ -582,7 +630,7 @@ nothing about seats, toplevels or focus.")
    #:text-node-text
    #:text-node-colour
    #:text-node-raster
-   ;; the built-in cursor
+   ;; The built-in cursor
    #:+cursor-width+
    #:+cursor-height+
    #:make-cursor-image))
@@ -592,10 +640,17 @@ nothing about seats, toplevels or focus.")
   (:local-nicknames (#:scene #:cf.scene)
                     (#:srv #:wayland.server))
   (:documentation
-   "Grabs: an interaction that owns the pointer until it ends (docs/framework.md
-§5).  Move and resize are the two a window manager cannot do without; a grab knows
-about nodes and sizes, and tells the compositor about frames and configures through
-two hooks.")
+   "Grabs: an interaction that owns the pointer until it ends (docs/framework.md §5).
+
+A grab is an object, not a modal flag, and it ends exactly once.  Move, resize and
+popup are the three kinds here; move and resize are both started by a client's
+validated xdg_toplevel request.
+
+A grab knows about nodes and sizes and nothing about frames, seats or configure
+events.  It reports those through two hooks: GRAB-CHANGED when the interaction
+changed something that must be presented, and GRAB-RESIZE when the client should be
+asked for a new size.  That split is what lets the package be tested with a scene and
+no compositor at all.")
   (:export
    #:grab
    #:grab-node
@@ -649,9 +704,13 @@ two hooks.")
 (defpackage #:cf.keybindings
   (:use #:cl)
   (:documentation
-   "Compositor keybindings, consulted before the focused client (docs/framework.md
-§5).  A binding is (modifiers, key name) -> a function; a consumed key never
-reaches the client.")
+   "Compositor keybindings, consulted before the focused client (docs/framework.md §5).
+
+A binding is (modifiers, key name) -> a function, and a key a binding consumes never
+reaches the client.  Matching is exact on the modifier mask at the moment of the
+press, so a binding on Alt+Escape does not fire when Alt+Shift is held, which is what
+makes a binding table predictable; a compositor that wants a binding to accept more
+than one modifier set adds more bindings.")
   (:export
    #:keybinding
    #:keybinding-key
@@ -669,9 +728,13 @@ reaches the client.")
 (defpackage #:cf.backend.headless.png
   (:use #:cl)
   (:documentation
-   "PNG writing for readback: the smallest correct encoder (stored deflate blocks,
-one filter byte per scanline, real CRC-32 and Adler-32), because a screenshot is
-a debugging artefact and a test fixture, not a compression benchmark.")
+   "PNG writing for readback: RGBA8, real CRC-32 and Adler-32, stored deflate blocks,
+and one filter byte per scanline.
+
+The smallest correct encoder, so a screenshot needs no compression library and no
+external dependency, and any viewer and any test can read the result.  A screenshot is
+a debugging artefact and a test fixture, not a compression benchmark: if PNG size ever
+matters, a real deflate is a one-function change.")
   (:export #:write-png))
 
 (defpackage #:cf.backend.drm
@@ -681,25 +744,33 @@ a debugging artefact and a test fixture, not a compression benchmark.")
                     (#:pix #:cf.render.pixman)
                     (#:scene #:cf.scene))
   (:documentation
-   "The DRM backend, first half (docs/framework.md §2, PLAN.md phase 4).
+   "The DRM backend: a card, what is plugged into it, a mode, dumb buffers, and the
+screen (docs/framework.md §2).
 
-A card, what is plugged into it, mode choice, dumb buffers, and the screen
-(D54, D55).
+Two halves, cut where the kernel cuts them.  The first describes the card and changes
+nothing on it: enumerating resources, connectors, encoders and CRTCs, picking a mode,
+creating, mapping and exporting a dumb buffer, adding and removing a framebuffer.
+All of that works on a card another process is presenting on, because none of it
+scans anything out, which is what makes it safe to run as a probe.
 
-The first half describes a card and changes nothing on it, so it works on a card
-another session already presents on.  The second half takes the screen: master,
-SETCRTC, page flips and the events they retire with, wrapped as a DRM-SCANOUT that
-saves the CRTC's state when it opens and puts it back when it closes.  A card
-somebody is presenting on answers EBUSY to master, and that is the answer the
-project keeps rather than works around.")
+The second half takes the screen: master, SETCRTC, page flips, atomic commits and
+planes, and the events a flip is retired with, wrapped as a DRM-SCANOUT that saves the
+CRTC's state when it opens and puts it back when it closes.  A card somebody else is
+presenting on answers EBUSY to master, and that is the answer to respect rather than to
+work around: taking the display is the caller's decision, and the caller has to keep
+the state needed to give it back.
+
+Each kernel call is a generic function in a small protocol, so a test can stand a
+recording device in place of a card and see the arguments and the teardown order a real
+card would have been given.")
   (:export
-   ;; conditions
+   ;; Conditions
    #:drm-error
    #:drm-error-operation
    #:drm-error-errno
    #:drm-error-path
    #:drm-error-not-master-p
-   ;; the device
+   ;; The device
    #:drm-device
    #:open-drm-device
    #:open-drm-device-from-fd
@@ -726,7 +797,7 @@ project keeps rather than works around.")
    #:drm-device-flips
    #:drm-device-paths
    #:drm-driver-at
-   ;; what the card says about itself
+   ;; What the card says about itself
    #:drm-inventory
    #:drm-inventory-driver-name
    #:drm-inventory-driver-version
@@ -797,7 +868,7 @@ project keeps rather than works around.")
    #:drm-crtc-height
    #:drm-crtc-mode-valid-p
    #:drm-crtc-mode
-   ;; dumb buffers
+   ;; Dumb buffers
    #:dumb-buffer
    #:dumb-buffer-device
    #:dumb-buffer-width
@@ -846,8 +917,7 @@ project keeps rather than works around.")
    #:+dumb-buffer-bits-per-pixel+
    #:+dumb-buffer-depth+
    #:+mode-type-preferred+
-   ;; the kernel's own view
-   ;; the screen
+   ;; The screen
    #:drm-take-master
    #:drm-drop-master
    #:drm-refresh-master
@@ -891,7 +961,7 @@ project keeps rather than works around.")
    #:drm-scanout-next-buffer
    #:drm-scanout-present
    #:drm-scanout-present-next
-   ;; atomic KMS: properties, planes, and the pointer on a plane (D83)
+   ;; Atomic KMS: properties, planes, and the pointer on a plane
    #:drm-device-atomic-p
    #:drm-atomic-available-p
    #:drm-forget-properties
@@ -994,7 +1064,7 @@ project keeps rather than works around.")
    #:drm-scanout-hide-cursor
    #:drm-scanout-target
    #:drm-scanout-render
-   ;; the kernel-call protocol
+   ;; The kernel-call protocol
    #:drm-program-crtc
    #:drm-queue-page-flip
    #:drm-query-master
@@ -1007,16 +1077,17 @@ project keeps rather than works around.")
    #:drm-allocate-framebuffer
    #:drm-release-framebuffer
    #:drm-release-dumb
-   ;; events and modes as the kernel spells them
+   ;; Events and modes as the kernel spells them
    #:parse-drm-events
    #:drm-event-type
    #:write-mode-info
-   ;; the CFFI struct SETCRTC is given a mode in; callers allocate one of these
+   ;; The CFFI struct SETCRTC is given a mode in; callers allocate one of these
    #:drm-mode-info
    #:read-mode-info
    #:+event-vblank+
    #:+event-flip-complete+
    #:+page-flip-event+
+   ;; The kernel's own view of the card, through sysfs
    #:drm-sysfs-cards
    #:drm-sysfs-state
    #:drm-sysfs-driver-name))
@@ -1025,21 +1096,27 @@ project keeps rather than works around.")
   (:use #:cl)
   (:local-nicknames (#:ffi #:wayland.ffi))
   (:documentation
-   "The seat, through libseat (docs/framework.md §2, PLAN.md phase 4, D56).
+   "The seat, through libseat (docs/framework.md §2).
 
-A seat is an availability subscription, not a file: logind (or seatd) calls
-enable_seat and disable_seat, every device it handed out may be revoked when the
-VT goes away, and a disable has to be acknowledged.  SESSION is that state
-machine; the eight generics at the bottom of the module are the calls that need a
-real seat, so a test can stand a recording session in their place.")
+A seat is an availability subscription, not a file.  logind or seatd calls enable_seat
+and disable_seat, every device fd it handed out may be revoked when the VT goes away,
+and a disable has to be acknowledged.  SESSION is that state machine.
+
+The order is: close our devices, acknowledge the disable, then call the compositor's
+hooks, so the compositor's state and the kernel's agree at every point in between.
+The fd belongs to the connection rather than to a device, and dispatching on it is what
+runs the callbacks, which is why OPEN-SESSION dispatches once before it returns.
+
+The eight generics at the bottom of the module are the calls that need a real seat, so
+a test can stand a recording session in their place.")
   (:export
-   ;; conditions
+   ;; Conditions
    #:session-error
    #:session-error-operation
    #:session-error-errno
    #:session-error-path
    #:session-not-enabled
-   ;; the session
+   ;; The session
    #:session
    #:session-id
    #:session-name
@@ -1061,7 +1138,7 @@ real seat, so a test can stand a recording session in their place.")
    #:session-callback-errors
    #:session-on-enabled
    #:session-on-disabled
-   ;; what a compositor does with it
+   ;; What a compositor does with it
    #:open-session
    #:add-session-enable-hook
    #:add-session-disable-hook
@@ -1073,10 +1150,10 @@ real seat, so a test can stand a recording session in their place.")
    #:close-session-device
    #:close-all-session-devices
    #:switch-session-to
-   ;; the state machine, for tests and for a fake seat
+   ;; The state machine, for tests and for a fake seat
    #:note-seat-enabled
    #:note-seat-disabled
-   ;; the eight calls
+   ;; The eight calls that need a real seat
    #:%open-seat
    #:%close-seat
    #:%acknowledge-disable
@@ -1094,13 +1171,19 @@ real seat, so a test can stand a recording session in their place.")
                     (#:reactor #:wayland.reactor)
                     (#:srv #:wayland.server))
   (:documentation
-   "Devices into events, events into the seat (docs/framework.md §2, D56).
+   "Devices into events, events into the seat (docs/framework.md §2).
 
-libinput's heuristics, a descriptor that has to be dispatched, and the
-translation from what a device reports (evdev codes, deltas, scroll values) to what
-the seat wants (keysym names, output coordinates, named buttons).  The pure half
--- classification, pointer accumulation, clamping, key naming -- is what the unit
-tests drive; the context and the event pointers are the C half.")
+libinput owns the heuristics and hands back one flat stream of events.  This package
+translates them into what the seat wants -- keysym names, output coordinates, named
+buttons -- and keeps the state that translation needs: where the pointer is and which
+devices are open.  libinput calls back for a descriptor, which is where cf.session
+plugs in, and it signals readiness on a pollable fd that has to be dispatched before
+any event can be read.
+
+The pure half -- classification, pointer accumulation, clamping, key naming -- is what
+the unit tests drive; the context and the event pointers are the C half.  The legacy
+LIBINPUT_EVENT_POINTER_AXIS is left undecoded because every scroll also arrives as a
+SCROLL_* event, so reading both would scroll twice as fast as the finger moved.")
   (:export
    #:input-error
    #:input-error-operation
@@ -1207,7 +1290,17 @@ tests drive; the context and the event pointers are the C half.")
                 #:target-octets-copy)
   (:documentation
    "The headless backend: an in-memory target of a configured size, an idle-driven
-frame clock, and `read-pixels' for golden tests (docs/memory-and-rendering.md §8.1).")
+frame clock, and the readback a golden test needs
+(docs/memory-and-rendering.md §8.1).
+
+CF-COMPOSITOR is a whole compositor, not just an output: it owns the display, the
+globals, the scene, the seat and the frame loop.  A commit marks it dirty and one
+render happens at the end of that reactor cycle, which is the presented moment for
+frame callbacks.  A real output clock would replace the idle without changing the
+renderer or the surfaces.
+
+FRAME-PIXEL and FRAME-OCTETS read the target back and WRITE-FRAME-PNG writes it out;
+the INJECT-* calls stand in for an input device.")
   (:export
    #:headless-compositor
    #:make-headless-compositor
@@ -1307,19 +1400,23 @@ frame clock, and `read-pixels' for golden tests (docs/memory-and-rendering.md §
                     (#:srv #:wayland.server)
                     (#:scene #:cf.scene))
   (:documentation
-   "The card a seat hands out -- the VT backend (docs/framework.md §2, 4d-3).
+   "The card a seat hands out: a DRM output that lives through a VT switch
+(docs/framework.md §2).
 
 On a VT the compositor never opens /dev/dri itself: libseat opens the card on its
-behalf, hands over a descriptor, and revokes it when the VT goes away (D56's
-TakeDevice route).  VT-OUTPUT is the thing that survives that: it remembers which
-card, connector and mode it programmed, opens the descriptor through the session,
-takes the screen with DRM-OPEN-SCANOUT, and gives both back on a disable -- so a
-compositor's whole VT story is registering this object and doing nothing else.
+behalf, hands over a descriptor, and revokes it when the VT goes away.  VT-OUTPUT is
+the thing that survives that.  It remembers which card, connector and mode it
+programmed, opens the descriptor through the session, takes the screen with
+DRM-OPEN-SCANOUT, and gives both back on a disable, so a compositor's whole VT story
+is registering this object.
 
-It does not own the reactor and does not draw: the frame loop and the renderer are
-the compositor's (D58's DRM-SCANOUT-RENDER is what draws into the buffer).")
+It does not own the reactor and does not draw: the frame loop and the renderer are the
+compositor's, and DRM-SCANOUT-RENDER is what draws into the buffer.  It presents one
+frame at a time, remembers what each buffer may still be trusted to hold, answers a
+hotplug or a resume as a question a compositor asks, and can log a line per frame to
+the console.")
   (:export
-   ;; the output
+   ;; The output
    #:vt-output
    #:open-vt-output
    #:close-vt-output
@@ -1371,15 +1468,15 @@ the compositor's (D58's DRM-SCANOUT-RENDER is what draws into the buffer).")
    #:vt-output-present-frame
    #:vt-output-seat-closed-count
    #:vt-output-present
-   ;; hotplug, as a question rather than an event (D62)
+   ;; Hotplug, as a question rather than an event
    #:pump-vt-hotplug
    #:blank-vt-output
-   ;; resume, noticed from the two clocks (D63)
+   ;; Resume, noticed from the two clocks
    #:pump-vt-resume
    #:resume-gap
    #:vt-output-resume-count
    #:vt-output-sleep-gap
-   ;; drawing, one frame at a time
+   ;; Drawing, one frame at a time
    #:vt-output-frame-target
    #:make-vt-frame-hooks
    #:install-vt-frame-hooks
@@ -1387,16 +1484,16 @@ the compositor's (D58's DRM-SCANOUT-RENDER is what draws into the buffer).")
    #:+vt-repair-copy-ceiling+
    #:render-vt-output
    #:present-vt-output
-   ;; what each buffer may still be trusted to hold (D61, D133)
+   ;; What each buffer may still be trusted to hold
    #:vt-buffer-repaint-region
    #:record-vt-frame-damage
    #:forget-vt-frame-history
    #:vt-output-frame-sequence
    #:vt-output-current-frame
-   ;; one line per frame, for a flicker read from the console (TINYWL_FRAME_LOG)
+   ;; One line per frame, for a flicker read from the console (TINYWL_FRAME_LOG)
    #:vt-output-frame-log
    #:format-vt-frame-line
-   ;; the seam a test replaces: a descriptor into a card
+   ;; The seam a test replaces: a descriptor into a card
    #:open-vt-device))
 
 (defpackage #:cf.backend.nested
@@ -1410,16 +1507,27 @@ the compositor's (D58's DRM-SCANOUT-RENDER is what draws into the buffer).")
                     (#:reactor #:wayland.reactor)
                     (#:ffi #:wayland.ffi))
   (:documentation
-   "The nested backend: our compositor inside another compositor
-(docs/framework.md §2, docs/roadmap.md phase 3).
+   "The nested backend: this compositor running as a client of another compositor
+(docs/framework.md §2).
 
 The nested output is a parent wl_surface with shm buffers; the nested input devices
 are the parent's wl_pointer and wl_keyboard; the parent's frame callback is our frame
-clock.  Nothing here renders: the inner compositor draws into a mapping this package
-owns, and the presentation step is attach + damage + commit.")
+clock.
+
+Nothing new is rendered here: a nested session is a headless compositor whose frame
+destination is a wl_shm buffer in the parent, so the inner compositor draws into a
+mapping this package owns and the presentation step is attach, damage and commit.  Each
+buffer remembers the frame its pixels were brought up to date with and the damage it
+owes, because a buffer that comes back after two frames cannot be repaired from the
+last frame's comparison alone.
+
+Input crosses the other way: a parent pointer or key event becomes an injection in this
+compositor's coordinates and key names.  Modifier state is recomputed from this
+compositor's own key table rather than copied from the parent's masks, because those
+masks belong to the parent's keymap and this compositor's clients are sent its own.")
   (:export
    #:nested-backend
-   ;; the card a seat hands out
+   ;; The card a seat hands out
    #:vt-output
    #:open-vt-output
    #:close-vt-output
@@ -1466,12 +1574,19 @@ owns, and the presentation step is attach + damage + commit.")
                     (#:srv #:wayland.server))
   (:documentation
    "A visible Alt+Tab switcher: an overlay listing the focus stack, one row
-highlighted, driven by keys held down (docs/framework.md §5, D51).
+highlighted, driven by keys held down (docs/framework.md §5).
 
-The switcher is a *view* of the focus stack and a *decision made at the end*: it
-touches neither the stack nor the stacking order while it is open, and then makes
-one call -- focus and raise the row it was showing.  It owns no policy beyond
-that, so a compositor chooses it by binding START-SWITCHER.")
+The switcher is a view of the focus stack and a decision made at the end.  It touches
+neither the stack nor the stacking order while it is open, and then makes one call --
+focus and raise the row it was showing -- which is what FOCUS-STACK-CYCLE does, so the
+visible and the invisible cycles agree.  It lives in the scene's overlay root, above
+every window and below the cursor, never hit-tested, so no window policy has to learn
+about it.
+
+Each row is a snapshot of the window taken once when the overlay opens, because a live
+thumbnail would depend on what the client happens to repaint and would not survive the
+client going away mid-choice.  A compositor chooses the switcher by binding
+START-SWITCHER; ADVANCE-SWITCHER lets its own policy move the selection.")
   (:export
    #:switcher
    #:start-switcher
@@ -1655,15 +1770,16 @@ that, so a compositor chooses it by binding START-SWITCHER.")
                 #:make-vt-frame-hooks
                 #:install-vt-frame-hooks)
   (:documentation
-   "The compositor framework: everything wlroots provides, in Lisp.
+   "The compositor framework: the package a compositor author writes against.
 
-Phase 2a is the first slice with code in it: `CF.RENDER.PIXMAN` is the reference
-renderer (docs/memory-and-rendering.md §7) and `CF.BACKEND.HEADLESS` is the
-output path that needs no privileges, no display and no hardware
-(docs/memory-and-rendering.md §8.1).  The other modules named in
-docs/framework.md §1 follow.")
+It re-exports the names a compositor needs from the modules: the headless compositor
+with its frame clock and readback, the renderer seam with its renderers, targets,
+regions and drawing calls, the font and the switcher, input control, the VT output and
+the nested backend.  Everything else is reached through the module package that owns
+it, and the CL-COMPOSITOR-FRAMEWORK nickname matches the name of the system that
+defines it.")
   (:export
-   ;; the headless compositor
+   ;; The headless compositor
    #:headless-compositor
    #:make-headless-compositor
    #:request-frame
@@ -1742,7 +1858,7 @@ docs/framework.md §1 follow.")
    #:compositor-frame-count
    #:write-png
    #:write-frame-png
-   ;; the font and the switcher (D51)
+   ;; The font and the switcher
    #:rasterize-text
    #:text-width
    #:text-height
@@ -1757,8 +1873,8 @@ docs/framework.md §1 follow.")
    #:switcher-entries
    #:switcher-index
    #:switcher-selected
-   ;; the nested backend
-   ;; the card a seat hands out
+   ;; The nested backend
+   ;; The card a seat hands out
    #:vt-output
    #:open-vt-output
    #:close-vt-output
@@ -1782,7 +1898,7 @@ docs/framework.md §1 follow.")
    #:nested-parent-keymap-size
    #:nested-closing-p
    #:nested-mapped-p
-   ;; the renderer
+   ;; The renderer
    #:make-target
    #:make-target-over-pointer
    #:make-region
@@ -1796,6 +1912,6 @@ docs/framework.md §1 follow.")
    #:composite-buffer
    #:composite-bitmap
    #:pixman-format-for-shm
-   ;; protocol subclasses
+   ;; Protocol subclasses
    #:cf-surface
    #:cf-compositor))

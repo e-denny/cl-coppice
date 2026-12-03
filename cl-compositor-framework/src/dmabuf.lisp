@@ -1,52 +1,37 @@
 ;;;; SPDX-FileCopyrightText: 2026 Edgar Denny
 ;;;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;;;
-;;;; zwp_linux_dmabuf_v1: a client's pixels without a copy (D72).
+;;;; zwp_linux_dmabuf_v1 on the server: a client's pixels without a copy.
 ;;;;
 ;;;; This is the protocol half of the dma-buf path.  The renderer half is
-;;;; cf.render.gles2's import: an EGLImage over the client's plane, made once and
-;;;; sampled every frame.  Between them sits one rule, and it is the rule the whole
-;;;; slice exists for: **a global is a promise**.  zwp_linux_dmabuf_v1 is advertised
-;;;; only when the renderer can import, and the format and modifier list a client
-;;;; hears is the driver's own answer -- eglQueryDmaBufFormatsEXT and
-;;;; eglQueryDmaBufModifiersEXT -- so "we said we could import it" and "we can import
-;;;; it" cannot drift apart.
+;;;; CF.RENDER.GLES2's import: an EGLImage over the client's plane, made once and
+;;;; sampled every frame.  One rule holds the two halves together: a global is a
+;;;; promise.  zwp_linux_dmabuf_v1 is advertised only when the renderer can import,
+;;;; and the format and modifier list a client hears is the driver's own answer --
+;;;; eglQueryDmaBufFormatsEXT and eglQueryDmaBufModifiersEXT -- so what this file
+;;;; says and what the renderer can do cannot drift apart.
 ;;;;
-;;;; What is offered:
-;;;;
-;;;;   version 5   feedback objects (v4): one format table in a descriptor, the
-;;;;               sampling device, and preference tranches; plus v5's requirement that
-;;;;               every plane of a buffer name the same modifier, which VALIDATE-
-;;;;               PARAMETERS already checked.  A client below 4 still hears the two
-;;;;               deprecated events, because at 3 they are the only way to hear the list.
-;;;;   single-plane, 32-bit RGB formats only.  A YUV or multi-plane buffer needs a
-;;;;               conversion shader, and offering a format we cannot draw would be
-;;;;               the same lie one level down (D72).
+;;;; The file carries three pieces of state.  The global holds the renderer and the
+;;;; format lists, computed once when the global is registered because they are a
+;;;; property of the device, not of a frame.  A feedback object carries one format
+;;;; table, the sampling device and the preference tranches to a client of version 4
+;;;; or later; a client below that hears the deprecated format and modifier events
+;;;; instead.  A params object collects one buffer's planes, checks them, and hands
+;;;; them to the renderer to import.  Only single-plane, 32-bit RGB formats are
+;;;; offered, because a YUV or multi-plane buffer needs a conversion shader.
 ;;;;
 ;;;; The version is chosen per session, not per interface: feedback has to name a
 ;;;; device (`main_device', and a target device per tranche), so a session that cannot
-;;;; name one -- a surfaceless renderer with no card behind it -- advertises 3, which
-;;;; promises nothing it does not have.  A session with a card names the render node's
-;;;; dev_t for sampling and the card's for the scanout tranche (D134).
+;;;; name one -- a surfaceless renderer with no card behind it -- advertises version 3,
+;;;; which promises nothing it does not have.  A session with a card names the render
+;;;; node's dev_t for sampling and the card's for the scanout tranche.
 ;;;;
-;;;; What is not:
-;;;;
-;;;;   the sampling-device request and the sampling tranche flag (v6).  At 5 there is
-;;;;   exactly one sampling device, named by `main_device', so a client cannot choose
-;;;;   one and does not need to.
-;;;;
-;;;; The XML's error codes are the validation checklist (D72).  Every one of them is
-;;;; a check below, because each is a condition a client -- accidental or hostile --
-;;;; can otherwise turn into a read of memory it does not own:
-;;;;
-;;;;   already_used        a params object creates one buffer, ever
-;;;;   plane_idx           an index outside 0..3 is not a plane
-;;;;   plane_set           each index may be set once
-;;;;   incomplete          the format's planes must be exactly the ones added
-;;;;   invalid_format      a format we did not advertise
-;;;;   invalid_dimensions  width and height in 1..16384
-;;;;   out_of_bounds       offset + stride * (height - 1) + width * 4 <= the dma-buf
-;;;;   invalid_wl_buffer   create_immed's failure answer
+;;;; Every error code the XML names is a check in VALIDATE-PARAMETERS or
+;;;; ZWP-LINUX-BUFFER-PARAMS-V1.ADD, because each one is a condition a client --
+;;;; accidental or hostile -- could otherwise turn into a read of memory it does not
+;;;; own: already_used, plane_idx, plane_set, incomplete, invalid_format,
+;;;; invalid_dimensions, out_of_bounds, and invalid_wl_buffer as create_immed's
+;;;; failure answer.
 
 (in-package #:cf.dmabuf)
 
@@ -55,49 +40,52 @@
 ;;; ---------------------------------------------------------------------------
 
 (defparameter +dmabuf-version+ 5
-  "The zwp_linux_dmabuf_v1 version this compositor advertises when it can name a device.
+  "The zwp_linux_dmabuf_v1 version advertised when the session can name a device.
 
-5 is `feedback objects with an fd-bearing format table' and the modifier rule of its
-`add' request.  It is not 6: v6 removes `main_device', adds the sampling tranche flag and
-`set_sampling_device', and this compositor has exactly one device to sample on -- there is
-nothing for a client to choose, so there is nothing to promise (D134).")
+Version 4 adds feedback objects with an fd-bearing format table, and version 5 requires
+every plane of a buffer to name the same modifier, which VALIDATE-PARAMETERS checks.
+Version 6 removes `main_device' and adds the sampling tranche flag and
+`set_sampling_device'; this compositor has exactly one device to sample on, so a client
+has nothing to choose and there is nothing to promise.")
 
 (defparameter +dmabuf-legacy-version+ 3
   "The version advertised when no device can be named.
 
-3 is `format and modifier events' and nothing after it: feedback needs a dev_t, and a
-surfaceless session has no device to put in `main_device'.  A client that binds 3 never
-asks for feedback, so no version of this protocol is advertised that the session cannot
-keep (D72's first rule, applied to the device).")
+Version 3 is the `format' and `modifier' events and nothing after them: feedback needs a
+dev_t, and a surfaceless session has no device to put in `main_device'.  A client that
+binds 3 never asks for feedback, so no version of this protocol is advertised that the
+session cannot keep -- the `a global is a promise' rule, applied to the device.")
 
 (defparameter +dmabuf-format-table-entry-size+ 16
-  "A format_table record: u32 fourcc, four unused octets, u64 modifier.")
+  "A format_table record: u32 fourcc, four unused octets, u64 modifier.
+
+The four padding octets are what put the modifier at offset 8 of the record.")
 
 (defparameter +dmabuf-dev-t-size+ 8
-  "sizeof(dev_t) on Linux/glibc: what a `device' argument's array has to be.")
+  "sizeof(dev_t) on Linux/glibc: the length of the array a `device' argument carries.")
 
 (defparameter +dmabuf-tranche-flag-scanout+ 1
-  "ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT: a buffer in this tranche may go
-straight to a plane.")
+  "ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT: a buffer in this tranche may be
+scanned straight to a plane.")
 
 (defparameter +dmabuf-max-dimension+ 16384
-  "Largest buffer side, the same limit wl_shm has.  Four of these exceed 4K.")
+  "Largest buffer side: 16384 pixels, the same limit wl_shm uses.")
 
 (defparameter +dmabuf-max-planes+ 4
-  "How many plane indices the protocol numbers: 0..3.
+  "How many plane indices the protocol numbers: 0 through 3.
 
-No supported format has more than one plane, but a client may still send an index up
-to 3 before it says which format it means, and PLANE_IDX is the answer to anything
-larger -- not a crash on an array reference.")
+No supported format has more than one plane, but a client may send any index up to 3
+before it says which format it means.  PLANE_IDX is the answer to anything larger, so an
+out-of-range index is a protocol error rather than a crash on an array reference.")
 
 (defparameter +drm-format-mod-invalid+ #x00FFFFFFFFFFFFFF
-  "DRM_FORMAT_MOD_INVALID: the client's way of saying `the layout is implicit'.")
+  "DRM_FORMAT_MOD_INVALID: the client's way of saying that the layout is implicit.")
 
 (defparameter *format-table*
   ;; (FOURCC NAME . OPAQUE-P), for the single-plane 32-bit formats a texture program
-  ;; can sample.  EGL defines the texture's RGBA components from the fourcc, so all
-  ;; eight are the same shader; OPAQUE-P only says whether the fourth byte means
-  ;; anything, which decides blending (D48, D72).
+  ;; can sample.  EGL derives the texture's RGBA components from the fourcc, so all
+  ;; eight formats share one shader; OPAQUE-P only says whether the fourth byte means
+  ;; anything, which decides blending.
   (list (cons #x34325241 (cons "AR24" nil))    ; DRM_FORMAT_ARGB8888
         (cons #x34325258 (cons "XR24" t))      ; DRM_FORMAT_XRGB8888
         (cons #x34324241 (cons "AB24" nil))    ; DRM_FORMAT_ABGR8888
@@ -108,15 +96,19 @@ larger -- not a crash on an array reference.")
         (cons #x34325842 (cons "BX24" t)))     ; DRM_FORMAT_BGRX8888
   "Every format this module will advertise, if the driver can import it.
 
-The list is a *filter*, not the advertisement: the advertisement is the intersection of
-this and the driver's own list, because the format codes alone say what we can draw
-and the driver alone says what it can import (D72).")
+The list is a filter, not the advertisement: the advertisement is the intersection of
+this list and the driver's own, because the format codes alone say what this stack can
+draw and the driver alone says what it can import.  Each entry is (FOURCC NAME
+. OPAQUE-P).")
 
 (defun format-entry (fourcc)
   (assoc fourcc *format-table*))
 
 (defun format-name (fourcc)
-  "The four characters a DRM format code is spelled with."
+  "Return the printed name of the DRM format code FOURCC.
+
+For a code in *FORMAT-TABLE* that is the four characters the code is spelled with, such
+as AR24; any other code is printed as hexadecimal."
   (let ((entry (format-entry fourcc)))
     (if entry
         (cadr entry)
@@ -127,11 +119,14 @@ and the driver alone says what it can import (D72).")
     (and entry (cddr entry) t)))
 
 (defun supported-formats (renderer)
-  "The (FOURCC . MODIFIERS) pairs to advertise: the driver's list, filtered.
+  "Return the (FOURCC . MODIFIERS) pairs to advertise: the driver's list, filtered.
 
-A pair whose MODIFIERS is empty is still a format the driver knows; it is offered with
-DRM_FORMAT_MOD_INVALID (the implicit layout) rather than dropped, which is the
-difference between `never heard of it' and `can import it, whatever the tiling'."
+RENDERER supplies the driver's list through RENDERER-DMABUF-FORMATS.  A format that
+*FORMAT-TABLE* does not know is dropped, because this stack cannot draw it.  A pair whose
+MODIFIERS list is empty is still a format the driver can import; it is offered with
+DRM_FORMAT_MOD_INVALID, the implicit layout, rather than dropped -- the difference
+between `never heard of it' and `can import it, whatever the tiling'.  Returns the pairs
+in the driver's order, and every modifier list in the answer is non-empty."
   (let ((answer '()))
     (dolist (entry (render:renderer-dmabuf-formats renderer) (nreverse answer))
       (let ((fourcc (car entry))
@@ -160,17 +155,20 @@ The lists are computed once, when the global is registered, for the same reason 
 renderer's capability list is: they are a property of the device and the driver, not of
 a frame.
 
-FORMATS is every (FOURCC . MODIFIERS) pair a client may hand back -- the union of the
-scanout tranche's list and the renderer's wider one -- because `invalid_format' means
-`not advertised anywhere', not `not preferred'.
+RENDERER is the renderer whose import the global promises.  FORMATS is every
+(FOURCC . MODIFIERS) pair a client may hand back -- the union of the scanout tranche's
+list and the renderer's wider one -- because `invalid_format' means `not advertised
+anywhere', not `not preferred'.  SCANOUT-FORMATS is the narrower list the primary plane
+will scan, and it is the one a version 3 client hears in the deprecated events, because
+a client picks from what it is told.  It falls back to FORMATS when the plane honours
+none of it, and TRANCHES then carries no scanout flag.
 
-SCANOUT-FORMATS is the narrower list the plane will scan, and it is the one a v3 client
-hears in the deprecated events (D118: the client picks from what it is told).
-
-TABLE is the ordered pair list a feedback object's format_table carries, TABLE-OCTETS
-the same in the table's own 16-octet records, and TRANCHES the ordered preference groups
-of (:device :flags :indices) -- indices into TABLE, which is why the two are computed
-together."))
+TABLE is the ordered (FOURCC . MODIFIER) pair list a feedback object's format_table
+carries, TABLE-OCTETS the same in the table's own 16-octet records, and TRANCHES the
+ordered preference groups of (:DEVICE :FLAGS :INDICES).  The indices point into TABLE,
+which is why the two are computed together.  MAIN-DEVICE is the dev_t of the sampling
+device and SCANOUT-DEVICE the dev_t of the card whose plane scans; both are NIL in a
+session that can name no device."))
 
 (defclass feedback (srv:resource)
   ((owner :initform nil :accessor feedback-owner)
@@ -179,39 +177,43 @@ together."))
   (:documentation
    "zwp_linux_dmabuf_feedback_v1: the parameters a client allocates by.
 
-The surface is recorded, never used: the protocol says a feedback object for a surface
-becomes inert when the surface dies, and an object that reads nothing cannot outlive
-something it reads.  One table serves every surface in this stack -- there is one plane
-per output and one device behind it -- and D134 records why that is the honest answer
-rather than a shortcut."))
+OWNER is the global the object answers from, SURFACE the wl_surface it was requested for
+(or NIL for the default feedback), and SENT the number of answers sent, which is one for
+the life of the object.
+
+The surface is recorded, never used: the protocol makes a feedback object for a surface
+inert when the surface dies, and an object that reads nothing cannot outlive something it
+reads.  One table serves every surface in this stack, because there is one plane per
+output and one device behind it."))
 
 (defclass buffer-params (srv:resource)
   ((owner :initform nil :accessor buffer-params-owner)
-   ;; (PLANE-INDEX . DMABUF-PLANE), in the order they arrived.  A list, not a
-   ;; vector, because the interesting operation is `is this index already set', and
-   ;; a list of at most four answers it without a bounds question.
+   ;; (PLANE-INDEX . DMABUF-PLANE), in arrival order.  A list, not a vector,
+   ;; because the interesting question is whether an index is already set, and a
+   ;; list of at most four answers it without a bounds check.
    (planes :initform nil :accessor buffer-params-planes)
    (used-p :initform nil :accessor buffer-params-used-p))
   (:documentation
-   "zwp_linux_buffer_params_v1: planes collected for one wl_buffer, used at most once.
+   "zwp_linux_buffer_params_v1: the planes of one wl_buffer, used at most once.
 
-USED-P is set by the first create or create_immed, whatever its outcome: the protocol
-says a params object can create one buffer in its lifetime, and `destroy' is the only
-thing legal afterwards."))
+OWNER is the global the params were created from.  PLANES is an association list of
+(PLANE-INDEX . DMABUF-PLANE) in the order the planes arrived.  USED-P is set by the first
+create or create_immed, whatever its outcome: the protocol says a params object can
+create one buffer in its lifetime, and `destroy' is the only request legal afterwards."))
 
 (defparameter +drm-format-mod-vendor-amd+ #x02
-  "The vendor byte AMD's modifiers carry in bits 63:56 (drm_fourcc.h).")
+  "The value of the vendor byte AMD's modifiers carry in bits 63:56 (drm_fourcc.h).")
 
 (defun dmabuf-modifier-planes (modifier)
-  "How many planes the layout MODIFIER describes, as far as this project can tell.
+  "Return how many planes the layout MODIFIER describes, as far as this project can tell.
 
-DRM_FORMAT_MOD_LINEAR and DRM_FORMAT_MOD_INVALID describe one plane.  An AMD modifier says
-so itself, in its own bits: DCC needs a second, displayable surface and DCC_RETILE a third,
-pipe-aligned one (drm_fourcc.h's AMD_FMT_MOD block, measured on card1's Vulkan client --
-its DCC-RETILED XRGB8888 buffer is three planes and AddFB2 refused it while this path named
-only the first, D120).
+DRM_FORMAT_MOD_LINEAR and DRM_FORMAT_MOD_INVALID describe one plane.  An AMD modifier
+says so itself, in its own bits: DCC needs a second, displayable surface and DCC_RETILE a
+third, pipe-aligned one (drm_fourcc.h's AMD_FMT_MOD block, measured on card1's Vulkan
+client -- its DCC-RETILED XRGB8888 buffer is three planes, and AddFB2 refused it while
+this path named only the first).
 
-Any other vendor's modifier is taken to describe one plane.  That is the answer that
+A modifier from any other vendor is taken to describe one plane.  That is the answer that
 changes nothing: a card that disagrees refuses the framebuffer, and the frame composites
 with the card's own words in the log."
   (if (/= +drm-format-mod-vendor-amd+ (ldb (byte 8 56) modifier))
@@ -221,32 +223,35 @@ with the card's own words in the log."
             (t 1))))
 
 (defun scannable-formats (importable scanout)
-  "The (FOURCC . MODIFIERS) pairs the primary plane will scan, or IMPORTABLE when nothing
-described a plane.
+  "Return the (FOURCC . MODIFIERS) pairs the primary plane will scan, and whether the
+plane honoured the renderer's list.
 
-IMPORTABLE is SUPPORTED-FORMATS' answer (the renderer's list, filtered).  SCANOUT is the
+IMPORTABLE is SUPPORTED-FORMATS's answer: the renderer's list, filtered.  SCANOUT is the
 screen's primary plane in the same shape, or NIL when nothing described a plane -- the
 nested and headless backends, where no buffer is ever scanned and the renderer's list is
 the only true one.
 
-With a plane, the answer is the intersection, format by format and modifier by modifier.  An
-empty intersection is *not* an empty list: a client told nothing is a client that cannot
-draw, so the renderer's list is offered and the second value says the plane did not honour
-it, which is what keeps the scanout flag off a tranche that cannot keep its promise (D118).
+With a plane, the answer is the intersection, format by format and modifier by modifier,
+and the second value is true.  An empty intersection falls back to IMPORTABLE with a NIL
+second value: a client told nothing is a client that cannot draw, and the NIL is what
+keeps the scanout flag off a tranche that cannot keep its promise.
 
-With a plane, the answer is also filtered to the layouts this scanout can actually *name*:
-the framebuffer path fills one plane (DRM-ADD-FRAMEBUFFER2), so a modifier whose layout
-needs more than one is not offered until that path can carry them (DMABUF-MODIFIER-PLANES,
-D120).  A client chooses from what it is told: measured on card1, the Vulkan client picked an
-AMD DCC modifier this compositor had offered it -- importable, listed by the plane, and three
-planes deep -- and AddFB2 refused it with EINVAL (D117, D120)."
+With a plane, the answer is also filtered to the layouts this scanout can name: the
+framebuffer path fills one plane (DRM-ADD-FRAMEBUFFER2), so a modifier whose layout needs
+more than one is not offered until that path can carry them (DMABUF-MODIFIER-PLANES).  A
+client chooses from what it is told: measured on card1, the Vulkan client picked an AMD
+DCC modifier this compositor had offered it -- importable, listed by the plane, and three
+planes deep -- and AddFB2 refused it with EINVAL.
+
+Returns two values: the pairs, and true when SCANOUT was consulted and the whole answer
+came from it."
   (if (null scanout)
       (values importable nil)
       (let ((answer (loop for (fourcc . modifiers) in importable
                           for scannable = (cdr (assoc fourcc scanout))
                           ;; MOD_INVALID is the renderer saying `this format, whatever
                           ;; the tiling' (SUPPORTED-FORMATS), so the plane's own
-                          ;; modifiers are the ones to name; a client never picks
+                          ;; modifiers are the ones to name.  A client never picks
                           ;; MOD_INVALID, and dropping the format instead would take
                           ;; away something both sides can handle.
                           for candidates = (and scannable
@@ -282,19 +287,21 @@ list, so direct scanout will decline (D118)")
 ;;; ---------------------------------------------------------------------------
 
 (defun format-pairs (formats)
-  "Every (FOURCC . MODIFIER) pair in FORMATS, in order, one modifier at a time.
+  "Return every (FOURCC . MODIFIER) pair in FORMATS, in order, one modifier at a time.
 
-The protocol's unit is the pair, not the format: a tranche lists pairs by index and a
-client chooses a pair.  Flattening here is what lets the table carry the same order the
-tranches index into."
+FORMATS is a list of (FOURCC . MODIFIERS), as SUPPORTED-FORMATS returns it.  The
+protocol's unit is the pair, not the format: a tranche lists pairs by index and a client
+chooses a pair.  Flattening here is what lets the table carry the same order the tranches
+index into."
   (loop for (fourcc . modifiers) in formats
         append (loop for modifier in modifiers collect (cons fourcc modifier))))
 
 (defun pairs->formats (pairs)
-  "PAIRS back in the (FOURCC . MODIFIERS) shape SUPPORTED-FORMATS answers with.
+  "Return PAIRS in the (FOURCC . MODIFIERS) shape SUPPORTED-FORMATS answers with.
 
-First appearance wins, so a table built with the scanout's pairs first gives a client's
-error message the preferred layouts first."
+PAIRS is a list of (FOURCC . MODIFIER).  First appearance wins, and each format's
+modifiers keep the order in which they appear, so a table built with the scanout's pairs
+first gives a client's error message the preferred layouts first."
   (let ((answer '()))
     (dolist (pair pairs (nreverse answer))
       (let ((entry (assoc (car pair) answer)))
@@ -304,7 +311,11 @@ error message the preferred layouts first."
             (push (cons (car pair) (list (cdr pair))) answer))))))
 
 (defun format-table-octets (pairs)
-  "The 16-octet records a format_table descriptor carries: u32 fourcc, 4 pad, u64 modifier."
+  "Return the format_table octets for PAIRS.
+
+PAIRS is a list of (FOURCC . MODIFIER), as FORMAT-PAIRS returns it.  The answer is an
+(unsigned-byte 8) vector of 16-octet records -- u32 fourcc, four padding octets, u64
+modifier -- in PAIRS' order, because a tranche selects a record by its position."
   (let ((octets (make-array (* (length pairs) +dmabuf-format-table-entry-size+)
                             :element-type '(unsigned-byte 8))))
     (loop for pair in pairs
@@ -315,16 +326,18 @@ error message the preferred layouts first."
     octets))
 
 (defun dev-t-octets (device)
-  "DEVICE as a `device' argument: sizeof(dev_t) bytes of the native (little-endian) value.
+  "Return DEVICE as a `device' argument: sizeof(dev_t) octets of the native value.
 
-libwayland hands a client (size_t size, void *data) and the client memcpy's sizeof(dev_t)
-bytes, so the array has to be exactly that long and exactly that value (D134)."
+DEVICE is a dev_t, as WAYLAND.FFI:DEVICE-NUMBER returns it.  libwayland calls the client
+back with (size_t size, void *data) and the client copies sizeof(dev_t) bytes, so the
+array has to be exactly that long and hold exactly that value.  The bytes are the native,
+little-endian spelling of the number."
   (let ((octets (make-array +dmabuf-dev-t-size+ :element-type '(unsigned-byte 8))))
     (wire:store-u64-at octets 0 device)
     octets))
 
 (defun u16-octets (numbers)
-  "NUMBERS as the tranche_formats array: 16-bit indices, native endianness."
+  "Return NUMBERS as a tranche_formats array: 16-bit indices in native byte order."
   (let ((octets (make-array (* 2 (length numbers)) :element-type '(unsigned-byte 8))))
     (loop for number in numbers
           for offset from 0 by 2
@@ -333,19 +346,28 @@ bytes, so the array has to be exactly that long and exactly that value (D134)."
     octets))
 
 (defun dmabuf-advertisement (importable scanout scanout-device main-device)
-  "What a session can honestly offer: the formats, the table and its tranches.
+  "Return what a session can honestly offer: the formats, the table and its tranches.
 
-Answers (values FORMATS SCANOUT-FORMATS TABLE TABLE-OCTETS TRANCHES MAIN-DEVICE).  The
-first tranche is the one a client should prefer, and it is the plain promise of direct
-scanout: the plane's device, the scanout flag, the pairs this plane will scan.  A second,
-unflagged tranche names the sampling device and the renderer's wider list, so a client whose
-window is composited is not limited to the layouts a fullscreen frame needs -- and because
-it carries no scanout flag it promises only importability, which is what D118 said the
-wider list was good for.  With one device, or nothing to add, one tranche.
+IMPORTABLE is SUPPORTED-FORMATS's answer and SCANOUT the primary plane's list, or NIL
+when no plane was described.  SCANOUT-DEVICE is that plane's dev_t and MAIN-DEVICE the
+sampling device's; either may be NIL.
+
+Returns six values: FORMATS, the (FOURCC . MODIFIERS) pairs a client may hand back;
+SCANOUT-FORMATS, the narrower list the plane will scan; TABLE, the ordered
+(FOURCC . MODIFIER) pairs; TABLE-OCTETS, the same as format_table records; TRANCHES, the
+ordered preference groups of (:DEVICE :FLAGS :INDICES); and the dev_t chosen for
+`main_device'.
+
+The first tranche is the one a client should prefer, and it is the plain promise of
+direct scanout: the plane's device, the scanout flag, and the pairs this plane will scan.
+A second, unflagged tranche names the sampling device and the renderer's wider list, so a
+client whose window is composited is not limited to the layouts a fullscreen frame needs;
+carrying no scanout flag, it promises only importability.  With one device, or nothing to
+add, there is one tranche.
 
 TRANCHES is empty when no device can be named, and ADD-DMABUF-GLOBAL then advertises
-version 3: `main_device' is not optional before v6, and room for a made-up dev_t is not
-something this protocol has."
+version 3: `main_device' is not optional before v6, and this protocol has no room for a
+made-up dev_t."
   (multiple-value-bind (scannable honoured-p) (scannable-formats importable scanout)
     (let* ((scannable-pairs (format-pairs scannable))
            (importable-pairs (format-pairs importable))
@@ -379,16 +401,17 @@ something this protocol has."
               (format-table-octets table) tranches device))))
 
 (defun add-dmabuf-global (display renderer &key scanout-formats main-device scanout-device)
-  "Offer zwp_linux_dmabuf_v1 on DISPLAY, if RENDERER can import a dma-buf.
+  "Offer zwp_linux_dmabuf_v1 on DISPLAY when RENDERER can import a dma-buf.
 
-Returns the global, or NIL when the renderer cannot -- which is the whole of D72's
-first rule, and why a pixman session has no such global to bind.
-
-SCANOUT-FORMATS is the primary plane's (FOURCC . MODIFIERS) table, when there is one.
-SCANOUT-DEVICE is that screen's dev_t and MAIN-DEVICE the sampling device's (the render
-node), both from WAYLAND.FFI:DEVICE-NUMBER.  With no device at all the global is version 3:
+DISPLAY is the server display that carries the global.  SCANOUT-FORMATS is the primary
+plane's (FOURCC . MODIFIERS) table, when there is one.  SCANOUT-DEVICE is that screen's
+dev_t and MAIN-DEVICE the sampling device's (the render node), both from
+WAYLAND.FFI:DEVICE-NUMBER.  With no device at all the global is advertised at version 3:
 feedback has to name one, and a session that cannot is a session whose clients hear the
-deprecated events instead of a lie (D134)."
+deprecated events instead of a lie.
+
+Returns the global, or NIL when the renderer cannot import.  A global is a promise, and
+that is why a pixman session has no such global to bind."
   (when (render:renderer-dmabuf-p renderer)
     (multiple-value-bind (formats scannable table octets tranches device)
         (dmabuf-advertisement (supported-formats renderer) scanout-formats
@@ -407,19 +430,19 @@ deprecated events instead of a lie (D134)."
                                       (dmabuf-tranches resource) tranches
                                       (dmabuf-main-device resource) device
                                       (dmabuf-scanout-device resource) scanout-device)
-                                ;; v4 deprecated the two events this client would
-                                ;; otherwise be sent; a client that can ask for
+                                ;; Version 4 deprecated the two events this client
+                                ;; would otherwise be sent; a client that can ask for
                                 ;; feedback is not told anything twice.
                                 (when (< (srv:resource-version resource) 4)
                                   (send-dmabuf-formats resource))
                                 resource))))))
 
 (defun send-dmabuf-formats (dmabuf)
-  "The format and modifier events a v3 client gets the moment it binds the global.
+  "Send DMABUF's client the format and modifier events a version 3 client gets on bind.
 
-One format event per format, then one modifier event per (format, modifier) pair, from the
-*scanout* list -- the same narrowing D118 measured, because at 3 these events are the only
-thing a client hears and the promise they make is `the plane will scan this'."
+One `format' event per format, then one `modifier' event per (format, modifier) pair,
+all from DMABUF's scanout list.  At version 3 these events are the only thing a client
+hears, and the promise they make is that the plane will scan this.  Returns DMABUF."
   (dolist (entry (or (dmabuf-scanout-formats dmabuf) (dmabuf-formats dmabuf)))
     (let ((fourcc (car entry)))
       (zwp-linux-dmabuf-v1.format dmabuf fourcc)
@@ -434,11 +457,12 @@ thing a client hears and the promise they make is `the plane will scan this'."
 ;;; ---------------------------------------------------------------------------
 
 (defun table-memfd (octets)
-  "OCTETS in a fresh memfd, ready to be mapped read-only by a client.
+  "Return OCTETS in a fresh memfd, ready to be mapped read-only by a client.
 
-One descriptor per feedback object, from one shared answer: the table cannot change for the
-life of this global (the device and the plane's formats are read at open), and the client's
-copy is its own after SCM_RIGHTS.  FLUSH-CLIENT closes ours once it has travelled."
+One descriptor per feedback object, from one shared answer: the table cannot change for
+the life of the global, because the device and the plane's formats are read when the
+global is made, and the client's copy is its own after SCM_RIGHTS.  FLUSH-CLIENT closes
+ours once it has travelled.  Returns the memfd."
   (let ((fd (wayland.ffi:memfd-create "cl-wayland-dmabuf-formats")))
     (wayland.ffi:set-file-size fd (length octets))
     (let ((mapping (wayland.ffi:map-file
@@ -450,13 +474,14 @@ copy is its own after SCM_RIGHTS.  FLUSH-CLIENT closes ours once it has travelle
     fd))
 
 (defun send-feedback (feedback)
-  "The whole parameter set, once: table, main device, tranches in preference order, done.
+  "Send FEEDBACK the whole parameter set, once: table, main device, tranches, done.
 
-The order is the XML's: format_table before any tranche (a tranche indexes it), main_device
-before the tranches (each names a device), and `done' after everything so a client can
-apply the set atomically.  One table serves every surface and every client -- there is one
-plane and one device per output here -- and the surface is recorded rather than consulted,
-which is also why a feedback object cannot outlive what it would read."
+The order is the XML's: format_table before any tranche, because a tranche indexes it;
+main_device before the tranches, because each names a device; and `done' after
+everything, so a client can apply the set atomically.  One table serves every surface and
+every client, because there is one plane and one device per output, and the surface is
+recorded rather than consulted -- which is also why a feedback object cannot outlive what
+it would read.  Returns FEEDBACK."
   (let ((dmabuf (feedback-owner feedback)))
     (let ((fd (table-memfd (dmabuf-table-octets dmabuf))))
       (zwp-linux-dmabuf-feedback-v1.format-table
@@ -534,13 +559,13 @@ which is also why a feedback object cannot outlive what it would read."
     params))
 
 (defun make-feedback (dmabuf surface)
-  "A feedback object for DMABUF, bound to SURFACE or to no surface, already answered.
+  "Return a feedback object for DMABUF, bound to SURFACE or to no surface, already answered.
 
 The object is created at the factory's version, because the parameters it carries are the
-events of the version the client bound (the XML gives it no version of its own), and its
-first answer is sent here rather than from a dispatch callback: the protocol says a
-client is told the parameters once when the object is created, so the answer costs no
-roundtrip."
+events of the version the client bound; the XML gives it no version of its own.  SURFACE
+may be NIL, which gives the default feedback.  The first answer is sent here rather than
+from a dispatch callback: the protocol says a client is told the parameters once when the
+object is created, so the answer costs no roundtrip.  Returns the feedback object."
   (let ((feedback (srv:allocate-resource
                    (srv:resource-client dmabuf)
                    (wayland.protocol:resolve-interface "zwp_linux_dmabuf_feedback_v1")
@@ -554,11 +579,12 @@ roundtrip."
   (make-feedback dmabuf nil))
 
 (defmethod zwp-linux-dmabuf-v1.get-surface-feedback ((dmabuf dmabuf) surface)
-  "Feedback for SURFACE's buffers.  One table serves every surface this session has.
+  "Send SURFACE its feedback object.  One table serves every surface this session has.
 
 The surface is not consulted -- the object records it and nothing more -- because every
 surface in this stack has the same plane behind it.  A multi-output session is where that
-stops being true, and the XML's per-surface answer is the shape that will carry it."
+stops being true, and the protocol's per-surface request is the shape that will carry it.
+Returns the new feedback object."
   (make-feedback dmabuf surface))
 
 (defmethod zwp-linux-dmabuf-feedback-v1.destroy ((feedback feedback))
@@ -571,16 +597,16 @@ stops being true, and the XML's per-surface answer is the shape that will carry 
 (defun close-plane-fds (planes)
   "Close every descriptor in PLANES that is still open, and mark it closed.
 
-The fd arrives with the add request and is ours from then on, so every *failure* path has
-to close it, because the kernel's copy is nobody else's to close.
+PLANES is a list of render:dmabuf-plane.  The descriptor arrives with the `add' request
+and belongs to this compositor from then on, so every failure path has to close it: the
+kernel's copy is nobody else's to close.
 
-The success path does **not** call this: a buffer that was imported keeps its descriptors
-for its whole life, because there are two consumers of that memory -- the renderer, and
-the plane that may scan it straight to the screen -- and DRM-IMPORT-DMABUF names it with
-the original descriptor (DESTROY-DMABUF-BUFFER closes it).  EGL does not need the
-descriptor after the import; the scanout does, and closing it here is what turned the
-first covering dma-buf client into `drmPrimeFDToHandle: Bad file descriptor' and a dead
-compositor (D119)."
+The success path does not call this.  An imported buffer keeps its descriptors for its
+whole life, because the memory has two consumers -- the renderer, and the plane that may
+scan it straight to the screen -- and DRM-IMPORT-DMABUF names it with the original
+descriptor (DESTROY-DMABUF-BUFFER closes it).  EGL needs no descriptor after the import;
+the scanout does, and closing it here turns a covering dma-buf client into
+`drmPrimeFDToHandle: Bad file descriptor' and a dead compositor.  Returns NIL."
   (dolist (plane planes)
     (when (and plane (>= (render:dmabuf-plane-fd plane) 0))
       (wayland.ffi:close-fd (render:dmabuf-plane-fd plane))
@@ -588,17 +614,19 @@ compositor (D119)."
   nil)
 
 (defun destroy-buffer-params (params)
-  "The params object is gone: nobody imported its planes, so close them."
+  "Close the planes of a params object that is going away.
+
+Nothing imported those planes, so their descriptors are still ours to close."
   (close-plane-fds (mapcar #'cdr (buffer-params-planes params)))
   (setf (buffer-params-planes params) nil))
 
 (defun destroy-dmabuf-buffer (buffer)
-  "Free the renderer imports, then close the descriptors the buffer held.
+  "Release the renderer's imports, then close the descriptors BUFFER held.
 
 The descriptors live as long as the wl_buffer, which is what makes the scanout path
-possible (D119); the memory itself is the client's, for the wl_buffer's whole lifetime,
-as the protocol promises (D72).  The imports go first: a cached EGL image over memory
-whose descriptor is gone is a dangling reference, not a leak."
+possible; the memory itself stays the client's for the wl_buffer's whole lifetime, as the
+protocol promises.  The imports go first: a cached EGL image over memory whose descriptor
+is gone is a dangling reference, not a leak."
   (render:release-buffer-caches buffer)
   (close-plane-fds (render:dmabuf-buffer-planes buffer))
   (setf (render:dmabuf-buffer-planes buffer) nil))
@@ -607,7 +635,9 @@ whose descriptor is gone is a dangling reference, not a leak."
   (srv:destroy-resource buffer))
 
 (defmethod wl-buffer.release ((buffer render:dmabuf-buffer))
-  "The wl_buffer.release event, sent by the compositor: this is the event emitter."
+  "Send the wl_buffer.release event for BUFFER.
+
+This is the event emitter; SRV:RELEASE-BUFFER decides when the event is due."
   (srv:send-event buffer +wl-buffer-release+))
 
 (defmethod srv:claim-buffer ((buffer render:dmabuf-buffer))
@@ -617,7 +647,10 @@ whose descriptor is gone is a dangling reference, not a leak."
   buffer)
 
 (defmethod srv:release-buffer ((buffer render:dmabuf-buffer))
-  "Tell the client it may reuse BUFFER -- once per attach, never after its death."
+  "Tell BUFFER's client that it may reuse BUFFER, and return BUFFER.
+
+The event is sent once per claim: a buffer that is already released is not told twice, and
+a destroyed resource is silent."
   (unless (srv:resource-destroyed-p buffer)
     (unless (render:dmabuf-buffer-released-p buffer)
       (setf (render:dmabuf-buffer-released-p buffer) t
@@ -630,22 +663,30 @@ whose descriptor is gone is a dangling reference, not a leak."
 ;;; ---------------------------------------------------------------------------
 
 (defun dmabuf-size (fd)
-  "The dma-buf's size in octets, or NIL when the kernel will not say.
+  "Return the dma-buf's size in octets, or NIL when the kernel will not say.
 
-lseek(SEEK_END) on a dma-buf is how the size is asked for; a driver that implements no
-llseek answers with an error, and then the out-of-bounds check is skipped rather than
-the buffer refused -- refusing every buffer from such a driver would be a worse answer
-than the one the import itself gives."
+FD is an open dma-buf descriptor.  lseek(SEEK_END) is how the size is asked for; a driver
+that implements no llseek answers with an error, and then the out-of-bounds check is
+skipped rather than the buffer refused -- refusing every buffer from such a driver is a
+worse answer than the one the import itself gives."
   (handler-case (wayland.ffi:file-size fd)
     (error () nil)))
 
 (defun validate-parameters (params width height format flags)
-  "Signal the protocol's argument errors, or answer NIL when the buffer may be made.
+  "Check a buffer description and return NIL when the buffer may be made.
 
-The checks are in the XML's order and each names the error code it raises, because
-this is the checklist D72 says it is.  What is *not* here: whether the driver will
-accept the modifier.  That is not an argument error, and the answer to it is
-`failed' (or a failed wl_buffer), not a disconnected client."
+PARAMS is the params resource, so the client is known and the error can be signalled on
+it.  WIDTH, HEIGHT, FORMAT and FLAGS are the arguments of the create or create_immed
+request being served.  Every argument error is signalled through SRV:PROTOCOL-ERROR with
+the XML's error code, in the XML's order: the codes are the protocol's own checklist,
+and each one is a condition a client could otherwise turn into a read of memory this
+process does not own.
+
+Returns NIL when the parameters are worth importing, or a string describing the refusal
+when the request is legal but this compositor cannot honour it; the caller answers that
+case with `failed'.  Whether the driver will accept the modifier is not checked here:
+that is not an argument error, and the answer to it is `failed' or a failed wl_buffer
+rather than a disconnected client."
   (let ((client (srv:resource-client params))
         (id (srv:resource-id params)))
     (flet ((reject (code control &rest arguments)
@@ -663,12 +704,13 @@ accept the modifier.  That is not an argument error, and the answer to it is
                 format (format-name format)
                 (mapcar (lambda (entry) (format-name (car entry)))
                         (dmabuf-formats (buffer-params-owner params)))))
-      ;; A buffer's *memory* planes, not the format's components.  An uncompressed
-      ;; XRGB8888 buffer has one; an AMD tiled buffer keeps its compression metadata
-      ;; in a second plane at a later offset, and weston-simple-dmabuf-egl adds one
-      ;; `add` per plane GBM reports -- so requiring the fourcc's plane count would
-      ;; disconnect a correct client (D78).  What must hold is what the protocol says:
-      ;; the indices are consecutive from zero, and they all describe one modifier.
+      ;; The checks below cover a buffer's memory planes, not the format's components.  An
+      ;; uncompressed XRGB8888 buffer has one plane; an AMD tiled buffer keeps its
+      ;; compression metadata in a second plane at a later offset, and
+      ;; weston-simple-dmabuf-egl adds one `add' request per plane GBM reports, so
+      ;; requiring the fourcc's plane count would disconnect a correct client.  What must
+      ;; hold is what the protocol says: the indices are consecutive from zero, and they
+      ;; all describe one modifier.
       (let ((planes (sort (copy-list (buffer-params-planes params)) #'< :key #'car)))
         (unless (plusp (length planes))
           (reject +zwp-linux-buffer-params-v1-error-incomplete+
@@ -705,10 +747,10 @@ listed ~{0x~X~^, ~}"
                  (index (car entry))
                  (offset (render:dmabuf-plane-offset plane))
                  (stride (render:dmabuf-plane-stride plane)))
-            ;; Plane 0 is the colour plane and must describe the pixels; a plane after
-            ;; it is the format's own business (compression metadata has a stride of a
-            ;; few bytes per block, so applying the colour rule to it would refuse a
-            ;; buffer the driver can import -- measured with weston's client, D78).
+            ;; Plane 0 is the colour plane and must describe the pixels; a plane after it
+            ;; is the format's own business.  Compression metadata has a stride of a few
+            ;; bytes per block, so applying the colour rule to it would refuse a buffer
+            ;; the driver can import -- measured with weston's client.
             (when (zerop index)
               (unless (>= stride minimum)
                 (reject +zwp-linux-buffer-params-v1-error-out-of-bounds+
@@ -737,14 +779,17 @@ listed ~{0x~X~^, ~}"
         ;; From here on the answer is `this buffer cannot be made', and the caller
         ;; sends `failed'; NIL means the parameters are worth importing.
         (when (plusp flags)
-          ;; A y-inverted or interlaced buffer is not a bad request, it is a shape
-          ;; this renderer does not draw yet; the honest answer is that we cannot.
+          ;; A y-inverted or interlaced buffer is not a bad request; it is a shape this
+          ;; renderer does not draw, and the honest answer is that it cannot.
           (return-from validate-parameters
             "flags: only progressive, top-down buffers are supported"))
         nil))))
 
 (defun populate-buffer (buffer width height format flags planes)
-  "Give BUFFER its pixels: size, format, and the planes it will import."
+  "Describe BUFFER: size, format, modifier, flags, opacity and the planes it will import.
+
+PLANES is the sorted list of (PLANE-INDEX . DMABUF-PLANE) that VALIDATE-PARAMETERS
+accepted.  Returns BUFFER."
   (setf (render:dmabuf-buffer-width buffer) width
         (render:dmabuf-buffer-height buffer) height
         (render:dmabuf-buffer-fourcc buffer) format
@@ -755,20 +800,20 @@ listed ~{0x~X~^, ~}"
   buffer)
 
 (defun import-buffer (params buffer)
-  "Import BUFFER into the params' renderer; answer true when it can be drawn.
+  "Import BUFFER through PARAMS' renderer; answer true when it can be drawn.
 
 An import failure is not a protocol error: it is the driver declining a modifier or a
-memory the process cannot see, which is exactly what `failed' exists for (D72).  The
-reason is logged, because a client that falls back to wl_shm anyway gives nobody else
-a chance to read it."
+memory the process cannot see, which is exactly what `failed' exists for.  The reason is
+logged at debug level, because a client that falls back to wl_shm gives nobody else a
+chance to read it.  Returns true on success and NIL on refusal or error."
   (let* ((dmabuf (buffer-params-owner params))
          (renderer (dmabuf-renderer dmabuf)))
     (handler-case
         (let ((import (render:dmabuf-buffer-import renderer buffer)))
           (if import
-              ;; The descriptors stay open until the buffer dies (D119): EGL is done with
-              ;; them -- its import holds the memory through the driver's own object --
-              ;; and the scanout path is not, because naming this memory to a plane is
+              ;; The descriptors stay open until the buffer dies: EGL is done with them --
+              ;; its import holds the memory through the driver's own object -- and the
+              ;; scanout path is not, because naming this memory to a plane is
               ;; DRM-IMPORT-DMABUF on the same descriptor.
               t
               (progn
@@ -783,10 +828,13 @@ a chance to read it."
 (defun finish-create (params width height format flags buffer)
   "Validate, populate and import BUFFER, the resource the caller already allocated.
 
-Answers two values: the buffer when it can be drawn, and a failure description when it
-cannot -- never NIL for both, because the caller has to say *why* it sent `failed'.  The
-caller allocates first because `create' and `create_immed' differ in exactly one thing,
-whose id the buffer carries, and nothing else."
+PARAMS is the params resource, and WIDTH, HEIGHT, FORMAT and FLAGS are the request's
+arguments.  The caller allocates the resource first because `create' and `create_immed'
+differ in exactly one thing: whose id the buffer carries.
+
+Returns two values: the buffer and NIL when it can be drawn, or NIL and a description of
+the failure.  The pair is never (NIL NIL), because the caller has to say why it sent
+`failed'."
   (let ((reason (validate-parameters params width height format flags))
         (planes (sort (copy-list (buffer-params-planes params)) #'< :key #'car)))
     (cond
@@ -811,12 +859,17 @@ whose id the buffer carries, and nothing else."
 
 (defmethod zwp-linux-buffer-params-v1.add ((params buffer-params) fd plane-idx
                                            offset stride modifier-hi modifier-lo)
-  "Collect one plane.  The descriptor is ours from here, including on every error."
+  "Collect one plane of the buffer's memory.
+
+FD is the client's descriptor for the plane, PLANE-IDX its index, OFFSET and STRIDE its
+placement, and MODIFIER-HI with MODIFIER-LO the two halves of its modifier.  The
+descriptor belongs to this compositor from the moment the request arrives, so every
+rejection closes it before signalling.  Returns PARAMS."
   (let ((client (srv:resource-client params))
         (id (srv:resource-id params)))
     (flet ((reject (code control &rest arguments)
-             ;; The descriptor arrived with the request; a refused plane still owns
-             ;; it until we close it.
+             ;; The descriptor arrived with the request, and a refused plane still owns
+             ;; it until it is closed here.
              (wayland.ffi:close-fd fd)
              (apply #'srv:protocol-error client id code control arguments)))
       (when (buffer-params-used-p params)
@@ -842,10 +895,11 @@ whose id the buffer carries, and nothing else."
                                               width height format flags)
   "Make the buffer and tell the client its id with `created', or say `failed'.
 
-The id is the *server's*, because this request names none: the created event carries a
-new_id and the client registers it.  A buffer that cannot be drawn never reaches the
-client -- the server id is given straight back -- so a client that hears `failed' does
-not also have a wl_buffer to destroy."
+WIDTH, HEIGHT, FORMAT and FLAGS are the request's arguments.  The id is the server's,
+because this request names none: the `created' event carries a new_id and the client
+registers it.  A buffer that cannot be drawn never reaches the client -- the server id is
+given straight back -- so a client that hears `failed' has no wl_buffer to destroy.
+Returns the buffer, or NIL when it could not be made."
   (let ((client (srv:resource-client params)))
     (when (buffer-params-used-p params)
       (srv:protocol-error client (srv:resource-id params)
@@ -883,19 +937,20 @@ not also have a wl_buffer to destroy."
                                                     format flags)
   "Make the buffer on the client's id; on failure, hand back a wl_buffer that says so.
 
-The protocol allows either a fatal INVALID_WL_BUFFER or `a failed wl_buffer plus a
-failed event', and the second is the one a client can recover from without losing its
-connection -- so an import this driver declines becomes a buffer that cannot be drawn
-(BUFFER-DRAWABLE-P answers NIL) and a `failed' event, not a disconnect."
+WIDTH, HEIGHT, FORMAT and FLAGS are the request's arguments.  The protocol allows either a
+fatal INVALID_WL_BUFFER or a failed wl_buffer plus a `failed' event, and the second is the
+one a client can recover from without losing its connection -- so an import this driver
+declines becomes a buffer that cannot be drawn (BUFFER-DRAWABLE-P answers NIL) and a
+`failed' event.  Returns the buffer either way; its FAILED-P flag says which case it is."
   (let ((client (srv:resource-client params)))
     (when (buffer-params-used-p params)
       (srv:protocol-error client (srv:resource-id params)
                           +zwp-linux-buffer-params-v1-error-already-used+
                           "this params object already created a buffer"))
     (setf (buffer-params-used-p params) t)
-    ;; The id is the client's, so the resource is claimed before the parameters can
-    ;; be judged: a protocol error below still leaves a request that created its id,
-    ;; which is the dispatch layer's rule (D15).
+    ;; The id is the client's, so the resource is claimed before the parameters can be
+    ;; judged: a protocol error below still leaves a request that created its id, which
+    ;; is the dispatch layer's rule.
     (let ((buffer (srv:allocate-resource
                    client
                    (wayland.protocol:resolve-interface "wl_buffer")

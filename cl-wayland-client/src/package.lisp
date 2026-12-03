@@ -1,5 +1,17 @@
 ;;;; SPDX-FileCopyrightText: 2026 Edgar Denny
 ;;;; SPDX-License-Identifier: GPL-3.0-or-later
+;;;;
+;;;; The WAYLAND.CLIENT package: what it imports, what it exports and how a
+;;;; caller gets at it.
+;;;;
+;;;; Implementation detail comes from the sibling layers: the schema and the
+;;;; generated request generic functions from WAYLAND.PROTOCOL and the protocol
+;;;; packages, ids and the object table from WAYLAND.OBJECT, the wire codec from
+;;;; WAYLAND.WIRE, buffered I/O from WAYLAND.IO, the event loop from
+;;;; WAYLAND.REACTOR, and syscalls from WAYLAND.FFI.  Nearly all of those
+;;;; imports stay internal; the client id limits and the request generic
+;;;; functions are re-exported so that a caller reaches the whole client API
+;;;; through one package.
 
 (in-package #:cl-user)
 
@@ -7,20 +19,29 @@
   (:use #:cl)
   (:nicknames #:wl.client)
   (:documentation
-   "Wayland client: display connection, proxies, registry, event dispatch.
+   "The client side of the Wayland protocol: display connection, proxies,
+registry, event dispatch, shm buffers, seats, dmabuf and xdg-shell.
 
-The client half of the protocol layer (docs/protocol-layer.md §6).  It owns
-one socket, one reactor and one table of objects the server knows by id; it
-turns Lisp calls into messages and messages back into calls.
+The client half of the protocol layer (docs/protocol-layer.md §6).  A
+connection is a DISPLAY: one Unix socket, one reactor and one object table
+holding every object the server knows, keyed by the id the client chose; id 1
+is the wl_display itself.
 
-Requests are generic functions generated from the XML: this package
-specialises them for a display or a proxy, so
+Requests are generic functions generated from the protocol XML, specialised
+here for DISPLAY and for each proxy class, so that
 
   (wl-display.get-registry display)
 
-sends wl_display.get_registry and returns the wl_registry proxy.  Events reach
-either hooks attached to a proxy (the wayflan-shaped API) or methods on the
-generated event generic functions, whichever the caller prefers.")
+sends wl_display.get_registry and returns the wl_registry proxy.  Connection
+setup and the display, proxy and registry requests live in DISPLAY, PROXY and
+REGISTRY; surfaces, shared memory, seats, dmabuf and xdg-shell each have their
+own file.
+
+An event for an object runs the hooks attached to that proxy (the
+wayflan-shaped API) and then calls a method specialised on the generated event
+generic function, if one applies.  Hooks let a caller watch events without
+defining classes; methods let it put behaviour on the interfaces it cares
+about.")
   (:import-from #:wayland.protocol
                 #:find-interface
                 #:resolve-interface
@@ -101,7 +122,8 @@ generated event generic functions, whichever the caller prefers.")
                 #:+prot-read+
                 #:+prot-write+)
   ;; The request generic functions this package implements a client side for.
-  ;; The package is named after the protocol (docs/protocol-layer.md §4.1).
+  ;; Each one is generated into a package named after its protocol
+  ;; (docs/protocol-layer.md §4.2).
   (:import-from #:wayland
                 #:wl-display.get-registry
                 #:wl-display.sync
@@ -133,7 +155,8 @@ generated event generic functions, whichever the caller prefers.")
                 #:wl-pointer.release
                 #:wl-keyboard.release
                 #:wl-touch.release)
-  ;; xdg-shell is its own generated package (it is its own protocol XML).
+  ;; xdg-shell comes from its own protocol XML, so its requests live in a
+  ;; generated package of their own.
   (:import-from #:xdg-shell
                 #:xdg-wm-base.get-xdg-surface
                 #:xdg-wm-base.pong
@@ -146,7 +169,7 @@ generated event generic functions, whichever the caller prefers.")
                 #:xdg-toplevel.set-title
                 #:xdg-toplevel.set-app-id
                 #:xdg-toplevel.destroy)
-  ;; linux-dmabuf is its own generated package too (stable/linux-dmabuf).
+  ;; linux-dmabuf likewise, from stable/linux-dmabuf.
   (:import-from #:linux-dmabuf-v1
                 #:zwp-linux-dmabuf-v1.create-params
                 #:zwp-linux-dmabuf-v1.destroy
@@ -169,7 +192,7 @@ generated event generic functions, whichever the caller prefers.")
                 #:zwp-linux-buffer-params-v1.created
                 #:zwp-linux-buffer-params-v1.failed)
   (:export
-   ;; conditions
+   ;; Conditions; every error this package signals is a CLIENT-ERROR.
    #:client-error
    #:client-error-detail
    #:connection-failed
@@ -188,10 +211,10 @@ generated event generic functions, whichever the caller prefers.")
    #:destroyed-proxy
    #:roundtrip-timeout
    #:roundtrip-timeout-seconds
-   ;; limits
+   ;; The client id range, shared with the server side (WAYLAND.OBJECT).
    #:+first-client-id+
    #:+client-id-max+
-   ;; connection
+   ;; Connecting, disconnecting, and the DISPLAY's accessors.
    #:connect
    #:disconnect
    #:socket-path
@@ -205,14 +228,14 @@ generated event generic functions, whichever the caller prefers.")
    #:display-source
    #:display-closed-p
    #:make-display-from-fd
-   ;; proxies
+   ;; Proxies, and the id and object bookkeeping behind every request.
    #:proxy
    #:registry
    #:proxy-id
    #:proxy-interface
    #:proxy-version
    #:proxy-display
-   ;; linux-dmabuf: a descriptor, a plane, a wl_buffer (D72)
+   ;; linux-dmabuf: a descriptor, a plane and a wl_buffer.
    #:dmabuf
    #:buffer-params
    #:dmabuf-feedback
@@ -258,13 +281,13 @@ generated event generic functions, whichever the caller prefers.")
    #:interface-request
    #:interface-event
    #:object-id-of
-   ;; surfaces, regions and buffers
+   ;; Surfaces, regions, buffers and frame callbacks.
    #:compositor
    #:surface
    #:region
    #:buffer
    #:callback
-   ;; shared memory
+   ;; Shared memory: a memfd pool and the buffers cut from it.
    #:shm
    #:shm-pool
    #:client-pool
@@ -287,21 +310,22 @@ generated event generic functions, whichever the caller prefers.")
    #:client-buffer-fill-rect
    #:destroy-client-buffer
    #:destroy-client-pool
-   ;; seats and devices
+   ;; Seats, and the pointer, keyboard and touch their factories return.
    #:seat
    #:pointer
    #:keyboard
    #:touch
-   ;; xdg-shell
+   ;; xdg-shell: the window-manager base, the xdg_surface and the toplevel.
    #:xdg-wm-base
    #:xdg-surface
    #:xdg-toplevel
-   ;; transport and dispatch
+   ;; Sending requests, flushing, dispatching events and round trips.
    #:send-request
    #:flush
    #:dispatch
    #:roundtrip
-   ;; re-exported request generic functions
+   ;; Request generic functions re-exported from the generated protocol
+   ;; packages.
    #:wl-display.get-registry
    #:wl-display.sync
    #:wl-registry.bind

@@ -1,27 +1,30 @@
 ;;;; SPDX-FileCopyrightText: 2026 Edgar Denny
 ;;;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;;;
-;;;; The pixman renderer: the reference implementation (docs/memory-and-rendering.md
+;;;; The pixman renderer: CPU compositing through libpixman, and the reference
+;;;; for what a frame is supposed to look like (docs/memory-and-rendering.md
 ;;;; §6-§7).
 ;;;;
-;;;; Everything here is libpixman through CFFI -- CPU compositing, no EGL, no GPU
-;;;; (D3: shm first, pixman as the definition of correct).  A target is a pixman
-;;;; image over foreign memory; a source is a pixman image over a client's wl_shm
-;;;; buffer, read in place.  Nothing is copied per frame unless the platform makes
-;;;; us.
+;;;; Everything here is libpixman through CFFI: no EGL, no GPU.  A target is a
+;;;; pixman image over foreign memory, never over a Lisp vector; a source is a
+;;;; pixman image over a client's wl_shm buffer, read in place, so a frame of
+;;;; shared-memory content copies nothing.  Drawing goes through pixman's own
+;;;; fill and composite calls, which is what makes the target's clip region and
+;;;; its edges pixman's business.
 ;;;;
-;;;; This file implements `cf.render' for pixman (D69).  It is the interface's first
-;;;; implementation and its definition of correct: a golden test comparing a GPU
-;;;; frame against this one is comparing the GPU against the thing that was right
-;;;; first, which is the only reason to have a reference renderer at all.
+;;;; This file implements `cf.render' for pixman, and that implementation is the
+;;;; definition of correct: a golden test comparing a GPU frame against this one
+;;;; is comparing the GPU against the renderer that settles what right means.
+;;;; The file also holds the nearest-neighbour scaler the pointer uses to write
+;;;; an image into a cursor picture at the size that picture is shown at.
 
 (in-package #:cl-user)
 
 (in-package #:cf.render.pixman)
 
-;; The library is loaded by the seam, which needs it for regions; the DEFCFUNs
-;; below refer to that same loaded libpixman, so D3 and D4 still name one library
-;; and one loader.
+;; The library is loaded by the seam, which needs it for regions.  The DEFCFUNs
+;; below refer to that same loaded libpixman, so the seam and the renderer share
+;; one library and one loader.
 
 ;;; ---------------------------------------------------------------------------
 ;;; pixman, by hand
@@ -33,7 +36,8 @@
 ;;   0x20028888 = (32 << 24) | (ARGB << 16) | (8 << 12) | (8 << 8) | (8 << 4) | 8
 ;;
 ;; a8r8g8b8 is what wl_shm calls ARGB8888 in memory: the 32-bit word is
-;; 0xAARRGGBB, which little-endian stores as B, G, R, A.
+;; 0xAARRGGBB, which little-endian stores as B, G, R, A.  Dropping the alpha byte
+;; leaves x8r8g8b8, the opaque format whose x bits are undefined.
 
 (defconstant +format-a8r8g8b8+ #x20028888)
 (defconstant +format-x8r8g8b8+ #x20020888)
@@ -56,17 +60,25 @@
   (width :int) (height :int))
 
 (defun pixman-format-for-shm (shm-format)
-  "The pixman format code for a wl_shm format, or NIL if we do not render it."
+  "The pixman format code for a wl_shm format, or NIL for a format not drawn.
+
+SHM-FORMAT is the wl_shm format enum: 0 is argb8888, whose pixels are
+premultiplied, and 1 is xrgb8888, whose x bits are undefined.  Returns that
+format code, and NIL for any other format."
   (declare (type integer shm-format))
   (cond ((= shm-format 0) +format-a8r8g8b8+)   ; argb8888, premultiplied
         ((= shm-format 1) +format-x8r8g8b8+)   ; xrgb8888, opaque
         (t nil)))
 
 (defun op-for-shm-format (shm-format)
-  "SRC for opaque content into a cleared target, OVER for anything with alpha.
+  "The pixman operator to draw a wl_shm format with.
 
-Getting this the other way round is both slower and, for XRGB sources, wrong:
-the x bits are undefined and OVER would blend them."
+SHM-FORMAT is the wl_shm format enum, where 1 is xrgb8888.  Returns +OP-SRC+ for
+that opaque format and +OP-OVER+ for everything else, alpha included: SRC replaces
+what is underneath, which an opaque source can do and a translucent one cannot.
+
+Getting this the other way round is both slower and, for XRGB sources, wrong: the
+x bits are undefined and OVER would blend them."
   (if (= shm-format 1) +op-src+ +op-over+))
 
 
@@ -79,12 +91,16 @@ the x bits are undefined and OVER would blend them."
   (:documentation
    "The reference renderer: libpixman over whatever memory it is handed.
 
-It owns no device, no context and no pixels of its own, so it has nothing to
-destroy -- which is exactly why it can be the default that a caller does not have
-to pass."))
+It owns no device, no context and no pixels of its own, so there is nothing to
+destroy when an instance goes away.  That is what lets it be the default a caller
+does not have to name."))
 
 (defun make-pixman-renderer ()
-  "The reference renderer.  Targets made from it composite on the CPU."
+  "Make the reference renderer.
+
+Returns a PIXMAN-RENDERER named \"pixman\" and described as \"libpixman, CPU
+compositing\".  Targets made from it composite on the CPU, and it holds no device
+or context that would need closing."
   (make-instance 'pixman-renderer
                  :name "pixman"
                  :description "libpixman, CPU compositing"))
@@ -95,13 +111,14 @@ to pass."))
 ;;
 ;; The pixels live in foreign memory, never in a Lisp vector.  pixman keeps the
 ;; address for the image's whole life, and SBCL's GC may move a vector that has
-;; been handed out as a SAP (found the hard way: a full GC between creating the
-;; target and drawing turned every frame into background).  A wl_shm mapping and
-;; a headless target are therefore the same shape -- someone else's memory that
-;; nothing in Lisp moves -- and readback copies.
+;; been handed out as a SAP: a full GC between creating the target and drawing
+;; turned every frame into background, silently.  A wl_shm mapping and a headless
+;; target are therefore the same shape -- someone else's memory that nothing in
+;; Lisp moves -- and readback copies.
 ;;
-;; The size and stride are the seam's (RENDER-TARGET); what is pixman's is the
-;; image, the address, and whether this target is the one that has to free it.
+;; The size and the stride belong to the seam's RENDER-TARGET.  What belongs to
+;; pixman is the image, the address, and whether this target is the one that has
+;; to free it.
 
 (defclass pixman-target (render-target)
   ((pointer :initarg :pointer :accessor target-pointer)
@@ -110,15 +127,22 @@ to pass."))
    ;; knows whether freeing the pointer would free someone else's mapping.
    (owned-p :initarg :owned-p :initform nil :accessor target-owned-p))
   (:documentation
-   "A pixman image over foreign memory, with the address it was made from."))
+   "A pixman image over foreign memory, with the address it was made from.
+
+WIDTH, HEIGHT and STRIDE are the seam's, in device pixels and bytes.  IMAGE is
+the pixman image every draw goes through and POINTER the memory underneath it,
+whose layout pixman takes over.  OWNED-P is true only for a target that allocated
+POINTER itself, so a target over a mapping and a target that owns its pixels
+destroy differently."))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Solid colours and boxes
 ;;; ---------------------------------------------------------------------------
 ;;
-;; Two things every drawing call needs: a pixman colour (straight, not
-;; premultiplied, so a translucent colour is divided back out exactly once) and the
-;; boxes pixman fills.  They are declared here because the target fill and the
+;; Two things every fill needs: a pixman colour and the boxes pixman fills.  The
+;; colour is straight rather than premultiplied, because pixman_image_fill_boxes
+;; premultiplies it itself, so a translucent colour has to be divided back out
+;; exactly once.  The declarations sit here because the target fill and the
 ;; scene's rectangles both use them.
 
 (cffi:defcstruct pixman-color
@@ -137,10 +161,12 @@ to pass."))
 (defconstant +repeat-normal+ 1)
 
 (defun fill-box-premultiplied (target x y width height argb)
-  "Fill one rectangle with a premultiplied colour, translucent or not, correctly.
+  "Fill one X, Y, WIDTH x HEIGHT rectangle of TARGET with premultiplied ARGB.
 
-One pixel in foreign memory, repeated across the rectangle and composited OVER: the
-only shape of a translucent fill this pixman gets right (see FILL-BOXES-WITH)."
+A one-pixel premultiplied image, repeated, is composited OVER the target: the
+only shape of a translucent fill this pixman gets right (see FILL-BOXES-WITH).
+Returns true when it drew, and NIL for a degenerate rectangle or a refused
+pixman image."
   (when (and (plusp width) (plusp height))
     (let ((pixel (cffi:foreign-alloc :uint32 :count 1 :initial-element argb)))
       (unwind-protect
@@ -158,30 +184,39 @@ only shape of a translucent fill this pixman gets right (see FILL-BOXES-WITH)."
         (cffi:foreign-free pixel)))))
 
 (defun straight-channel (premultiplied alpha shift)
-  "One 8-bit straight channel from a premultiplied pixel.
+  "One 8-bit straight channel of a premultiplied pixel.
 
-pixman_colour_t is *not* premultiplied (pixman_image_fill_boxes multiplies), and
-our targets and buffers are, so a translucent rectangle has to be divided back
-out.  An opaque colour -- every rectangle v0 draws -- passes through unchanged."
+PREMULTIPLIED is a 0xAARRGGBB word, ALPHA its alpha byte, and SHIFT 16, 8 or 0
+for red, green or blue.  Returns the channel divided back out of the alpha and
+clamped to 255, or 0 when ALPHA is 0.
+
+A pixman_color_t is straight rather than premultiplied and pixman multiplies it
+itself, while the targets and buffers here are premultiplied, so a translucent
+rectangle has to be divided back out.  An opaque colour passes through
+unchanged."
   (if (zerop alpha)
       0
       (min 255 (round (* 255 (ldb (byte 8 shift) premultiplied)) alpha))))
 
 (defun fill-boxes-with (target boxes count argb)
-  "Fill COUNT consecutive pixman boxes at BOXES with premultiplied ARGB.
+  "Fill COUNT consecutive pixman boxes at BOXES of TARGET with premultiplied ARGB.
 
-An *opaque* colour goes through pixman_image_fill_boxes, which writes it exactly and
-honours the target's clip region -- that is the common case, a background or a
-window border, and the reason a partial repaint costs what it damages.
+BOXES is a foreign pointer to an array of COUNT pixman-box32 structs, COUNT how
+many of them to fill, and ARGB the premultiplied 0xAARRGGBB colour.  Returns
+true when pixman reports that it filled them.
 
-A translucent colour cannot: pixman 0.46's fill_boxes turns a pixman_color_t into a
-*straight* alpha pixel and then composites it as if it were premultiplied, so a 50%
-white rectangle comes out opaque white -- measured, not assumed (filltest in the
-2b session; the same call over a green destination gives #xFFFFFFFF instead of
-#xFF80FF80).  A one-pixel premultiplied image, repeated, is correct: it is the same
-call COMPOSITE-BITMAP makes and pixman blends it exactly.  Translucent rectangles are
-rare (a border, a veil), so the extra image per fill is not on any hot path, and a
-wrong pixel would be on the screen."
+An *opaque* colour goes through pixman_image_fill_boxes, which writes it exactly
+and honours the target's clip region.  That is the common case, a background or
+a window border, and the reason a partial repaint costs what it damages.
+
+A translucent colour cannot take that path: pixman 0.46's fill_boxes turns a
+pixman_color_t into a *straight* alpha pixel and then composites it as if it
+were premultiplied, so a 50% white rectangle comes out opaque white.  Measured
+rather than assumed: over a green destination the call yields #xFFFFFFFF where
+#xFF80FF80 is right.  A one-pixel premultiplied image, repeated, is correct,
+because it is the same call COMPOSITE-BITMAP makes and pixman blends it
+exactly.  Translucent rectangles are rare (a border, a veil), so the extra image
+per fill stays off any hot path, and a wrong pixel would be on the screen."
   (when (plusp count)
     (let ((alpha (ldb (byte 8 24) argb)))
       (cffi:with-foreign-object (color '(:struct pixman-color))
@@ -211,7 +246,11 @@ wrong pixel would be on the screen."
 
 
 (defmethod make-render-target ((renderer pixman-renderer) width height)
-  "A cleared ARGB8888 target of WIDTH x HEIGHT, in allocated foreign memory."
+  "Make a cleared ARGB8888 target of WIDTH x HEIGHT in allocated foreign memory.
+
+Returns a PIXMAN-TARGET whose stride is WIDTH * 4 and whose pixels are zeroed,
+so an opaque surface can be drawn into it with SRC.  Signals an error when
+pixman cannot make the image."
   (let* ((stride (* width 4))
          (size (* stride height))
          (pointer (cffi:foreign-alloc :unsigned-char :count size :initial-element 0))
@@ -229,8 +268,12 @@ wrong pixel would be on the screen."
                                             &key (stride (* width 4)))
   "An ARGB8888 target over memory someone else owns (a wl_shm mapping).
 
-The caller keeps the memory alive and of the stated stride for as long as the
-target is drawn into; nothing is copied and nothing is unmapped or freed here."
+POINTER is the first byte of the memory, WIDTH and HEIGHT its size in pixels, and
+STRIDE its row size in bytes (WIDTH * 4 by default).  The caller keeps that
+memory alive and of the stated stride for as long as the target is drawn into:
+nothing is copied, and nothing is unmapped or freed here.  Returns a
+PIXMAN-TARGET that owns no pixels.  Signals an error for a non-positive WIDTH, or
+when pixman cannot make the image."
   (unless (plusp width)
     (error "a target needs a positive width, got ~S" width))
   (let ((image (%create-bits +format-a8r8g8b8+ width height pointer stride)))
@@ -242,11 +285,11 @@ target is drawn into; nothing is copied and nothing is unmapped or freed here."
                    :pointer pointer :image image)))
 
 (defmethod destroy-target ((target pixman-target))
-  "Unref the image, and free the pixels when this target allocated them.
+  "Unref the pixman image, and free the pixels when this target allocated them.
 
-A target made over a mapping (a nested session's parent buffer, a scanout
-buffer) releases only its pixman image: the mapping belongs to whoever owns it.
-A second call is a no-op."
+A target made over a mapping (a nested session's parent buffer, a scanout buffer)
+releases only its pixman image, because the mapping belongs to whoever owns it.
+A second call is a no-op.  Returns NIL."
   (unless (cffi:null-pointer-p (target-image target))
     (%image-unref (target-image target))
     (setf (target-image target) (cffi:null-pointer)))
@@ -257,21 +300,24 @@ A second call is a no-op."
   nil)
 
 (defmethod flush-target ((target pixman-target))
-  "Nothing to do: pixman wrote the pixels directly into the target's memory."
+  "Do nothing: pixman wrote the pixels directly into the target's memory.
+
+Returns NIL."
   (declare (ignore target))
   nil)
 
 (defmethod target-octets-copy ((target pixman-target))
   "The target's pixels as a Lisp octet vector, row by row and *packed*.
 
-For screenshots and tests.  The render path never calls this: it draws through
-pixman straight into the memory POINTER names.
+Returns an (UNSIGNED-BYTE 8) vector of WIDTH * 4 * HEIGHT octets.  For
+screenshots and tests: the render path never calls this, since it draws through
+pixman straight into the memory the target's POINTER names.
 
 The rows are copied one at a time through the target's stride, because a scanout
-buffer's pitch is the driver's (D58) and a caller that writes WIDTH x HEIGHT out of a
-stride x HEIGHT copy gets a picture sheared by the padding -- four pixels a row for the
-sixteen bytes a padded pitch adds here.  The length is WIDTH * 4 * HEIGHT either way,
-which is what a PNG encoder and a pixel comparison both expect."
+buffer's pitch belongs to the driver, and a caller that writes WIDTH x HEIGHT out
+of a stride x HEIGHT copy gets a picture sheared by the padding: four pixels a
+row for the sixteen bytes a padded pitch adds here.  Packed rows are what a PNG
+encoder and a pixel comparison both expect."
   (let* ((row-bytes (* (target-width target) 4))
          (stride (target-stride target))
          (height (target-height target))
@@ -286,25 +332,29 @@ which is what a PNG encoder and a pixel comparison both expect."
   (image :pointer) (region :pointer))
 
 (defmethod target-set-clip ((target pixman-target) region)
-  "Draw only inside REGION from now on; NIL removes the clip.
+  "Draw only inside REGION from now on; a NIL REGION removes the clip.
 
-pixman copies the region into the image, so the caller may free or reuse REGION as
-soon as this returns -- which is what the scene's per-item clips rely on."
+pixman copies the region into the image, so the caller may free or reuse REGION
+as soon as this returns, which is what the scene's per-item clips rely on.
+Returns TARGET."
   (%set-clip-region (target-image target) (region-pointer-or-nil region))
   target)
 
 (defmethod target-clear-clip ((target pixman-target))
-  "Remove TARGET's clip region: draw everywhere again."
+  "Remove TARGET's clip region, so drawing covers the whole target again.
+
+Returns TARGET."
   (%set-clip-region (target-image target) (cffi:null-pointer))
   target)
 
 (defmethod copy-target-region ((source pixman-target) (target pixman-target) region)
-  "Copy REGION of SOURCE into TARGET with pixman's SRC operator, one rect at a time.
+  "Copy REGION of SOURCE into TARGET with pixman's SRC operator, one rectangle at
+a time.
 
-SRC and not OVER: the point of the copy is that the pixels underneath are replaced,
-and a copy that left them would be wrong on exactly the frame where the debt shrank.
-Each rectangle is one call because a pixman composite takes a box, not a region --
-which is also what makes a many-rectangle debt cost what it is made of."
+SRC rather than OVER: a copy replaces the pixels underneath, and leaving them
+would be wrong on exactly the frame where the frame debt shrank.  Each rectangle
+is one call because a pixman composite takes a box rather than a region, which is
+also why a many-rectangle region costs one call per rectangle.  Returns true."
   (let ((target-image (target-image target))
         (source-image (target-image source)))
     (dolist (rect (region-rectangles region))
@@ -315,11 +365,12 @@ which is also what makes a many-rectangle debt cost what it is made of."
     t))
 
 (defmethod fill-target ((target pixman-target) argb)
-  "Fill TARGET with a premultiplied 0xAARRGGBB colour.
+  "Fill TARGET with the premultiplied 0xAARRGGBB colour ARGB, and return TARGET.
 
-Through pixman, so the target's clip region applies: a partial repaint sets the
-clip to its damage and calls this, and only the damaged rectangles are painted.
-An opaque colour is written exactly (OVER with alpha 255), not blended."
+The fill goes through pixman, so the target's clip region applies: a partial
+repaint sets the clip to its damage and calls this, and only the damaged
+rectangles are painted.  An opaque colour is written exactly (OVER with alpha
+255), so nothing underneath shows through."
   (cffi:with-foreign-object (box '(:struct pixman-box32))
     (setf (cffi:foreign-slot-value box '(:struct pixman-box32) 'x1) 0
           (cffi:foreign-slot-value box '(:struct pixman-box32) 'y1) 0
@@ -331,10 +382,9 @@ An opaque colour is written exactly (OVER with alpha 255), not blended."
 (defmethod target-pixel ((target pixman-target) x y)
   "The premultiplied 0xAARRGGBB pixel at X, Y, read straight from the target.
 
-A pixman target's pixels are memory, so a test can read one word without
-compositing anything -- which is what makes the pixel-level assertions in the
-suites cheap.  A GPU target has no such thing and says so by being a different
-class."
+A pixman target's pixels are memory, so reading one word needs no composite and
+no flush, which is what makes the pixel-level assertions in the suites cheap.  A
+GPU target answers the same question with a framebuffer readback."
   (cffi:mem-aref (target-pointer target) :uint32
                  (ash (+ (* y (target-stride target)) (* x 4)) -2)))
 
@@ -349,10 +399,11 @@ class."
 ;;; ---------------------------------------------------------------------------
 
 (defun buffer-image (buffer)
-  "A pixman image over a wl_shm buffer's pixels, or NIL for a format we cannot draw.
+  "A pixman image over a wl_shm buffer's pixels, or NIL for a format not drawn.
 
-The image borrows the pool's mapping; it must be unref'd before the buffer dies,
-which RENDER-SURFACE guarantees by unref'ing in its own unwind-protect."
+The image borrows the pool's mapping, so it must be unref'd before the buffer
+dies.  COMPOSITE-BUFFER is the only caller and does that in its own
+unwind-protect."
   (let ((format (pixman-format-for-shm (wayland.server:shm-buffer-format buffer))))
     (and format
          (%create-bits format
@@ -366,18 +417,18 @@ which RENDER-SURFACE guarantees by unref'ing in its own unwind-protect."
 ;;; ---------------------------------------------------------------------------
 ;;
 ;; A surface's buffer is drawn into a rectangle whose size the scene decides: a
-;; client that drew at buffer scale 2 supplies twice the pixels of its surface, and
-;; an output at scale 2 wants twice the pixels of the layout coordinate.  The ratio
-;; between the two is a pixman transform, and pixman's transform maps *destination*
-;; to *source* -- which is why the matrices below read backwards at first glance
-;; (docs/memory-and-rendering.md §7).
+;; client that drew at buffer scale 2 supplies twice the pixels of its surface,
+;; and an output at scale 2 wants twice the pixels of the layout coordinate.  The
+;; ratio between the two is a pixman transform, and pixman's transform maps
+;; *destination* to *source*, which is why the matrices below read backwards at
+;; first glance (docs/memory-and-rendering.md §7).
 ;;
 ;; The eight wl_output.transform values are the protocol's: 90/180/270 are
-;; counter-clockwise rotations of the buffer contents, and the `flipped' family is a
-;; flip around a vertical axis followed by the rotation (protocols/wayland/wayland.xml,
-;; wl_output.transform).  Each matrix was checked against rendered pixels -- the
-;; scene suite draws a 3x2 source through all eight and asserts the result -- so the
-;; table is evidence, not an interpretation.
+;; counter-clockwise rotations of the buffer contents, and the `flipped' family is
+;; a flip around a vertical axis followed by the rotation
+;; (protocols/wayland/wayland.xml, wl_output.transform).  Each matrix is checked
+;; against the rectangle that wording describes, so the table is evidence rather
+;; than an interpretation.
 
 (cffi:defcstruct pixman-transform32
   (matrix :int32 :count 9))
@@ -392,14 +443,19 @@ which RENDER-SURFACE guarantees by unref'ing in its own unwind-protect."
 (defconstant +filter-bilinear+ 1)
 
 (defvar *transform-scratch* nil
-  "One pixman_transform_t, allocated once and rewritten per draw.
+  "One pixman_transform32, allocated once and rewritten per draw.
 
-Compositing is single-threaded and pixman copies nothing out of the transform, so a
-frame that scales ten surfaces writes this ten times rather than allocating ten of
-them (docs/memory-and-rendering.md §11).")
+Compositing is single-threaded and pixman copies nothing out of the transform,
+so a frame that scales ten surfaces writes this ten times rather than allocating
+ten of them (docs/memory-and-rendering.md §11).")
 
 (defun %set-image-transform (image buffer-width buffer-height display-width display-height transform)
-  "Map IMAGE's destination rectangle back onto its pixels; returns IMAGE."
+  "Make IMAGE read its pixels through the scale and rotation it is drawn with.
+
+BUFFER-WIDTH and BUFFER-HEIGHT are the image's own pixel size, DISPLAY-WIDTH and
+DISPLAY-HEIGHT the rectangle it is drawn into, and TRANSFORM one of the eight
+wl_output.transform values.  The filter is nearest, because an integer ratio
+should be copied pixel for pixel rather than blurred.  Returns IMAGE."
   (let ((scratch (or *transform-scratch*
                      (setf *transform-scratch*
                            (cffi:foreign-alloc '(:struct pixman-transform32)))))
@@ -409,7 +465,7 @@ them (docs/memory-and-rendering.md §11).")
       (setf (cffi:mem-aref scratch :int32 index) (round (* value 65536)))
       (incf index))
     ;; Nearest is faster *and* sharper for an integer ratio: a client that drew at
-    ;; the output's scale should be copied pixel for pixel, not blurred.
+    ;; the output's scale should be copied pixel for pixel rather than blurred.
     (%set-filter image +filter-nearest+ (cffi:null-pointer) 0)
     (%set-transform image scratch)
     image))
@@ -418,13 +474,16 @@ them (docs/memory-and-rendering.md §11).")
                                                              (transform 0) (filter :nearest))
   "Draw BUFFER into the WIDTH x HEIGHT rectangle at X, Y of TARGET.
 
-WIDTH and HEIGHT default to the buffer's own size, which is the 1:1 case; a
-surface drawn at a buffer scale different from the output's passes the device size
-and is scaled to fit it.  TRANSFORM is a wl_output.transform value (the client's
-`set_buffer_transform'), applied on top of the scale.  Returns true when it drew.
+X and Y are the destination's top-left corner and default to 0.  WIDTH and
+HEIGHT default to the buffer's own pixel size, the 1:1 case; a surface drawn at a
+buffer scale that differs from the output's passes the device size and is scaled
+to fit it.  TRANSFORM is one of the eight wl_output.transform values, as the
+client set it with wl_surface.set_buffer_transform, applied on top of the scale.
+FILTER is :NEAREST by default, and any other value selects bilinear sampling.
+Returns true when it drew, and NIL for a format this renderer cannot draw.
 
-Clipping is the target's job: pixman clips to the destination image (and to its
-clip region), so a window hanging off the edge loses the outside part."
+Clipping is the target's job: pixman clips to the destination image and to its
+clip region, so a window hanging off the edge loses the part outside."
   (let ((image (buffer-image buffer)))
     (unless image
       (return-from composite-buffer nil))
@@ -452,12 +511,13 @@ clip region), so a window hanging off the edge loses the outside part."
 
 (defmethod composite-buffer ((target pixman-target) (buffer dmabuf-buffer)
                            &key (x 0) (y 0) width height (transform 0) (filter :nearest))
-  "A client dma-buf never reaches the reference renderer, and this says so.
+  "Signal an error: a client dma-buf never reaches the reference renderer.
 
-The protocol half advertises zwp_linux_dmabuf_v1 only when the renderer can import
-(D72), so a pixman session offers no dmabuf global and no client can make such a
+The protocol half advertises zwp_linux_dmabuf_v1 only when the renderer can
+import, so a pixman session offers no dmabuf global and no client can make such a
 buffer.  This method exists so that the impossible case names itself instead of
-failing inside a pixman call that was written for shared memory."
+failing inside a pixman call written for shared memory.  X, Y, WIDTH, HEIGHT,
+TRANSFORM and FILTER are ignored."
   (declare (ignore x y width height transform filter))
   (error "cf.render.pixman cannot draw a client dma-buf (~Dx~D, fourcc #x~8,'0X); ~
 this session must not advertise zwp_linux_dmabuf_v1"
@@ -465,24 +525,28 @@ this session must not advertise zwp_linux_dmabuf_v1"
          (dmabuf-buffer-fourcc buffer)))
 
 ;;; ---------------------------------------------------------------------------
-;;; Solid rectangles and images we own
+;;; Solid rectangles and bitmaps the compositor owns
 ;;; ---------------------------------------------------------------------------
 ;;
-;; The scene needs two things the shm path does not: a solid rectangle (a
-;; background, a border) and a bitmap that is ours rather than a client's (the
-;; cursor).  FILL-RECT and COMPOSITE-BITMAP are those two, and both go through
-;; pixman so a clip region is honoured without a Lisp pixel loop anywhere.
+;; The scene needs two things the shm path does not offer: a solid rectangle (a
+;; background, a border) and a bitmap that belongs to the compositor rather than
+;; to a client (the cursor).  FILL-RECT and COMPOSITE-BITMAP are those two, and
+;; both go through pixman, so a clip region is honoured without a Lisp pixel loop
+;; anywhere.
 
 (defmethod fill-rect ((target pixman-target) x y width height argb)
-  "Fill a X, Y, WIDTH x HEIGHT rectangle of TARGET with premultiplied ARGB.
+  "Fill the X, Y, WIDTH x HEIGHT rectangle of TARGET with premultiplied ARGB.
 
-A rectangle hanging off the edge is drawn as much as fits; a degenerate one draws
-nothing.  The intersection with the target is computed *here* and not left to
-pixman: `pixman_image_fill_boxes' with a box that starts left of the image writes
-before the first pixel, and a target over a wl_shm or dumb-buffer mapping has
-unmapped memory there -- a fault, not a wrong pixel.  Measured: a strip at x=-15
-on a 1024-wide memfd target wrote 60 bytes at mapping-4 and killed the process.
-The scene draws a window dragged past the left edge through exactly this call."
+A rectangle hanging off the edge is drawn as much as fits; a degenerate one
+draws nothing.  The intersection with the target is computed *here* rather than
+left to pixman: `pixman_image_fill_boxes' with a box that starts left of the
+image writes before the first pixel, and a target over a wl_shm or dumb-buffer
+mapping has unmapped memory there, which is a fault rather than a wrong pixel.
+Measured: a strip at x=-15 on a 1024-wide memfd target wrote 60 bytes at
+mapping-4 and killed the process.  The scene draws a window dragged past the left
+edge through exactly this call.
+
+Returns the value of FILL-BOXES-WITH: true when pixman reports a fill."
   (when (and (plusp width) (plusp height))
     (let ((x1 (max 0 x))
           (y1 (max 0 y))
@@ -498,13 +562,17 @@ The scene draws a window dragged past the left edge through exactly this call."
 
 (defmethod composite-bitmap ((target pixman-target) octets width height &key (x 0) (y 0)
                                                                          dest-width dest-height)
-  "Draw premultiplied ARGB8888 OCTETS (WIDTH x HEIGHT) over TARGET at X, Y.
+  "Draw premultiplied ARGB8888 OCTETS of WIDTH x HEIGHT over TARGET at X, Y.
 
-OVER, not SRC: a bitmap has transparent pixels and the thing underneath must
-survive them -- which is exactly what the cursor needs.  The octets are pinned
-for the duration of the call, so pixman never reads a moved vector.  DEST-WIDTH
-and DEST-HEIGHT scale the bitmap (the cursor is 16x16 pixels and an output at
-scale 2 draws it 32x32), nearest-neighbour so it stays an arrow."
+OCTETS is a Lisp octet vector, pinned for the duration of the call so pixman
+never reads a moved vector.  X and Y are the destination's top-left corner and
+default to 0.  DEST-WIDTH and DEST-HEIGHT scale the bitmap, both defaulting to its
+own size; the cursor is 16x16 pixels and an output at scale 2 draws it 32x32,
+nearest-neighbour so it stays an arrow.  Returns true when it drew, and NIL for a
+degenerate size or a refused pixman image.
+
+OVER rather than SRC: a bitmap has transparent pixels and what lies underneath
+must survive them, which is exactly what the cursor needs."
   (when (and (plusp width) (plusp height))
     (cffi:with-pointer-to-vector-data (pointer octets)
       (let* ((image (%create-bits +format-a8r8g8b8+ width height pointer (* 4 width)))
@@ -522,35 +590,36 @@ scale 2 draws it 32x32), nearest-neighbour so it stays an arrow."
           (%image-unref image))))))
 
 ;;; ---------------------------------------------------------------------------
-;;; Scaling a bitmap we own: the pointer, at the size it will be shown
+;;; Scaling a bitmap the compositor owns: the pointer at display size
 ;;; ---------------------------------------------------------------------------
 ;;
-;; A cursor plane shows a picture whole, at the picture's own pixel size (D110-D112):
-;; it takes 64x64 and up, and a 16x16 arrow is therefore written into a 64x64
-;; transparent picture rather than cropped out of one.  A pointer that has to appear
-;; at a *different* size from its image -- an output at scale 2, a client whose cursor
-;; is buffer-scale 2 -- is the other half of the same rule: the image is scaled here,
-;; once, into the picture, so the commit stays one buffer pixel to one device pixel.
+;; A cursor plane shows a picture whole, at the picture's own pixel size: it takes
+;; 64x64 and up, so a 16x16 arrow is written into a 64x64 transparent picture
+;; rather than cropped out of one.  A pointer that has to appear at a size other
+;; than its image's -- an output at scale 2, a client whose cursor is buffer-scale
+;; 2 -- is the other half of the same rule: the image is scaled here, once, into
+;; the picture, so the commit stays one buffer pixel to one device pixel.
 ;;
-;; This is the reference renderer's scaling and it is deliberately inside the seam's
-;; implementation rather than behind a generic: the dma-buf pointer, which is the one
-;; image pixman cannot read, answers :SCENE and says so, so nothing here has to answer
-;; for a second implementation that does not exist yet.
+;; The scaling lives inside the seam's own implementation rather than behind a
+;; generic, because it needs no second implementation: the one image pixman cannot
+;; read, a dma-buf pointer, answers :SCENE and leaves the drawing to the scene.
 
 (defun %scale-premultiplied (source source-stride width height
                              dest dest-width dest-height)
-  "Scale WIDTH x HEIGHT premultiplied ARGB8888 at SOURCE into DEST; returns DEST.
+  "Scale the WIDTH x HEIGHT premultiplied ARGB8888 image at SOURCE into DEST.
 
-SOURCE is a foreign pointer to the image's first pixel, SOURCE-STRIDE its row size in
-bytes.  DEST is a Lisp octet vector that receives DEST-WIDTH x DEST-HEIGHT pixels; it
-must already hold that many octets, because the caller keeps it between frames and a
-function that allocated would cons on the pointer's path.
+SOURCE is a foreign pointer to the image's first pixel and SOURCE-STRIDE its row
+size in bytes.  DEST is a Lisp octet vector that receives DEST-WIDTH x
+DEST-HEIGHT pixels; it must already hold that many octets, because the caller
+keeps it between frames and a function that allocated would cons on the
+pointer's path.  Returns DEST.  Signals an error for a DEST that is too short or
+a size that is not positive.
 
-The op is SRC and not OVER: the vector may still hold the previous pointer, and a
-smaller image over a larger one has to replace it rather than blend with it -- the same
-reason the plane's buffer is cleared when the picture shrinks (D112).  Nearest
-neighbour, for COMPOSITE-BITMAP's reason: the ratio a pointer meets is an integer
-scale, and an arrow should stay an arrow."
+The operator is SRC rather than OVER: the vector may still hold the previous
+pointer, and a smaller image over a larger one has to replace it rather than
+blend with it, which is the same reason the plane's buffer is cleared when the
+picture shrinks.  Nearest neighbour, for COMPOSITE-BITMAP's reason: the ratio a
+pointer meets is an integer scale, and an arrow should stay an arrow."
   (let ((needed (* 4 dest-width dest-height)))
     (unless (>= (length dest) needed)
       (error "the destination holds ~D octets; ~Dx~D needs ~D"
@@ -578,10 +647,15 @@ scale, and an arrow should stay an arrow."
   dest)
 
 (defun scale-premultiplied-bitmap (source width height dest dest-width dest-height)
-  "Scale premultiplied ARGB8888 SOURCE octets into DEST octets; returns DEST.
+  "Scale the premultiplied ARGB8888 bitmap SOURCE into DEST octets; returns DEST.
 
-What the built-in arrow needs: its pixels are an octet vector already, and an output
-at scale 2 shows the 16x16 arrow at 32x32."
+SOURCE is a Lisp octet vector holding WIDTH x HEIGHT pixels.  DEST is an octet
+vector that receives DEST-WIDTH x DEST-HEIGHT pixels and must already hold that
+many.  Signals an error when SOURCE is too short for WIDTH x HEIGHT or a size is
+not positive.
+
+This is what the built-in arrow needs: its pixels are an octet vector already,
+and an output at scale 2 shows the 16x16 arrow at 32x32."
   (unless (>= (length source) (* 4 width height))
     (error "the source holds ~D octets; ~Dx~D needs ~D"
            (length source) width height (* 4 width height)))
@@ -590,10 +664,16 @@ at scale 2 shows the 16x16 arrow at 32x32."
 
 (defun scale-premultiplied-bitmap-rows (source stride width height
                                         dest dest-width dest-height)
-  "Scale premultiplied ARGB8888 rows at SOURCE into DEST octets; returns DEST.
+  "Scale the premultiplied ARGB8888 rows at SOURCE into DEST octets; returns DEST.
 
-What a client's shared-memory cursor needs: its image is a subrectangle of a pool with
-the driver's stride, so the rows are read through STRIDE and written packed."
+SOURCE is a foreign pointer to the image's first pixel, STRIDE its row size in
+bytes, and WIDTH x HEIGHT the part of it to read.  DEST, DEST-WIDTH and
+DEST-HEIGHT are as for SCALE-PREMULTIPLIED-BITMAP: a Lisp octet vector that
+receives DEST-WIDTH x DEST-HEIGHT packed pixels and must already hold them.
+
+This is what a client's shared-memory cursor needs: its image is a subrectangle
+of a pool with the driver's stride, so the rows are read through STRIDE and
+written packed."
   (%scale-premultiplied source stride width height dest dest-width dest-height))
 
 ;;; ---------------------------------------------------------------------------
@@ -601,7 +681,7 @@ the driver's stride, so the rows are read through STRIDE and written packed."
 ;;; ---------------------------------------------------------------------------
 ;;
 ;; The seam cannot instantiate a renderer it does not know, so the reference one
-;; announces itself here, once, when its own file loads.  MAKE-TARGET uses it
-;; whenever a caller does not name a renderer.
+;; announces itself here, once, when its own file loads.  MAKE-TARGET draws
+;; through it whenever a caller does not name a renderer.
 
 (setf cf.render:*reference-renderer* (make-pixman-renderer))

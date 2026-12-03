@@ -1,23 +1,26 @@
 ;;;; SPDX-FileCopyrightText: 2026 Edgar Denny
 ;;;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;;;
-;;;; Protocol XML -> CLOS metadata.
+;;;; Protocol XML to CLOS metadata.
 ;;;;
-;;;; Two parts.  A small, strict XML reader (the protocol corpus uses elements,
-;;;; attributes, text, comments and five entities -- nothing else, and a real
-;;;; XML library would be a dependency we cannot justify for that), and the
-;;;; schema built on top of it: interfaces, requests, events, arguments, enums.
+;;;; Two layers.  The first is a small, strict XML reader: the protocol corpus
+;;;; uses elements, attributes, text, comments and five entities and nothing
+;;;; else, so a full XML library would be a dependency the format does not
+;;;; justify.  The second builds the schema on top of it: protocols,
+;;;; interfaces, requests, events, arguments, enums and entries.
 ;;;;
-;;;; The schema keeps what the wire needs and nothing more:
+;;;; The schema keeps what the wire needs and what a caller wants to look up:
 ;;;;
-;;;;   - requests and events in document order, because the opcode IS the index;
-;;;;   - `since` on every message, for version gating;
-;;;;   - the libwayland signature of every message (docs/protocol-layer.md §4.1),
-;;;;     used as an oracle against `wayland-scanner` and for debug dumps, never
-;;;;     for runtime dispatch;
-;;;;   - descriptions, so the REPL can document an interface it just met.
+;;;;   - requests and events in document order, because the opcode is the index;
+;;;;   - SINCE on every message and enum entry, for version gating;
+;;;;   - the libwayland signature of every message (docs/protocol-layer.md §4),
+;;;;     an oracle against wayland-scanner and a debug aid, never the runtime
+;;;;     dispatch path;
+;;;;   - descriptions from the XML, so the REPL can document an interface it
+;;;;     has just met.
 ;;;;
-;;;; docs/protocol-layer.md §4, tests/unit/schema.lisp.
+;;;; The DEFINE-* forms register the same metadata from Lisp source; the code
+;;;; generator emits them, and a small protocol can be spelled out by hand.
 
 (in-package #:wayland.protocol)
 
@@ -33,6 +36,8 @@
                      (schema-error-origin condition)
                      (schema-error-detail condition)))))
 
+;; XML-ERROR covers malformed XML; INVALID-SCHEMA covers well-formed XML that
+;; breaks a schema rule, such as a missing required attribute.
 (define-condition xml-error (schema-error) ())
 (define-condition invalid-schema (schema-error) ())
 
@@ -59,17 +64,21 @@
 
 (defstruct (xml-element (:constructor make-xml-element (name attributes children)))
   (name "" :type string)
-  ;; (name . value) pairs, in document order, values entity-decoded
+  ;; (NAME . VALUE) pairs in document order; values are entity-decoded.
   (attributes nil :type list)
-  ;; strings (text) and xml-element instances, in document order
+  ;; Strings holding text, and XML-ELEMENT instances, in document order.
   (children nil :type list))
 
 (defun xml-attribute (element name)
   (cdr (assoc name (xml-element-attributes element) :test #'string=)))
 
 (defun parse-xml (string &key origin)
-  "Parse XML text into XML-ELEMENT trees.  Strict about structure, because a
-silently mis-parsed protocol is worse than a loud failure."
+  "Parse the XML text in STRING and return the root XML-ELEMENT.
+
+ORIGIN names the source in any error signalled, and defaults to NIL.  The reader
+accepts one root element, comments, processing instructions and doctype
+declarations, and rejects anything else; a silently mis-parsed protocol is worse
+than a loud failure."
   (let ((position 0)
         (size (length string)))
     (labels
@@ -99,8 +108,8 @@ silently mis-parsed protocol is worse than a loud failure."
              (unless end (fail "unterminated processing instruction"))
              (setf position (+ end 2))))
          (skip-markup-declaration ()
-           ;; <!DOCTYPE ...>; nothing in the corpus uses one, but refusing to
-           ;; parse it would be a strange place to draw the line.
+           ;; Doctype declarations: nothing in the corpus uses one, but there
+           ;; is no reason to refuse it.
            (let ((end (position #\> string :start position)))
              (unless end (fail "unterminated markup declaration"))
              (setf position (1+ end))))
@@ -163,8 +172,9 @@ silently mis-parsed protocol is worse than a loud failure."
                  (advance)
                  (decode-entities raw)))))
          (read-attributes ()
-           "Attributes up to and including the closing '>'.
-Returns (values attributes self-closing-p)."
+           "Read attributes up to and including the closing '>'.
+Returns two values: the (NAME . VALUE) attribute list in document order, and
+true when the tag is self-closing."
            (let ((attributes '()))
              (loop
                (skip-whitespace)
@@ -253,7 +263,8 @@ Returns (values attributes self-closing-p)."
         root))))
 
 (defun xml-elements (element name)
-  "The XML-ELEMENT children of ELEMENT named NAME, in document order."
+  "Return the XML-ELEMENT children of ELEMENT whose name is NAME, in document
+order."
   (remove-if-not (lambda (child)
                    (and (xml-element-p child)
                         (string= (xml-element-name child) name)))
@@ -266,7 +277,9 @@ Returns (values attributes self-closing-p)."
            (xml-element-children element)))
 
 (defun xml-text (element)
-  "All text below ELEMENT, concatenated.  Descriptions never nest elements."
+  "Return all text below ELEMENT, concatenated, including text inside nested
+elements.  Protocol descriptions never nest elements, so this is usually the
+description's own text."
   (with-output-to-string (out)
     (labels ((walk (node)
                (if (xml-element-p node)
@@ -286,19 +299,32 @@ Returns (values attributes self-closing-p)."
    (copyright :initarg :copyright :initform nil :reader protocol-copyright)
    (interfaces :initarg :interfaces :initform '() :reader protocol-interfaces)
    (source :initarg :source :initform nil :reader protocol-source))
-  (:documentation "One <protocol> element: a name, a copyright notice, interfaces."))
+  (:documentation "One <protocol> element: a wire name, a copyright notice and
+the interfaces it declares.
+
+NAME is the protocol's XML name, COPYRIGHT its <copyright> text, INTERFACES the
+WL-INTERFACE objects in document order, and SOURCE the file or string it was
+parsed from, for error messages."))
 
 (defclass wl-interface ()
   ((name :initarg :name :reader interface-name)
    (version :initarg :version :initform 1 :accessor interface-version)
-   ;; Document order; the position in each list is the opcode.
+   ;; Requests and events are in document order; the position in each list is
+   ;; the opcode.
    (requests :initarg :requests :initform '() :accessor interface-requests)
    (events :initarg :events :initform '() :accessor interface-events)
    (enums :initarg :enums :initform '() :accessor interface-enums)
    (summary :initarg :summary :initform nil :accessor interface-summary)
    (description :initarg :description :initform nil :accessor interface-description)
    (protocol :initarg :protocol :initform nil :accessor interface-protocol))
-  (:documentation "One <interface>: a version and two ordered message lists."))
+  (:documentation "One <interface> element: a name, a version and the messages
+it declares.
+
+NAME is the wire name such as \"wl_surface\".  VERSION is the highest version
+the interface implements.  REQUESTS and EVENTS are lists in document order, so a
+message's position is its opcode.  ENUMS holds the WL-ENUM objects, and SUMMARY,
+DESCRIPTION and PROTOCOL carry the XML summary, the description text and the
+owning WL-PROTOCOL."))
 
 (defclass wl-message ()
   ((name :initarg :name :reader message-name)
@@ -309,11 +335,19 @@ Returns (values attributes self-closing-p)."
    (summary :initarg :summary :initform nil :reader message-summary)
    (description :initarg :description :initform nil :reader message-description)
    (interface :initarg :interface :initform nil :accessor message-interface)
-   ;; The generic function, when the message came from a DEFINE-REQUEST or
-   ;; DEFINE-EVENT form.  Messages parsed straight from XML have no Lisp names
-   ;; yet, so this is NIL for them.
+   ;; The generic function defined by a DEFINE-REQUEST or DEFINE-EVENT form.
+   ;; Messages parsed straight from XML have no Lisp names, so this is NIL for
+   ;; them.
    (symbol :initarg :symbol :initform nil :reader message-symbol))
-  (:documentation "A <request> or an <event>; identical on the wire apart from direction."))
+  (:documentation "One <request> or <event>; the two are identical on the wire
+apart from direction.
+
+NAME is the wire name, OPCODE the message's index in its interface's request or
+event list, and KIND either :REQUEST or :EVENT.  ARGS holds the WL-ARG objects
+in wire order, SINCE the interface version that introduced the message, and
+INTERFACE the owning WL-INTERFACE.  SYMBOL is the generic function defined by
+DEFINE-REQUEST or DEFINE-EVENT, or NIL for a message parsed from XML with no
+Lisp name."))
 
 (defclass wl-arg ()
   ((name :initarg :name :reader arg-name)
@@ -344,7 +378,9 @@ Returns (values attributes self-closing-p)."
 ;;; ---------------------------------------------------------------------------
 
 (defun arg-type-character (arg)
-  "The libwayland signature character for ARG's type."
+  "Return the libwayland signature character for ARG's type: #\\i for :INT,
+#\\u for :UINT, #\\f for :FIXED, #\\s for :STRING, #\\o for :OBJECT, #\\n for
+:NEW-ID, #\\a for :ARRAY and #\\h for :FD."
   (ecase (arg-type arg)
     (:int #\i)
     (:uint #\u)
@@ -356,12 +392,15 @@ Returns (values attributes self-closing-p)."
     (:fd #\h)))
 
 (defun message-signature (message)
-  "The libwayland signature string, e.g. \"?oii\" or \"3?oii\".
+  "Return the libwayland signature string for MESSAGE, as in \"?oii\" or
+\"3?oii\".
 
-A message with `since` above 1 is prefixed with that version, exactly as
-wayland-scanner writes it: the signature then carries the version gate as well
-as the argument types.  Used as an oracle against wayland-scanner and for debug
-output; the runtime dispatches on generated readers, never on this string."
+Each argument contributes one character from ARG-TYPE-CHARACTER, preceded by
+\"?\" when it allows null.  A message whose SINCE is above 1 is prefixed with
+that version, exactly as wayland-scanner writes it, so the signature carries the
+version gate as well as the argument types.  Used as an oracle against
+wayland-scanner and for debug output; the runtime dispatches on generated
+readers, never on this string."
   (let ((body (with-output-to-string (out)
                 (dolist (arg (message-args message))
                   (when (arg-allow-null arg)
@@ -372,10 +411,13 @@ output; the runtime dispatches on generated readers, never on this string."
         body)))
 
 (defun message-interface-references (message)
-  "The interfaces a message's object arguments point at, in argument order.
+  "Return the interface names that MESSAGE's object arguments point at, in
+argument order.
 
-One entry per :object or :new-id argument: the interface name, or NIL for a
-new_id whose interface the client chooses (wl_registry.bind is the only one)."
+Each :OBJECT or :NEW-ID argument contributes the name from its XML INTERFACE
+attribute, or NIL when the XML names none: wl_registry.bind's bound object is
+the only new_id of that kind in the corpus, and wl_display.error's object_id is
+an object argument of that kind."
   (loop for arg in (message-args message)
         when (member (arg-type arg) '(:object :new-id))
           collect (arg-interface arg)))
@@ -398,7 +440,11 @@ new_id whose interface the client chooses (wl_registry.bind is the only one)."
                               (xml-element-name element) name text)))))))
 
 (defun parse-integer-text (text origin context)
-  "Enum values may be decimal or hexadecimal."
+  "Parse TEXT as an integer and return it, accepting decimal and 0x-prefixed
+hexadecimal.
+
+ORIGIN names the source in the error, and CONTEXT names the field being parsed;
+both appear in an INVALID-SCHEMA signal when TEXT is not a number."
   (handler-case
       (cond ((and (> (length text) 2) (string-equal "0x" text :end2 2))
              (parse-integer text :start 2 :radix 16))
@@ -411,7 +457,11 @@ new_id whose interface the client chooses (wl_registry.bind is the only one)."
     (and text (string= text "true"))))
 
 (defun element-documentation (element origin)
-  "Values (summary description) from ELEMENT's <description> child."
+  "Return the summary and description of ELEMENT's <description> child as two
+values, or NIL for each when the element has no description.
+
+ORIGIN is declared to match the other builders and ignored: a <description>
+cannot fail to parse."
   (declare (ignore origin))
   (let ((description (xml-first-element element "description")))
     (if (null description)
@@ -436,9 +486,10 @@ new_id whose interface the client chooses (wl_registry.bind is the only one)."
          (type (arg-type-keyword (xml-attribute element "type") origin))
          (interface (xml-attribute element "interface"))
          (allow-null (boolean-attribute element "allow-null")))
-    ;; An object or new_id argument may omit INTERFACE (wl_display.error's
-    ;; object_id does): the wire then says only "some object".  wayland-scanner
-    ;; emits NULL in the types array for it, and so do we.
+    ;; An object or new_id argument may omit INTERFACE, as wl_display.error's
+    ;; object_id does: the wire then says only "some object".  wayland-scanner
+    ;; emits NULL in its types array for such an argument, and so does this
+    ;; parser.
     (make-instance 'wl-arg
                    :name name
                    :type type
@@ -448,14 +499,18 @@ new_id whose interface the client chooses (wl_registry.bind is the only one)."
                    :summary (xml-attribute element "summary"))))
 
 (defun synthesize-registry-bind-arguments (args)
-  "wl_registry.bind is the one message whose XML does not match the wire.
+  "Return ARGS, adding the interface name and version to wl_registry.bind's
+argument list.
 
-The XML declares (name, id), but the client really sends the interface name and
-its version as well, because the server has to know what to instantiate:
-signature \"usun\".  wayland-scanner special-cases it, so we must too -- a
-generated client that sent \"un\" would be speaking a different protocol from
-every other client on the machine.  See wayland.xml's wl_registry.bind and
-libwayland's wayland-scanner.c."
+wl_registry.bind is the one message whose XML does not match the wire.  The XML
+declares (name, id), but the client really sends the interface name and its
+version as well, because the server has to know what to instantiate: the
+signature is \"usun\".  wayland-scanner special-cases this message and so must
+this parser; a client that sent \"un\" would be speaking a different protocol
+from every other client on the machine.  When ARGS is a uint followed by a
+new-id, the result is the uint, the interface string, the version uint and the
+new-id; any other ARGS is returned unchanged.  See wl_registry.bind in
+wayland.xml and wayland-scanner.c in libwayland."
   (if (and (= (length args) 2)
            (eq :uint (arg-type (first args)))
            (eq :new-id (arg-type (second args))))
@@ -567,7 +622,10 @@ libwayland's wayland-scanner.c."
   (protocol-from-xml (parse-xml string :origin origin) :source origin))
 
 (defun parse-protocol-file (path &key (register t))
-  "Parse one XML file into a WL-PROTOCOL, registering its interfaces by default."
+  "Parse the XML file at PATH into a WL-PROTOCOL and return it.
+
+The file is read as UTF-8.  REGISTER defaults to true, which installs the
+protocol's interfaces in the registry; pass NIL to parse without touching it."
   (let ((text (with-open-file (in path :direction :input
                                        :external-format :utf-8)
                 (let ((buffer (make-string (file-length in))))
@@ -581,17 +639,21 @@ libwayland's wayland-scanner.c."
 ;;; ---------------------------------------------------------------------------
 
 (defvar *interfaces* (make-hash-table :test #'equal)
-  "Interface name -> WL-INTERFACE, across every loaded protocol.")
+  "Maps an interface wire name to its WL-INTERFACE, across every loaded
+protocol.")
 
 (defvar *interface-symbols* (make-hash-table :test #'equal)
-  "Interface symbol name (\"WL-SURFACE\") -> WL-INTERFACE, for the define-* forms.")
+  "Maps an interface's symbol name, such as \"WL-SURFACE\", to its WL-INTERFACE,
+as the DEFINE-* forms use it.")
 
 (defvar *protocols* '()
-  "Loaded WL-PROTOCOL objects, most recent first.")
+  "The loaded WL-PROTOCOL objects, most recent first.")
 
 (defun register-protocol (protocol)
-  "Install PROTOCOL's interfaces.  Re-registering replaces, which is what hot
-reload of the protocol corpus wants."
+  "Install PROTOCOL's interfaces under their wire names and return PROTOCOL.
+
+Registering an interface that is already present replaces it, which is what a
+reload of the protocol corpus needs."
   (pushnew protocol *protocols* :test #'eq)
   (dolist (interface (protocol-interfaces protocol))
     (setf (gethash (interface-name interface) *interfaces*) interface))
@@ -605,7 +667,10 @@ reload of the protocol corpus wants."
   protocol)
 
 (defun find-interface (name)
-  "The interface called NAME (a string or symbol designator), or NIL."
+  "Return the registered WL-INTERFACE whose wire name is NAME, or NIL.
+
+NAME is coerced with STRING, so it must already be in wire form, \"wl_surface\";
+WIRE-NAME-OF converts a Lisp-style symbol to that form."
   (gethash (string name) *interfaces*))
 
 (defun resolve-interface (name)
@@ -613,7 +678,7 @@ reload of the protocol corpus wants."
       (schema-fail nil "no loaded protocol defines interface ~A" name)))
 
 (defun registered-interfaces ()
-  "Every registered interface, sorted by name."
+  "Return every registered interface in a new list, sorted by wire name."
   (sort (loop for interface being the hash-values of *interfaces*
                collect interface)
         #'string< :key #'interface-name))
@@ -628,13 +693,13 @@ reload of the protocol corpus wants."
 ;;; define-* forms
 ;;; ---------------------------------------------------------------------------
 ;;;
-;;; These are what the code generator emits (WAYLAND.CODEGEN) and what a human
-;;; writes when a protocol is small enough to spell out.  Each registers schema
-;;; metadata and defines the names a compositor or client wants to mention: a
-;;; version constant, an opcode constant, an enum constant, and a generic
-;;; function per message to specialise.
+;;; These forms are what the code generator (WAYLAND.CODEGEN) emits, and what a
+;;; human writes when a protocol is small enough to spell out.  Each registers
+;;; schema metadata and defines the names a compositor or client wants to
+;;; mention: a version constant, an opcode constant, an enum constant, and a
+;;; generic function per message that a server specialises and a client calls.
 ;;;
-;;; Lookup goes through the interface's *symbol name*, so a generated file can
+;;; Lookup goes through the interface's symbol name, so a generated file can
 ;;; define wl-surface in package WAYLAND while another protocol refers to the
 ;;; same interface by the string "wl_surface" in an :interface option.
 
@@ -645,16 +710,22 @@ reload of the protocol corpus wants."
                    symbol)))
 
 (defun wire-name-of (symbol)
-  "wl-surface -> \"wl_surface\"."
+  "Return the wire name for SYMBOL: its name lowercased, with dashes replaced
+by underscores, so WL-SURFACE becomes \"wl_surface\"."
   (string-downcase (substitute #\_ #\- (symbol-name symbol))))
 
 (defun lisp-name-of (wire-name)
-  "wl_surface -> wl-surface."
+  "Return the Lisp-style name for WIRE-NAME, the inverse of WIRE-NAME-OF.
+
+WIRE-NAME is a string in wire form, such as \"wl_surface\"; its underscores
+become dashes and the result is lowercased."
   (string-downcase (substitute #\- #\_ wire-name)))
 
 (defun wire-name-string (lisp-name)
-  "wl-surface -> \"wl_surface\".  The inverse of LISP-NAME-OF, for symbols whose
-names are written in Lisp style and need to go back on the wire."
+  "Return the wire name for LISP-NAME, the inverse of LISP-NAME-OF.
+
+LISP-NAME is a string in Lisp style, such as \"wl-surface\"; its dashes become
+underscores and the result is lowercased."
   (string-downcase (substitute #\_ #\- lisp-name)))
 
 (defun option-value (options key &optional default)
@@ -662,7 +733,10 @@ names are written in Lisp style and need to go back on the wire."
     (if option (second option) default)))
 
 (defun split-dotted-symbol (symbol)
-  "wl-surface.error -> (values \"WL-SURFACE\" \"ERROR\")."
+  "Split SYMBOL's dotted interface.message name and return two values.
+
+WL-SURFACE.ERROR yields \"WL-SURFACE\" and \"ERROR\"; a name without a dot
+signals INVALID-SCHEMA."
   (let* ((name (symbol-name symbol))
          (dot (position #\. name)))
     (unless dot
@@ -670,7 +744,8 @@ names are written in Lisp style and need to go back on the wire."
     (values (subseq name 0 dot) (subseq name (1+ dot)))))
 
 (defun message-wire-name (symbol)
-  "wl-surface.attach -> \"attach\"."
+  "Return the message part of SYMBOL's dotted name, so WL-SURFACE.ATTACH yields
+\"attach\"."
   (nth-value 1 (split-dotted-symbol symbol)))
 
 ;; Constant names are built as strings so the code generator can print the same
@@ -703,10 +778,15 @@ names are written in Lisp style and need to go back on the wire."
       interface)))
 
 (defmacro define-interface (symbol &body options)
-  "Register an interface and define +INTERFACE-VERSION+.
+  "Register an interface and define its version constant.
 
-OPTIONS: (:version N), (:wire-name \"wl_surface\"), (:documentation \"...\").
-The wire name defaults to the symbol with its dash replaced by an underscore."
+SYMBOL is the interface's Lisp name, such as WL-SURFACE, and the wire name
+defaults to it.  OPTIONS is a list of pairs: (:version N) defaults to 1, and a
+version that differs from an already registered interface of the same wire name
+signals CONFLICTING-INTERFACE; (:wire-name \"wl_surface\") defaults to SYMBOL's
+name with dashes replaced by underscores; and (:documentation \"...\") defaults
+to the empty string.  The version constant is named after the wire name, by
+default +WL-SURFACE-VERSION+."
   (let ((version (option-value options :version 1))
         (wire-name (option-value options :wire-name (wire-name-of symbol)))
         (documentation (option-value options :documentation "")))
@@ -737,8 +817,13 @@ The wire name defaults to the symbol with its dash replaced by an underscore."
     enum))
 
 (defmacro define-enum (symbol options &body entries)
-  "Register an enum (wl-surface.error) and define one constant per entry:
-+wl-surface-error-invalid-scale+."
+  "Register an enum and define one constant per entry.
+
+SYMBOL is the dotted interface.enum name, such as WL-SURFACE.ERROR.  OPTIONS is
+a property list; (:bitfield T) marks the enum as a bitfield and defaults to
+false.  ENTRIES is a list of (NAME VALUE :since N :summary \"...\") forms, where
+:since defaults to 1, and each one defines a constant such as
++WL-SURFACE-ERROR-INVALID-SCALE+ with VALUE."
   (multiple-value-bind (interface-name enum-name) (split-dotted-symbol symbol)
     (let ((interface-symbol (intern interface-name *package*))
           (wire-enum (wire-name-string enum-name))
@@ -759,34 +844,37 @@ The wire name defaults to the symbol with its dash replaced by an underscore."
                  collect `(defconstant
                               ,(intern (enum-constant-name
                                         (lisp-name-of (wire-name-of interface-symbol))
-                                        ;; Both names are on the wire, so both
+                                        ;; Both names are wire names, so both
                                         ;; need converting: an enum called
-                                        ;; keymap_format that is defined as
-                                        ;; +WL-KEYBOARD-KEYMAP_FORMAT-...+ is not
-                                        ;; the symbol the generated package
-                                        ;; exports, and every user of the
-                                        ;; constant gets an unbound variable.
+                                        ;; keymap_format whose constant was
+                                        ;; +WL-KEYBOARD-KEYMAP_FORMAT-...+ would
+                                        ;; not be the symbol the generated
+                                        ;; package exports, and every user of
+                                        ;; the constant would get an unbound
+                                        ;; variable.
                                         (lisp-name-of wire-enum)
                                         (lisp-name-of (string-downcase (symbol-name name))))
                                        *package*)
                             ,value))))))
 
 (defun parameter-names (arguments kind)
-  "The generic function lambda list: (object arg1 arg2 ...).
+  "Return the generic function lambda list for ARGUMENTS, of the form
+(OBJECT ARG1 ARG2 ...).
 
-NEW_ID arguments are left out of a request's lambda list.  The wire carries an
-id, but neither side takes one as an argument: the sender allocates it (a client
-from its own id range, a server from its range) and the dispatch layer hands
-back the created object.  A client calls
+KIND is :REQUEST or :EVENT.  NEW-ID arguments are left out of a request's lambda
+list: the wire carries an id, but neither side takes one as an argument.  The
+sender allocates it (a client from its own id range, a server from its range)
+and the dispatch layer hands back the created object, so a client calls
 
   (wl-registry.bind registry name interface version)
 
-and gets the bound proxy; a compositor specialises the same function and creates
-the resource.  Events keep every argument, because there the *sender* chose the
-id and the receiver must learn it (wl_data_device.data_offer).
+and gets the bound proxy, while a compositor specialises the same function and
+creates the resource.  Events keep every argument, because there the sender
+chose the id and the receiver must learn it (wl_data_device.data_offer).
 
 Duplicate or reserved names are replaced: OBJECT is the first parameter, and T
-and NIL cannot be parameters at all."
+and NIL cannot be parameters at all.  A replaced parameter is named ARG<N> after
+its position in the argument list."
   (let ((object (intern "OBJECT" *package*))
         (used (list "OBJECT"))
         (names '()))
@@ -853,10 +941,14 @@ and NIL cannot be parameters at all."
                         ,(option-value options :documentation)))))
 
 (defmacro define-request ((message-symbol interface-symbol opcode) arguments &body options)
-  "Register a request and define wl-surface.attach as a generic function.
+  "Register a request as a generic function and define its opcode constant.
 
-The generic function is the handler a compositor specialises (server side) and
-the callable a client uses (client side): one schema, two directions."
+(MESSAGE-SYMBOL INTERFACE-SYMBOL OPCODE) gives the Lisp name, the interface it
+belongs to, and its index in the interface's request list.  ARGUMENTS is the
+argument specification list, and OPTIONS may hold (:documentation \"...\") and
+(:since N).  The generic function is the handler a compositor specialises on the
+server side and the callable a client uses on the client side: one schema, two
+directions."
   `(define-message :request ,message-symbol ,interface-symbol ,opcode ,arguments
                    ,@options))
 

@@ -4,31 +4,33 @@
 ;;;; wl_seat version 4, with wl_pointer, wl_keyboard and wl_touch
 ;;;; (docs/framework.md §5).
 ;;;;
-;;;; Version 4 is a deliberate ceiling (D27): it is the newest version whose
-;;;; every request and event this slice can honour.  v5 adds wl_pointer.frame and
-;;;; wl_seat.release, v6 adds axis_source/wheel-tilt, v7+ adds high-resolution
-;;;; scroll and keyboard v10's "repeated" state -- advertising them would mean
-;;;; promising events we never send.  The version gate in SEND-EVENT is what makes
-;;;; that promise checkable rather than aspirational.
+;;;; Version 4 is a deliberate ceiling: it is the newest version whose every
+;;;; request and event this server can honour.  Version 5 adds wl_pointer.frame,
+;;;; axis_source, axis_stop and wl_seat.release, version 6 wheel tilt, version 8
+;;;; high-resolution scroll, and version 10 the "repeated" key state;
+;;;; advertising them would promise events that are never sent.  The version
+;;;; gate in SEND-EVENT is what makes that promise checkable rather than
+;;;; aspirational.
 ;;;;
 ;;;; The shape of the file follows the protocol:
 ;;;;
-;;;;   the seat     capabilities, name, keymap, focus, and the four injectors a
+;;;;   the seat     capabilities, name, keymap, focus, and the injectors a
 ;;;;                backend calls (key, pointer motion/button/axis)
 ;;;;   wl_seat      get_pointer / get_keyboard / get_touch, and the initial events
 ;;;;   wl_pointer   set_cursor (recorded, and announced: SEAT-CURSOR-CHANGED)
-;;;;   wl_keyboard  keymap fd + repeat_info, enter/leave/key/modifiers
+;;;;   wl_keyboard  keymap fd plus repeat_info, enter/leave/key/modifiers
 ;;;;   wl_touch     created and released; nothing injects it
 ;;;;
-;;;; Input policy is elsewhere on purpose: which surface is focused, what a key
-;;;; means, and whether a click starts a grab are the compositor's business.  The
-;;;; seat only guarantees that what the backend says happened reaches exactly the
+;;;; Input policy lives elsewhere on purpose: which surface is focused, what a
+;;;; key means, and whether a click starts a grab are the compositor's business.
+;;;; The seat guarantees that what the backend reports reaches exactly the
 ;;;; client that has focus, in the order the protocol requires.
 
 (in-package #:wayland.server)
 
 (defconstant +seat-version+ 4
-  "The newest wl_seat whose every request and event this slice implements (D27).
+  "The wl_seat version this server advertises: the newest version whose every
+request and event it implements.
 
 A wl_pointer, wl_keyboard or wl_touch created from a v4 seat is v4 too: the
 client asks for the version its seat has, and version 4 is the last one without
@@ -39,14 +41,21 @@ wl_pointer.frame or wl_seat.release.")
 ;;; ---------------------------------------------------------------------------
 
 (defun make-seat (display &key (name "seat0") (capabilities 0))
-  "A seat for DISPLAY with no keymap yet; ADD-SEAT-GLOBAL publishes it."
+  "Create a seat for DISPLAY with no keymap yet; ADD-SEAT-GLOBAL publishes it.
+
+DISPLAY is the display whose serials and globals the seat belongs to.  NAME is
+the seat's wl_seat.name and defaults to \"seat0\".  CAPABILITIES is a bitmask of
++WL-SEAT-CAPABILITY-*+ and defaults to 0, no device attached.  Returns the new
+SEAT; until SET-SEAT-KEYMAP is called it has no keymap, which is a valid state
+while a backend is still starting."
   (make-instance 'seat :display display :name name :capabilities capabilities))
 
 (defun add-seat-global (display seat &key (version +seat-version+))
-  "Register SEAT as a global; returns the GLOBAL.
+  "Publish SEAT as the \"wl_seat\" global on DISPLAY and return the GLOBAL.
 
-The bind function is where a client's wl_seat learns which seat it is: the
-initial events (name, then capabilities) go out in BIND-SEAT-RESOURCE."
+VERSION is the wl_seat version advertised and defaults to +SEAT-VERSION+.  Each
+client bind runs BIND-SEAT-RESOURCE, which is where that client's wl_seat learns
+which seat it is: the initial events (name, then capabilities) go out there."
   (add-global display
               :interface "wl_seat"
               :version version
@@ -55,7 +64,10 @@ initial events (name, then capabilities) go out in BIND-SEAT-RESOURCE."
               :bind (lambda (resource) (bind-seat-resource seat resource))))
 
 (defun bind-seat-resource (seat resource)
-  "Send the seat's initial events, in the order clients expect (name, caps)."
+  "Send the seat's initial events in the order clients expect: name, then caps.
+
+RESOURCE is the client's wl_seat, and its seat slot is filled in here.  Returns
+RESOURCE."
   (setf (seat-resource-seat resource) seat)
   (push resource (seat-bindings seat))
   (wl-seat.name resource (seat-name seat))
@@ -66,22 +78,31 @@ initial events (name, then capabilities) go out in BIND-SEAT-RESOURCE."
   resource)
 
 (defun seat-bindings-of (seat client)
-  "The client's wl_seat resources, or NIL if it never bound the seat."
+  "The wl_seat resources CLIENT has bound on SEAT, or NIL if it has none."
   (remove-if-not (lambda (binding) (eq (resource-client binding) client))
                  (seat-bindings seat)))
 
 (defun seat-client-resources (seat client accessor)
-  "Every POINTER/KEYBOARD/TOUCH of CLIENT on SEAT, from its bindings."
+  "Every pointer, keyboard or touch CLIENT has on SEAT, from its bindings.
+
+ACCESSOR is one of SEAT-RESOURCE-POINTERS, SEAT-RESOURCE-KEYBOARDS or
+SEAT-RESOURCE-TOUCHES; it is called on each of the client's bindings and the
+resulting lists are appended."
   (loop for binding in (seat-bindings-of seat client)
         append (funcall accessor binding)))
 
 (defun seat-capabilities-changed (seat)
-  "Re-advertise what the seat can do.  Called when a device appears or goes."
+  "Re-advertise the seat's capabilities to every client that bound it.
+
+Called when a device appears or goes away.  Bindings that are already destroyed
+are skipped.  Returns the current capability bitmask."
   (dolist (binding (seat-bindings seat))
     (unless (resource-destroyed-p binding)
       (wl-seat.capabilities binding (seat-capabilities seat))))
   (seat-capabilities seat))
 
+;; The entry point for a backend that learns the whole device set at once:
+;; record the new mask, then tell every binding.
 (defun set-seat-capabilities (seat capabilities)
   (setf (seat-capabilities seat) capabilities)
   (seat-capabilities-changed seat))
@@ -91,10 +112,13 @@ initial events (name, then capabilities) go out in BIND-SEAT-RESOURCE."
 ;;; ---------------------------------------------------------------------------
 
 (defun keymap-memfd (text)
-  "TEXT in a sealed-away memfd, NUL-terminated as the XKB format requires.
+  "A descriptor holding TEXT, NUL-terminated as the XKB format requires.
 
-wl_keyboard.keymap's payload is a null-terminated string, and the size includes
-the terminator -- a client that maps only `size` octets and passes them to
+TEXT is the keymap source.  Returns two values: the descriptor, sized one octet
+past TEXT, and that size.
+
+wl_keyboard.keymap's payload is a NUL-terminated string, and the size includes
+the terminator -- a client that maps only SIZE octets and passes them to
 xkb_keymap_new_from_string must find its terminator inside the mapping."
   (let* ((octets (sb-ext:string-to-octets text :external-format :utf-8))
          (size (1+ (length octets)))
@@ -107,8 +131,8 @@ xkb_keymap_new_from_string must find its terminator inside the mapping."
       (unwind-protect
            (progn
              (wayland.ffi:write-mapped-octets mapping 0 octets)
-             ;; The terminator: a fresh memfd is zero-filled, but saying so costs
-             ;; one octet and removes the doubt.
+             ;; The terminator: a fresh memfd is zero-filled, but writing it
+             ;; costs one octet and removes the doubt.
              (wayland.ffi:write-mapped-octets mapping (length octets)
                                               (make-array 1 :element-type '(unsigned-byte 8)
                                                             :initial-element 0)))
@@ -116,24 +140,32 @@ xkb_keymap_new_from_string must find its terminator inside the mapping."
     (values fd size)))
 
 (defun send-keymap (keyboard)
-  "Send wl_keyboard.keymap (with the descriptor) and then repeat_info.
+  "Send wl_keyboard.keymap to KEYBOARD, then wl_keyboard.repeat-info.
 
-The descriptor is created here, queued on the client's out buffer, and closed by
-FLUSH-CLIENT once it has travelled: SCM_RIGHTS duplicates it into the client, and
-our copy is ours no more (docs/protocol-layer.md §2)."
+KEYBOARD is one client's wl_keyboard.  Nothing is sent when the seat has no
+keymap yet.  The descriptor is created here, queued on the client's output
+buffer and closed by FLUSH-CLIENT once it has travelled: SCM_RIGHTS duplicates
+it into the client, and the original stays ours (docs/protocol-layer.md §2).
+Returns KEYBOARD."
   (let* ((seat (keyboard-seat keyboard))
          (text (seat-keymap seat)))
     (when text
       (multiple-value-bind (fd size) (keymap-memfd text)
         (wl-keyboard.keymap keyboard +wl-keyboard-keymap-format-xkb-v1+ fd size)))
-    ;; repeat_info is since 4 and the seat advertises exactly 4, so a keyboard
+    ;; repeat_info is version 4 and the seat advertises exactly 4, so a keyboard
     ;; that heard the keymap hears the repeat settings too -- before any key.
     (when (>= (resource-version keyboard) 4)
       (wl-keyboard.repeat-info keyboard (seat-repeat-rate seat) (seat-repeat-delay seat)))
     keyboard))
 
 (defun set-seat-keymap (seat text &key repeat-rate repeat-delay)
-  "Give every keyboard on SEAT keymap TEXT, then the new repeat settings."
+  "Give SEAT the keymap TEXT and, optionally, new repeat settings.
+
+TEXT is the XKB keymap text; it is stored on the seat and sent to every keyboard
+now present, and to every keyboard created later.  REPEAT-RATE is keys per
+second and REPEAT-DELAY the milliseconds before the first repeat; either may be
+NIL, which leaves the seat's current value alone.  Every keyboard hears the
+keymap and then repeat_info.  Returns TEXT."
   (setf (seat-keymap seat) text)
   (when repeat-rate (setf (seat-repeat-rate seat) repeat-rate))
   (when repeat-delay (setf (seat-repeat-delay seat) repeat-delay))
@@ -148,40 +180,47 @@ our copy is ours no more (docs/protocol-layer.md §2)."
 
 (defgeneric seat-focus-changed (seat surface has-focus)
   (:documentation
-   "SURFACE gained (HAS-FOCUS true) or lost keyboard focus.
+   "Called when SURFACE gains or loses keyboard focus, HAS-FOCUS saying which.
 
 The default does nothing: a transport-only server has no policy.  A compositor
-specialises this to send `xdg_toplevel.configure` with the activated state, which
-is the only way a client learns it is focused (docs/framework.md §5).")
+specialises this to send xdg_toplevel.configure with the activated state, which
+is the only way a client learns that its toplevel is focused
+(docs/framework.md §5).  The call comes after the wl_keyboard enter and leave
+events for the change have been sent.")
   (:method (seat surface has-focus)
     (declare (ignore seat surface has-focus))
     nil))
 
 (defgeneric seat-cursor-changed (seat pointer surface)
   (:documentation
-   "POINTER's cursor image is now SURFACE, or NIL when the client hid it.
+   "Called when POINTER's cursor image becomes SURFACE, or NIL when hidden.
 
-The default does nothing: a transport-only server does not draw a cursor, and set_cursor
-is recorded whether or not anyone acts on it.  A compositor specialises this because the
-request is the only place a surface is named as the pointer's image -- and a surface with
-a buffer and no shell role is otherwise something a compositor composites (D40).")
+The default does nothing: a transport-only server draws no cursor, and
+set_cursor is recorded whether or not anyone acts on it.  A compositor
+specialises this because the request is the only place a surface is named as the
+pointer's image, and a cursor surface -- a surface with a buffer and no shell
+role -- is otherwise something a compositor composites as if it were a window.")
   (:method (seat pointer surface)
     (declare (ignore seat pointer surface))
     nil))
 
 (defun seat-keyboard-for-client (seat client)
-  "The keyboards CLIENT has on SEAT; each one gets its own enter/leave."
+  "The keyboards CLIENT has on SEAT, gathered through its bindings.
+
+Each keyboard object is independent and receives its own enter and leave."
   (seat-client-resources seat client #'seat-resource-keyboards))
 
 (defun seat-pointer-for-client (seat client)
   (seat-client-resources seat client #'seat-resource-pointers))
 
 (defun send-keyboard-enter (keyboard surface serial)
-  "(Re)send wl_keyboard.enter, then modifiers, then the keys already down.
+  "Send wl_keyboard.enter to KEYBOARD, then wl_keyboard.modifiers.
 
-The order is the protocol's: enter, then modifiers, then nothing else until a key
-arrives.  A client that gains focus while a key is held must see that key in the
-array or it will think the key is up."
+SURFACE is the surface being entered and SERIAL the focus-change serial the two
+events carry.  The enter event carries the keys the seat has logically down: a
+client that gains focus while a key is held must see that key in the array or
+it will think the key is up.  Modifiers follow with the same serial, as the
+protocol requires.  The keyboard's surface slot is updated here."
   (let* ((seat (keyboard-seat keyboard))
          (keys (seat-pressed-keys seat)))
     (wl-keyboard.enter keyboard serial surface
@@ -194,23 +233,30 @@ array or it will think the key is up."
     (setf (keyboard-surface keyboard) surface)))
 
 (defun valid-serial-p (seat serial)
-  "Was SERIAL issued recently by this seat's display?
+  "Was SERIAL recently issued by SEAT's display?
 
-Selections, popup grabs and interactive move/resize all name a serial, and the
-only thing that makes the number meaningful is that *we* produced it in response
-to an input event.  A client that invents one, or replays one from a previous
-interaction, is refused (D33).  Focus is deliberately not part of this predicate:
-whether the asking surface has the pointer is a separate question, and the shell
-asks both."
+SEAT supplies the display and SERIAL is the number a client named.  The return
+value is true when the display issued SERIAL recently, and NIL otherwise.
+
+Selections, popup grabs and interactive move or resize all name a serial, and
+the only thing that makes the number meaningful is that this server produced it
+in response to an input event.  A client that invents one, or replays one from a
+previous interaction, is refused.  Focus is deliberately not part of this
+predicate: whether the asking surface has the pointer is a separate question,
+and the shell asks both."
   (display-valid-serial-p (seat-display seat) serial))
 
 (defun set-keyboard-focus (seat surface &optional serial)
   "Give keyboard focus to SURFACE (or NIL) and tell both sides.
 
-The keyboards of the client that owns SURFACE hear `enter`; the keyboards that
-had focus hear `leave`; every other client hears nothing.  Doing it here, once,
-is what stops enter/leave and the compositor's `set_activated` from drifting
-apart -- both hang off this call."
+SURFACE is the surface gaining focus.  SERIAL is the serial the enter and leave
+events carry; NIL takes a fresh one from the display.
+
+The keyboards of the client that owns SURFACE hear enter; the keyboards that
+had focus hear leave; every other client hears nothing.  SEAT-FOCUS-CHANGED is
+called for the old and the new surface once the events are out.  Doing all of it
+here, in one call, keeps enter/leave and the compositor's set_activated from
+drifting apart.  Returns the serial used."
   (let ((serial (or serial (display-next-serial (seat-display seat))))
         (old (seat-keyboard-focus seat)))
     (unless (eq old surface)
@@ -233,7 +279,16 @@ apart -- both hang off this call."
     serial))
 
 (defun set-pointer-focus (seat surface x y &optional serial)
-  "Give pointer focus to SURFACE at (X, Y), or clear it when SURFACE is NIL."
+  "Give pointer focus to SURFACE at (X, Y), or clear it when SURFACE is NIL.
+
+SURFACE is the surface under the pointer.  X and Y are its surface-local
+coordinates, recorded on the seat so a later pointer can be told where it is.
+SERIAL is the serial the enter and leave events carry; NIL takes a fresh one
+from the display.
+
+Nothing is sent when both the focus and the position are unchanged.  The
+pointers of the client that owns the old surface hear leave, and the pointers of
+the client that owns the new surface hear enter.  Returns the serial used."
   (let ((serial (or serial (display-next-serial (seat-display seat))))
         (old (seat-pointer-focus seat)))
     (unless (and (eq old surface) (eql x (seat-pointer-x seat))
@@ -257,7 +312,11 @@ apart -- both hang off this call."
 ;;; ---------------------------------------------------------------------------
 
 (defun seat-time ()
-  "Milliseconds, the unit every input event carries (wl_callback.done's unit)."
+  "The current time in milliseconds, the unit every input event carries.
+
+A wl_pointer or wl_keyboard event's time is a 32-bit millisecond timestamp, and
+FRAME-TIMESTAMP supplies it wrapped at 32 bits, the same source wl_callback.done
+uses."
   (frame-timestamp))
 
 (defun send-key-event (seat keycode state
@@ -268,9 +327,16 @@ apart -- both hang off this call."
                          (group (seat-group seat)))
   "Deliver one key to the focused client, then the modifier state it produced.
 
-KEYCODE is the evdev key code (the keymap's keycodes are evdev + 8; the client
-does the addition, which is what the `xkb_v1` format's documentation means).
-Returns the serial, or NIL when nothing has keyboard focus."
+KEYCODE is the evdev key code; under the xkb_v1 format a client adds 8 to get
+the XKB keycode.  STATE is :PRESSED or :RELEASED.  TIME defaults to SEAT-TIME.
+MODS-DEPRESSED, MODS-LATCHED, MODS-LOCKED and GROUP default to the seat's
+current modifier state.  Returns the serial, or NIL when nothing has keyboard
+focus.
+
+Focus alone is not enough: a surface whose client has no keyboard object gets
+nothing, and the other keyboards on the seat do not hear it either.  The pressed
+keys and the modifier state are recorded before the events go out, so that a
+later enter carries an array that agrees with what was sent."
   (let ((surface (seat-keyboard-focus seat)))
     (unless surface
       (return-from send-key-event nil))
@@ -301,7 +367,11 @@ Returns the serial, or NIL when nothing has keyboard focus."
         serial))))
 
 (defun send-pointer-motion (seat x y &key (time (seat-time)))
-  "Move the pointer to (X, Y) in focus-surface coordinates."
+  "Move the pointer to (X, Y) in focus-surface coordinates.
+
+X and Y are surface-local coordinates and are recorded on the seat.  TIME
+defaults to SEAT-TIME.  Returns true when the seat has a pointer focus, and NIL
+when it has none."
   (let ((surface (seat-pointer-focus seat)))
     (unless surface
       (return-from send-pointer-motion nil))
@@ -313,10 +383,14 @@ Returns the serial, or NIL when nothing has keyboard focus."
     t))
 
 (defun send-pointer-button (seat button state &key (time (seat-time)))
-  "A pointer button press or release.  Returns the serial (for grabs and clicks).
+  "Deliver a pointer button press or release to the focused client.
+
+BUTTON is the evdev button code, STATE is :PRESSED or :RELEASED, and TIME
+defaults to SEAT-TIME.  Returns the serial of the event, suitable for a grab or
+a click, or NIL when nothing has pointer focus.
 
 The seat remembers which buttons are down: a grab started from a middle-button
-drag must end on the middle button, and 'which button is down' is state the seat
+drag must end on the middle button, and which button is down is state the seat
 owns, not something a grab can infer from the event that started it."
   (let ((surface (seat-pointer-focus seat)))
     (unless surface
@@ -335,7 +409,11 @@ owns, not something a grab can infer from the event that started it."
       serial)))
 
 (defun send-pointer-axis (seat axis value &key (time (seat-time)))
-  "One axis event.  AXIS is :vertical or :horizontal; VALUE is in surface units."
+  "Deliver one axis event to the focused client.
+
+AXIS is :VERTICAL or :HORIZONTAL.  VALUE is the scroll amount in surface units
+and TIME defaults to SEAT-TIME.  Returns true when the seat has a pointer focus,
+and NIL when it has none."
   (let ((surface (seat-pointer-focus seat)))
     (unless surface
       (return-from send-pointer-axis nil))
@@ -353,7 +431,20 @@ owns, not something a grab can infer from the event that started it."
 ;;; ---------------------------------------------------------------------------
 
 (defmethod wl-seat.get-pointer ((binding seat-resource))
-  "Create a wl_pointer for this client.  Requires the capability, ever."
+  "Create a wl_pointer for the binding's client and return it.
+
+Signals a protocol error (+WL-SEAT-ERROR-MISSING-CAPABILITY+) when the seat's
+current capability bitmask lacks the pointer bit.  The new pointer takes the
+binding's version, so a v4 seat yields a v4 wl_pointer, and it is recorded on
+the binding.
+
+When the seat already has a pointer focus and that surface belongs to the same
+client, the pointer receives enter at once with the seat's recorded position: a
+fresh pointer should not have to wait for the next motion to learn where it is.
+Object ids mean nothing across connections, so no enter is sent for another
+client's surface -- that would name whatever now holds the id in the new
+client's table (weston-terminal's shm pool, in the failure that put this guard
+here).  Until an enter arrives the pointer is simply blank."
   (let* ((seat (seat-resource-seat binding))
          (client (resource-client binding)))
     (unless (logtest +wl-seat-capability-pointer+ (seat-capabilities seat))
@@ -371,13 +462,9 @@ owns, not something a grab can infer from the event that started it."
       (push pointer (seat-resource-pointers binding))
       (log-message :debug "client ~D: wl_pointer ~D created"
                    (client-id client) (resource-id pointer))
-      ;; A pointer created while the seat already has focus must not have to wait
-      ;; for the next motion to learn where it is -- but only when the focus is a
-      ;; surface of *this* client: an object id means nothing across connections, so
-      ;; telling a new client about somebody else's surface names whatever now holds
-      ;; that id in its own table (weston-terminal's shm pool, in the bug that put
-      ;; this guard here: "invalid object (3), type (wl_shm_pool), message
-      ;; enter(uoff)").  Until it gets a real enter, the pointer is simply blank.
+      ;; Only a surface of *this* client can be named here: an object id means
+      ;; nothing across connections.  The docstring records the failure that put
+      ;; this guard here.
       (let ((focus (seat-pointer-focus seat)))
         (when (and focus (eq (resource-client focus) client))
           (wl-pointer.enter pointer (display-next-serial (seat-display seat))
@@ -386,7 +473,17 @@ owns, not something a grab can infer from the event that started it."
       pointer)))
 
 (defmethod wl-seat.get-keyboard ((binding seat-resource))
-  "Create a wl_keyboard and send its keymap, then repeat_info."
+  "Create a wl_keyboard, send it the keymap and repeat info, and return it.
+
+Signals a protocol error (+WL-SEAT-ERROR-MISSING-CAPABILITY+) when the seat's
+current capability bitmask lacks the keyboard bit.  The keyboard takes the
+binding's version and is recorded on the binding; it then receives
+wl_keyboard.keymap and repeat_info.
+
+When the seat's keyboard focus is a surface of the same client, the keyboard
+also receives enter straight away.  The rule is the one get-pointer follows: a
+surface of another client is an id this client has never seen, so it is never
+named."
   (let* ((seat (seat-resource-seat binding))
          (client (resource-client binding)))
     (unless (logtest +wl-seat-capability-keyboard+ (seat-capabilities seat))
@@ -403,8 +500,8 @@ owns, not something a grab can infer from the event that started it."
       (log-message :debug "client ~D: wl_keyboard ~D created"
                    (client-id client) (resource-id keyboard))
       (send-keymap keyboard)
-      ;; The same rule as the pointer above: a keyboard enter names a surface, and a
-      ;; surface of another client is an id this client has never seen.
+      ;; The same rule as the pointer above: a keyboard enter names a surface,
+      ;; and a surface of another client is an id this client has never seen.
       (let ((focus (seat-keyboard-focus seat)))
         (when (and focus (eq (resource-client focus) client))
           (send-keyboard-enter keyboard focus
@@ -412,7 +509,15 @@ owns, not something a grab can infer from the event that started it."
       keyboard)))
 
 (defmethod wl-seat.get-touch ((binding seat-resource))
-  "Create a wl_touch.  No capability yet, so no events; see the class docstring."
+  "Create a wl_touch for the binding's client and return it.
+
+Signals a protocol error (+WL-SEAT-ERROR-MISSING-CAPABILITY+) when the seat's
+current capability bitmask lacks the touch bit.  The object takes the binding's
+version and is recorded on the binding.
+
+No compositor advertises the touch capability yet and no backend injects touch
+events, so this object receives nothing; it exists so that a client asking for
+one is answered rather than refused.  See the TOUCH class docstring."
   (let* ((seat (seat-resource-seat binding))
          (client (resource-client binding)))
     (unless (logtest +wl-seat-capability-touch+ (seat-capabilities seat))
@@ -430,12 +535,15 @@ owns, not something a grab can infer from the event that started it."
                    (client-id client) (resource-id touch))
       touch)))
 
-;; wl_seat.release is since 5 and we advertise 4, so the dispatch layer answers
-;; it as invalid_method; a v4 client releases its wl_seat by destroying the
-;; connection, which is what the protocol says.
+;; wl_seat.release is version 5 and the seat advertises version 4, so dispatch
+;; answers the request as invalid_method; a v4 client releases its wl_seat by
+;; closing the connection, which is what the protocol prescribes.
 
 (defun destroy-seat-resource (binding)
-  "A client's wl_seat is gone: its pointer/keyboard/touch objects die with it."
+  "A client's wl_seat is gone: its pointer/keyboard/touch objects die with it.
+
+BINDING is removed from the seat's binding list.  The seat itself outlives every
+binding, so its focus and modifier state are untouched."
   (let ((seat (seat-resource-seat binding)))
     (when seat
       (setf (seat-bindings seat) (remove binding (seat-bindings seat))))))
@@ -445,12 +553,20 @@ owns, not something a grab can infer from the event that started it."
 ;;; ---------------------------------------------------------------------------
 
 (defmethod wl-pointer.set-cursor ((pointer pointer) serial surface hotspot-x hotspot-y)
-  "Record the cursor image and announce it (SEAT-CURSOR-CHANGED).
+  "Record the cursor image and announce it through SEAT-CURSOR-CHANGED.
 
-Accepted, stored with its hotspot, and not drawn by this layer: a transport-only
-server has no cursor to draw.  The announcement exists because this request is the
-only place a surface is named as the pointer's image, and a compositor has a reason
-to care -- such a surface must never be composited as if it were a window (D40)."
+SURFACE is the surface holding the pointer image, or NIL when the client hides
+the cursor.  SERIAL is the request's serial, kept for cursor animation and as
+proof that the client received the enter that invited the request.  HOTSPOT-X
+and HOTSPOT-Y are the image's hot spot in surface-local coordinates.  Returns
+NIL.
+
+A surface that already carries a shell role is refused with
++WL-POINTER-ERROR-ROLE+.  Otherwise the image and its hot spot are recorded and
+this layer draws nothing: a transport-only server has no cursor to draw.  The
+announcement exists because this request is the only place a surface is named
+as the pointer's image, and such a surface must never be composited as if it
+were a window."
   (when (and surface (surface-shell-surface surface))
     (protocol-error (resource-client pointer) (resource-id pointer)
                     +wl-pointer-error-role+
@@ -471,7 +587,11 @@ to care -- such a surface must never be composited as if it were a window (D40).
   (destroy-resource pointer))
 
 (defun destroy-pointer (pointer)
-  "Drop POINTER from every binding's list; the seat keeps its focus."
+  "Drop POINTER from every binding's list.
+
+The seat keeps its focus: another pointer of the same client, or the client's
+next pointer, still belongs to the focused surface.  The pointer's surface slot
+is cleared."
   (log-message :debug "client ~D: wl_pointer ~D released"
                (client-id (resource-client pointer)) (resource-id pointer))
   (dolist (binding (seat-bindings (pointer-seat pointer)))

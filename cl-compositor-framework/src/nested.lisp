@@ -1,46 +1,35 @@
 ;;;; SPDX-FileCopyrightText: 2026 Edgar Denny
 ;;;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;;;
-;;;; The nested backend: our compositor as a client of another compositor.
-;;;; (docs/framework.md §2, docs/roadmap.md phase 3.)
+;;;; The nested backend: this compositor running as a client of another compositor
+;;;; (docs/framework.md §2).
 ;;;;
-;;;; There is no new rendering here.  A nested session is a HEADLESS-COMPOSITOR --
-;;;; same display, same scene, same seat -- whose frame destination is a wl_shm
-;;;; buffer in a parent compositor instead of a target of its own, and whose input
-;;;; devices are the parent's wl_pointer and wl_keyboard instead of a test's
-;;;; INJECT-* calls.  Two function slots on the compositor (compositor-frame-preparer
-;;;; and compositor-frame-presenter) are the whole seam, which is why this file can
-;;;; live outside cf.backend.headless and the headless backend never learns that a
-;;;; parent exists.
+;;;; Nothing new is rendered here.  A nested session is a HEADLESS-COMPOSITOR -- same
+;;;; display, same scene, same seat -- whose frame destination is a wl_shm buffer in
+;;;; a parent compositor instead of a target of its own, and whose input devices are
+;;;; the parent's wl_pointer and wl_keyboard instead of a test's INJECT-* calls.  Two
+;;;; function slots on the compositor (COMPOSITOR-FRAME-PREPARER and
+;;;; COMPOSITOR-FRAME-PRESENTER) are the whole seam, which is why this file lives
+;;;; outside cf.backend.headless and the headless backend never learns that a parent
+;;;; exists.
 ;;;;
-;;;; What the parent sees is an ordinary toplevel: an xdg_surface with a title and
-;;;; an app_id, double-buffered shm buffers attached and committed, and a frame
-;;;; callback requested per commit.  What the nested compositor sees is its own
-;;;; display on its own socket, with clients of its own -- the two are the same
-;;;; process and still two separate protocol endpoints.
+;;;; The parent sees an ordinary toplevel: an xdg_surface with a title and an app_id,
+;;;; double-buffered shm buffers attached and committed, and a frame callback
+;;;; requested per commit.  The nested compositor sees its own display on its own
+;;;; socket, with clients of its own: one process, two protocol endpoints.  Input
+;;;; crosses the other way, a parent pointer or key event becoming
+;;;; CF:INJECT-POINTER-MOTION or CF:INJECT-KEY in this compositor's coordinates and
+;;;; key names.  Modifier state is recomputed from this compositor's own key table
+;;;; rather than copied from the parent's masks, because those masks belong to the
+;;;; parent's keymap and this compositor's clients are sent its own.
 ;;;;
-;;;; Input crosses in the other direction: a parent pointer motion becomes
-;;;; CF:INJECT-POINTER-MOTION in our output space, and a parent key becomes
-;;;; CF:INJECT-KEY after its evdev code is translated back to a key name.  Modifier
-;;;; state is recomputed from our own key table rather than copied from the parent's
-;;;; masks, because the masks belong to the parent's keymap and our clients are sent
-;;;; ours.
-;;;;
-;;;; v0 limits, stated so they are not mistaken for bugs:
-;;;;   * a parent configure that carries a size *is* honoured (RESIZE-OUTPUT): the
-;;;;     output, its scene and its buffers become that size, because a tiling parent
-;;;;     is telling us how much space we were given.  Inner clients are not resized
-;;;;     -- a client's size is its own statement -- so a window can end up larger
-;;;;     than the output, exactly as on a tiny screen
-;;;;   * two shm buffers, no more: a frame that finds no free buffer is deferred
-;;;;     until the parent releases one
-;;;;   * the pointer's *image* is the parent's: the parent already draws its cursor
-;;;;     over our surface, from its own theme at its own scale, so this session does
-;;;;     not draw a second one inside the output (D39).  A client that installs a
-;;;;     cursor surface (wl_pointer.set_cursor) is still ignored -- cursor surfaces
-;;;;     are phase 5 -- and what a person sees is the parent's pointer
-;;;;   * the two reactors are polled, not merged into one epoll set
-;;;;   * only the toplevel role is created; no popups, no decoration negotiation
+;;;; Deliberate limits: a configure that carries a size resizes the output (see
+;;;; RESIZE-OUTPUT) while inner clients keep their own sizes, so a window can end up
+;;;; larger than the output; there are exactly two shm buffers, and a frame that
+;;;; finds none free is deferred until the parent releases one; the parent is told to
+;;;; draw no cursor while this session draws the client's cursor image; the two
+;;;; reactors are polled separately rather than merged into one epoll set; and only
+;;;; the toplevel role is created, with no popups and no decoration negotiation.
 
 (in-package #:cf.backend.nested)
 
@@ -53,19 +42,19 @@
   (target nil)                    ; pixman target over the buffer's pixels
   (free-p t)
   ;; The frame this slot's pixels were brought up to date with, or NIL for a buffer
-  ;; the parent has never seen (D50).
+  ;; the parent has never seen.
   (frame nil)
   ;; What this slot owes, accumulated frame by frame rather than derived from a
-  ;; two-frame history, and the region its last answer handed out (D133).
+  ;; two-frame history, and the region its last answer handed out.
   (debt nil))
 
 (defstruct (buffer-debt (:constructor make-buffer-debt))
-  "What one parent buffer owes (D133); the nested twin of VT-BUFFER-DEBT.
+  "What one parent buffer owes; the nested twin of VT-BUFFER-DEBT.
 
-PENDING is the union of the damage of the frames this slot missed, or FULL-P when a
-frame that painted everything is one of them.  ANSWERED is the region the last
-SLOT-REPAINT-REGION handed out, which the caller may still be drawing from: the two are
-swapped when the answer is given, so a frame allocates nothing."
+PENDING is the union of the damage of the frames this slot missed, and FULL-P records
+that one of them painted everything.  ANSWERED is the region the last
+SLOT-REPAINT-REGION handed out, which the caller may still be drawing from.  The two
+regions are swapped when the answer is given, so a frame allocates nothing."
   (pending (render:make-region))
   (answered (render:make-region))
   (full-p nil))
@@ -90,17 +79,17 @@ swapped when the answer is given, so a frame allocates nothing."
    (current :initform nil :accessor nested-current)
    ;; The frame number every prepare consumes, whether or not the frame reaches
    ;; the parent: a frame that painted nothing still advances the sequence, or a
-   ;; slot taken for it could never be told apart from the one before (D50).
+   ;; slot taken for it could never be told apart from the one before.
    (sequence :initform 0 :accessor nested-sequence)
    (configure-serial :initform nil :accessor nested-configure-serial)
    (configured-p :initform nil :accessor nested-configured-p)
    (mapped-p :initform nil :accessor nested-mapped-p)
    (awaiting-frame-p :initform nil :accessor nested-awaiting-frame-p)
    ;; The parent's pointer: the serial of its last enter (set_cursor requires one),
-   ;; the picture we have asked it to show (:blank, or :default before we have asked),
-   ;; and the serial we last asked with -- a new enter is worth asking again, because
-   ;; a compositor may reset a client's cursor when the pointer comes back.  See
-   ;; SYNC-PARENT-CURSOR (D41).
+   ;; the picture this session has asked it to show (:default until the first ask,
+   ;; :blank after), and the serial the ask was made with.  A new enter is worth
+   ;; asking again, because a compositor may reset a client's cursor when the pointer
+   ;; comes back.  See SYNC-PARENT-CURSOR.
    (parent-pointer-serial :initform nil :accessor nested-parent-pointer-serial)
    (parent-cursor-state :initform :default :accessor nested-parent-cursor-state)
    (parent-cursor-serial :initform nil :accessor nested-parent-cursor-serial)
@@ -109,10 +98,11 @@ swapped when the answer is given, so a frame allocates nothing."
    (blank-cursor-buffer :initform nil :accessor nested-blank-cursor-buffer)
    (closing-p :initform nil :accessor nested-closing-p)
    ;; An optional hook that lets the *parent's own* reactor run: it takes a timeout
-   ;; in seconds.  It is NIL in the ordinary case (the parent is another process, so
-   ;; our socket read is all the waiting there is); the in-process gate passes one
-   ;; that runs the parent compositor's reactor.  Dispatching our own connection is
-   ;; this package's job and happens whether a pump is set or not.
+   ;; in seconds.  It is NIL in the ordinary case, where the parent is another
+   ;; process and the socket read is all the waiting there is; the in-process gate
+   ;; passes one that runs the parent compositor's reactor.  Dispatching this
+   ;; session's own connection is this package's job and happens whether a pump is
+   ;; set or not.
    (pump :initarg :pump :initform nil :accessor nested-pump)
    ;; Evidence a gate can read without guessing (all counted, never inferred).
    (frame-count :initform 0 :accessor nested-frame-count)
@@ -120,8 +110,23 @@ swapped when the answer is given, so a frame allocates nothing."
    (key-count :initform 0 :accessor nested-key-count)
    (parent-keymap-size :initform 0 :accessor nested-parent-keymap-size))
   (:documentation
-   "A nested session: the parent connection, the parent-side window, and the
-nested compositor that draws into it."))
+   "A nested session: the parent connection, the parent-side window, and the nested
+compositor that draws into it.
+
+DISPLAY is the parent's wl_display and COMPOSITOR the HEADLESS-COMPOSITOR drawing for
+this session.  WIDTH and HEIGHT are the output's layout size in parent units; the
+buffers attached to the parent are that size times the output scale.  SURFACE,
+XDG-SURFACE and TOPLEVEL are the window on the parent side, and BUFFERS holds the two
+shm buffers whose pixels are attached to it.  SEAT, POINTER and KEYBOARD are the
+parent's input objects, whose events are translated into the same INJECT-* calls a
+test makes.
+
+The counters -- FRAME-COUNT, POINTER-EVENT-COUNT, KEY-COUNT and PARENT-KEYMAP-SIZE --
+are evidence a test or gate can read instead of inferring from pixels, and CLOSING-P
+says the session is shutting down or the parent hung up.  PUMP is an optional
+function of a timeout in seconds that lets a parent in this image run its reactor.
+A caller builds a session with START-NESTED, drives it with NESTED-DISPATCH or
+RUN-NESTED, and releases it with STOP-NESTED."))
 
 (defmethod print-object ((backend nested-backend) stream)
   (print-unreadable-object (backend stream :type t)
@@ -136,9 +141,11 @@ nested compositor that draws into it."))
 (defun wait-until (backend predicate &key (timeout 10) (interval 0.01))
   "Pump the parent connection until PREDICATE returns true, or TIMEOUT seconds pass.
 
-Every wait in this file goes through here, so the in-process gate (where the parent
-compositor is in this image and must be pumped) and a real session (where the
-parent is another process and its reply arrives on the socket) take the same path."
+Returns true when PREDICATE is satisfied, false on TIMEOUT or when the parent's
+connection fails.  Each pass dispatches the parent connection for at most INTERVAL
+seconds, defaulting to 0.01.  Every wait in this file goes through here, so a parent in
+this image (where the parent's reactor has to be pumped) and a parent in another
+process (where the reply arrives on the socket) take the same path."
   (let ((deadline (+ (get-internal-real-time)
                      (round (* timeout internal-time-units-per-second)))))
     (loop
@@ -158,7 +165,7 @@ parent is another process and its reply arrives on the socket) take the same pat
 ;;; ---------------------------------------------------------------------------
 
 (defun make-parent-pointer (backend)
-  "Bind the parent's wl_pointer and route its events into our seat."
+  "Bind the parent's wl_pointer and route its events into this session's seat."
   (let ((pointer (wc:wl-seat.get-pointer (nested-seat backend))))
     (push (lambda (event &rest arguments)
             (handle-pointer-event backend event arguments))
@@ -166,7 +173,7 @@ parent is another process and its reply arrives on the socket) take the same pat
     pointer))
 
 (defun make-parent-keyboard (backend)
-  "Bind the parent's wl_keyboard and route its events into our seat."
+  "Bind the parent's wl_keyboard and route its events into this session's seat."
   (let ((keyboard (wc:wl-seat.get-keyboard (nested-seat backend))))
     (push (lambda (event &rest arguments)
             (handle-keyboard-event backend event arguments))
@@ -176,9 +183,9 @@ parent is another process and its reply arrives on the socket) take the same pat
 (defun update-devices (backend capabilities)
   "Create the devices the parent's new capability mask allows.
 
-A device is not destroyed when a capability goes away: releasing it is a request
-the client sends, and a nested session that lost its pointer is a session whose
-parent stopped offering one -- it will not be sent events either way."
+A device is not destroyed when its capability goes away.  Releasing it is a request the
+client sends, and a parent that stopped offering a pointer sends no pointer events
+either way, so the device is kept rather than released."
   (when (and (logtest srv:+wl-seat-capability-pointer+ capabilities)
              (null (nested-pointer backend)))
     (setf (nested-pointer backend) (make-parent-pointer backend)))
@@ -196,7 +203,13 @@ parent stopped offering one -- it will not be sent events either way."
         (wc:proxy-hooks seat)))
 
 (defun bind-parent-globals (backend registry)
-  "Bind what a nested output needs; return false when the parent cannot host us."
+  "Bind the parent's wl_compositor, wl_shm and, when offered, wl_seat and xdg_wm_base.
+
+Returns true once wl_compositor and wl_shm are bound, which is the minimum a nested
+output needs.  The parent announces its globals asynchronously, so this waits for both
+before binding anything, and signals an error when the parent does not offer them.  A
+parent that offers no wl_seat leaves the session without input, and one that offers no
+xdg_wm_base leaves it without a toplevel to present into."
   (let ((globals '()))
     (push (lambda (event &rest arguments)
             (when (eq event :global)
@@ -225,8 +238,9 @@ parent stopped offering one -- it will not be sent events either way."
         (when wm-base
           (setf (nested-wm-base backend) wm-base))
         ;; The parent answers get_registry, the binds, the seat's capabilities and
-        ;; (with xdg-shell) nothing else yet; one roundtrip after the binds is where
-        ;; the devices exist and a configure can be acked.
+        ;; (with xdg-shell) nothing else yet; START-NESTED pumps the roundtrip that
+        ;; brings those answers, and only then do the devices exist and a configure
+        ;; need acking.
         (setf (nested-parent-compositor backend) compositor
               (nested-shm backend) shm)
         t))))
@@ -235,16 +249,16 @@ parent stopped offering one -- it will not be sent events either way."
   "Device pixels per layout coordinate for this session: the inner output's scale.
 
 One number, read from the compositor, so the output this session offers its clients,
-the buffers it hands the parent and the scene it draws cannot disagree (D49)."
+the buffers it hands the parent and the scene it draws cannot disagree."
   (max 1 (round (headless:compositor-scale (nested-compositor backend)))))
 
 (defun create-parent-surface (backend)
-  "Create the parent-side wl_surface our output is presented into.
+  "Create the parent-side wl_surface the output is presented into.
 
-The surface says `set_buffer_scale' when the output is scaled: our buffers are
-device pixels, and the parent must divide that scale out to get the layout size it
-configures us at.  Without it a scale-2 session would ask for a window twice the
-size its buffer describes -- or, at scale 1, change nothing at all."
+The surface says `set_buffer_scale' when the output is scaled: the buffers are device
+pixels, and the parent must divide that scale out to get the layout size it configures
+this session at.  Without it a scale-2 session would ask for a window twice the size
+its buffer describes."
   (let* ((surface (wc:wl-compositor.create-surface
                    (nested-parent-compositor backend)))
          (scale (nested-scale backend)))
@@ -254,7 +268,7 @@ size its buffer describes -- or, at scale 1, change nothing at all."
     surface))
 
 (defun pump-roundtrip (backend)
-  "A roundtrip that lets the parent (in another process, or in this image) run."
+  "A roundtrip that lets the parent -- in another process, or in this image -- run."
   (let* ((display (nested-display backend))
          (callback (wc:wl-display.sync display))
          (done nil))
@@ -268,7 +282,10 @@ size its buffer describes -- or, at scale 1, change nothing at all."
       (error "the parent did not answer a sync"))))
 
 (defun request-parent-frame (backend &key after)
-  "Ask the parent for a frame callback; call AFTER, if any, when it fires."
+  "Ask the parent for a frame callback and return it.
+
+When the callback fires it clears AWAITING-FRAME-P and calls AFTER, if any, which is
+where a deferred frame gets requested again."
   (let ((callback (wc:wl-surface.frame (nested-surface backend))))
     (push (lambda (event &rest arguments)
             (declare (ignore arguments))
@@ -281,8 +298,8 @@ size its buffer describes -- or, at scale 1, change nothing at all."
 (defun create-buffers (backend)
   "One pool, two buffers, one pixman target per buffer, and their release hooks.
 
-The buffers are the output's *device* size: the layout size the parent configured
-times the output scale.  At scale 1 that is the same rectangle it always was."
+The buffers are the output's device size: the layout size the parent configured times
+the output scale.  At scale 1 the two sizes are the same."
   (let* ((scale (nested-scale backend))
          (width (* (nested-width backend) scale))
          (height (* (nested-height backend) scale))
@@ -301,9 +318,9 @@ times the output scale.  At scale 1 that is the same rectangle it always was."
                              (wc:client-buffer-pointer buffer) width height
                              :stride stride))))
         ;; A release is the parent saying "I have the pixels".  The slot becomes
-        ;; drawable again, and if a frame was deferred for want of a buffer it is
-        ;; requested now -- only when something is actually dirty, or every release
-        ;; would schedule another frame forever.
+        ;; drawable again, and a frame deferred for want of a buffer is requested now
+        ;; -- but only when something is actually dirty, or every release would
+        ;; schedule another frame forever.
         (push (lambda (event &rest arguments)
                 (declare (ignore arguments))
                 (when (eq event :release)
@@ -316,23 +333,24 @@ times the output scale.  At scale 1 that is the same rectangle it always was."
 (defun resize-output (backend width height)
   "Make the nested output WIDTH x HEIGHT: new buffers, new scene size, new frame.
 
-The parent's `xdg_toplevel.configure' is the only way a nested session learns how much
-space it was given, and v0 used to ignore it: a tiling parent then drew a 1024x640
-window inside a much larger slot and the manual test looked 'too small' (D37).  The
-buffers belong to the old size, so they are destroyed first and made again; inner
-clients are not resized, and the scene keeps every node where it was.
+The parent's `xdg_toplevel.configure' is how a nested session learns how much space it
+was given, and a tiling parent tells the truth about it: ignoring the size draws a
+small window inside a much larger slot.  The scene keeps every node where it was, and
+inner clients are not resized -- a client's size is its own statement -- so a window
+can end up larger than the output, exactly as on a small screen.  Returns BACKEND.
 
-A configure that arrives while the parent still holds our last buffer cannot destroy
-the buffer being presented -- but it does not need to: presenting happens
-synchronously inside a frame, and a configure is dispatched between frames, so the
-buffer in `nested-current' is ours again by the time this runs."
+The buffers belong to the old size, so they are destroyed first and made again.  A
+configure that arrives while the parent still holds the last buffer cannot destroy the
+buffer being presented -- but it does not need to: presenting happens synchronously
+inside a frame, and a configure is dispatched between frames, so the buffer in
+NESTED-CURRENT is this session's again by the time this runs."
   (unless (and (= width (nested-width backend)) (= height (nested-height backend)))
     (setf (nested-width backend) width
           (nested-height backend) height)
     (dolist (slot (nested-buffers backend))
       (ignore-errors (wc:destroy-client-buffer (buffer-slot-buffer slot))))
     ;; The new buffers hold nothing anyone has seen, and their debts go with the
-    ;; old slots: a slot is made again by CREATE-BUFFERS (D50, D133).
+    ;; old slots: CREATE-BUFFERS makes the slots again.
     (setf (nested-buffers backend) nil
           (nested-current backend) nil)
     (when (nested-pool backend)
@@ -345,11 +363,12 @@ buffer in `nested-current' is ours again by the time this runs."
   backend)
 
 (defun create-parent-toplevel (backend)
-  "Give our parent surface the toplevel role and wait for the initial configure.
+  "Give the parent surface the toplevel role and wait for the first configure.
 
 The commit that asks for the configure carries no buffer on purpose: the protocol's
-first commit is the client saying \"tell me a size\".  Our size is chosen already, so
-the configure is acknowledged and its size ignored (see the header)."
+first commit is the client saying \"tell me a size\".  The usual initial configure is
+0x0, which leaves the already chosen size alone; a configure with a positive size goes
+to RESIZE-OUTPUT."
   (let* ((wm-base (nested-wm-base backend))
          (surface (nested-surface backend))
          (shell (wc:xdg-wm-base.get-xdg-surface wm-base surface))
@@ -361,14 +380,14 @@ the configure is acknowledged and its size ignored (see the header)."
     (push (lambda (event &rest arguments)
             (declare (ignore arguments))
             (when (eq event :close)
-              ;; The user closed the window: end the nested session, do not
+              ;; The user closed the window: end the nested session rather than
               ;; pretend the surface is still there.
               (setf (nested-closing-p backend) t)
               (headless:stop-compositor (nested-compositor backend))))
           (wc:proxy-hooks toplevel))
     ;; xdg_toplevel.configure carries the size the parent offers.  A tiling parent
-    ;; offers the slot we were given; 0x0 is "choose for yourself", which is what the
-    ;; first configure says and what our fixed size already answered.
+    ;; offers the slot this session was given; 0x0 is "choose for yourself", which is
+    ;; what the first configure says and what the chosen size already answered.
     (push (lambda (event &rest arguments)
             (when (eq event :configure)
               (destructuring-bind (width height &rest states) arguments
@@ -397,20 +416,29 @@ the configure is acknowledged and its size ignored (see the header)."
                           (compositor-class 'headless:headless-compositor))
   "Run a compositor inside the compositor at PARENT-PATH.
 
+PARENT-PATH is the socket of the parent compositor; a nested session is a client of
+somebody, so there is no default.  WIDTH and HEIGHT are the output's layout size in
+parent units and default to 256 each.  SCALE is the output scale, defaulting to 1; the
+buffers handed to the parent are WIDTH x HEIGHT times SCALE device pixels.
+DISPLAY-NAME is the name of the socket this compositor listens on and defaults to
+\"wayland-1\"; it has to differ from the parent's, or the nested display cannot bind.
+RUNTIME-DIR is the directory that socket lives in, and a relative DISPLAY-NAME needs
+it: NIL is passed through to the socket resolution, which accepts only an absolute
+name in that case.
+
+PUMP takes a timeout in seconds and is for a parent compositor in this image: it lets
+the parent run its own reactor.  It defaults to NIL, which is right when the parent is
+another process, because then the socket read is all the waiting there is.
+COMPOSITOR-CLASS is passed through to MAKE-HEADLESS-COMPOSITOR and defaults to
+HEADLESS:HEADLESS-COMPOSITOR: the nested session runs that class's policy (cl-tinywl's,
+coppice's) for placement and input, so it behaves as that compositor does on an output
+of its own.
+
 Returns a NESTED-BACKEND.  The nested compositor's own display is
-`(compositor-display (nested-compositor ...))`; a client is started against it the
-same way a client is started against any compositor.  DISPLAY-NAME defaults to
-wayland-1, which is wrong if the parent is also wayland-1: pass one.
-
-PUMP takes a timeout in seconds and is for the case where the parent compositor is
-in *this* image (the gate); it is NIL by default, which is right when the parent is
-another process, because then our own socket read is the only thing that has to
-wait.
-
-COMPOSITOR-CLASS is passed through to MAKE-HEADLESS-COMPOSITOR: a nested
-session is a session of *this* compositor, so its policy (cl-tinywl's,
-coppice's) applies when the input device is a parent pointer instead of a
-test's injection."
+(COMPOSITOR-DISPLAY (NESTED-COMPOSITOR ...)), and a client is started against it the
+same way a client is started against any compositor.  Signals an error when the parent
+cannot host a nested output or never answers; a half-started session is torn down
+before the error is resignalled."
   (let ((display nil)
         (compositor nil)
         (backend nil))
@@ -428,15 +456,14 @@ test's injection."
                                        :width width
                                        :height height
                                        :pump pump))
-          ;; Our own cursor is the fallback inside this window: when the client under
-          ;; the pointer has an image we draw that, and when it has none we draw our
-          ;; own arrow.  The parent is told to draw nothing over our surface for as
-          ;; long as we are alive (SYNC-PARENT-CURSOR), so exactly one pointer is ever
-          ;; visible.  D39 hid our cursor instead and let the parent's through; that
-          ;; left the client's image with nowhere to appear, and handing the pointer
-          ;; back mid-window is what made it vanish (D41, revised).
+          ;; The compositor's own cursor is the fallback inside this window: when the
+          ;; client under the pointer has an image, that image is drawn, and when it
+          ;; has none, this session's arrow is.  The parent is told to draw nothing
+          ;; over the surface for as long as the session is alive
+          ;; (SYNC-PARENT-CURSOR), so exactly one pointer is visible; letting the
+          ;; parent's cursor through would leave the client's image with nowhere to
+          ;; appear.
           (let ((registry (wc:wl-display.get-registry display)))
-            ;; BIND-PARENT-GLOBALS fills in the slots of what the parent offers.
             (unless (bind-parent-globals backend registry)
               (error "the parent cannot host a nested output"))
             (create-parent-surface backend)
@@ -445,7 +472,7 @@ test's injection."
               (create-parent-toplevel backend))
             (create-buffers backend)
             ;; From here on the compositor owns the frame clock: a dirty output asks
-            ;; for a render, our preparer hands it a free parent buffer, and the
+            ;; for a render, the preparer hands it a free parent buffer, and the
             ;; presenter attaches and commits it.
             (setf (headless:compositor-frame-preparer compositor)
                   (lambda (inner)
@@ -459,7 +486,8 @@ test's injection."
             backend))
       (error (condition)
         ;; A half-started backend owns a socket, a parent connection and a display;
-        ;; leaving any of them behind turns a failed start into a leaked one.
+        ;; leaving any of them behind turns a failed start into a leak.  A backend
+        ;; that exists is torn down whole, since only it knows what was created.
         (cond
           (backend (ignore-errors (stop-nested backend)))
           (t
@@ -481,16 +509,16 @@ test's injection."
 (defun slot-repaint-region (slot)
   "What SLOT's buffer has to repaint before a frame can be shown from it.
 
-A buffer the parent has never seen is painted whole, and so is one whose pixels are
-unknown: a frame that painted everything (a new buffer, a resize) while this slot was not
-the one being drawn.
+Returns :FULL or a region.  A buffer the parent has never seen is painted whole, and
+so is one whose pixels are unknown because a frame that painted everything -- a new
+buffer, a resize -- happened while this slot was not the one being drawn.
 
 Otherwise the answer is the union of the damage of every frame this slot missed,
-accumulated per slot as the frames are recorded -- so a frame that painted nothing adds
-nothing, and a debt never goes stale for being old (D133).  Answering resets the debt: the
+accumulated per slot as the frames are recorded.  A frame that painted nothing adds
+nothing, and a debt does not go stale by being old.  Answering resets the debt, so the
 region returned is exactly what the frame now being prepared is responsible for.  It
-belongs to the backend and is reused for that slot, so a caller must draw before the next
-prepare."
+belongs to the backend and is reused for this slot, so a caller must draw before the
+next prepare."
   (if (null (buffer-slot-frame slot))
       :full
       (let* ((debt (slot-debt slot))
@@ -510,14 +538,15 @@ prepare."
 (defun record-frame-damage (backend frame damage)
   "Remember what FRAME painted: DAMAGE (a region) or NIL for \"everything\".
 
-Every slot the frame is newer than owes it: the union of its debt and DAMAGE, or \"pixels
-unknown\" when DAMAGE is NIL.  A slot drawn *in* FRAME owes nothing -- the paint that frame
-made brought its pixels up to date -- which is why PREPARE-NESTED-FRAME records the slot's
-frame number before PRESENT-NESTED-FRAME gets here.
+Every slot the frame is newer than owes it: the union of its existing debt and DAMAGE,
+or \"pixels unknown\" when DAMAGE is NIL.  A slot drawn in FRAME owes nothing, because
+that paint brought its pixels up to date; PREPARE-NESTED-FRAME therefore records the
+slot's frame number before PRESENT-NESTED-FRAME gets here.  Returns NIL.
 
-DAMAGE is what the frame painted against the frame before, and an empty frame adds
-nothing: that is the point of a debt accumulated per slot rather than a two-frame history,
-which an empty frame would evict an entry from (D133)."
+DAMAGE is what the frame painted against the frame before it, and an empty frame adds
+nothing.  That is why the debt is accumulated per slot instead of being derived from a
+two-frame history, where an empty frame would evict the entry that still held a slot's
+damage."
   (dolist (slot (nested-buffers backend))
     (let ((held (buffer-slot-frame slot)))
       (when (and held (< held frame))
@@ -534,15 +563,16 @@ which an empty frame would evict an entry from (D133)."
   nil)
 
 (defun prepare-nested-frame (backend)
-  "The target for this frame, and the least it must repaint; NIL when it cannot draw.
+  "The target for this frame and the least it must repaint; NIL when it cannot draw.
 
-The target is the first parent buffer the parent has released.  One frame in flight:
-the parent's frame callback is the clock, so a second commit before it arrives would
-be a second frame the parent never asked for.
+Returns two values.  The first is the pixman target of the first parent buffer the
+parent has released.  The second is that buffer's own damage requirement -- :FULL for a
+buffer the parent has not seen, else the damage of the frames this buffer missed -- which
+the compositor merges with what changed since its last frame.
 
-The second value is this buffer's own damage requirement -- :FULL for a buffer the
-parent has not seen, else the damage of the frames this buffer missed -- which the
-compositor merges with what changed since its last frame (D48, D50)."
+Returns NIL when the session is closing, a frame is already in flight, or no buffer is
+free.  One frame in flight is the rule: the parent's frame callback is the clock, so a
+second commit before it arrives would be a frame the parent never asked for."
   (when (or (nested-closing-p backend)
             (nested-awaiting-frame-p backend))
     (return-from prepare-nested-frame nil))
@@ -563,8 +593,8 @@ compositor merges with what changed since its last frame (D48, D50)."
   "DAMAGE (device pixels) as (X Y WIDTH HEIGHT) rectangles in surface-local units.
 
 wl_surface.damage takes surface-local coordinates, so a scaled output divides by the
-scale -- rounding outwards, because a damage rectangle that is a pixel too small
-leaves a stale pixel on screen and one too large only repaints it."
+scale, rounding outwards: a damage rectangle a pixel too small leaves a stale pixel on
+screen, while one too large only repaints it."
   (let ((scale (max 1 (round (headless:compositor-scale compositor)))))
     (loop for (x y width height) in (render:region-rectangles damage)
           collect (list (floor x scale)
@@ -573,15 +603,15 @@ leaves a stale pixel on screen and one too large only repaints it."
                         (ceiling (+ y height) scale)))))
 
 (defun present-nested-frame (backend damage)
-  "Attach the frame we just drew, damage what changed, commit, ask for a frame.
+  "Attach the frame just drawn, damage what changed, commit, and ask for a frame.
 
-Presenting before the inner clients' buffers are released is deliberate: the
-pixels are in the parent's buffer now, so the frame that contains them exists.
+DAMAGE is what the compositor painted: :FULL (a new buffer, or one too old to trust) or
+a device-pixel region.  The parent is told exactly that, in surface coordinates, instead
+of the whole buffer, which is what makes a nested frame cost its damage rather than its
+size.  Returns NIL.
 
-DAMAGE is what the compositor painted: :FULL (a new buffer, or one too old to
-trust), or a device-pixel region.  The parent is told exactly that, in surface
-coordinates, instead of the whole buffer -- which is what makes a nested frame cost
-its damage rather than its size (D48, D50)."
+Presenting before the inner clients' buffers are released is deliberate: the pixels are in
+the parent's buffer now, so the frame that contains them exists."
   (let ((slot (nested-current backend)))
     (unless slot
       (return-from present-nested-frame nil))
@@ -591,10 +621,10 @@ its damage rather than its size (D48, D50)."
       (when (and (not (eq damage :full))
                  (render:region-empty-p damage))
         ;; Nothing changed since the last frame, so the buffer this slot holds is
-        ;; already what the parent is showing: do not attach, do not commit, and
-        ;; give the slot straight back.  Committing an unchanged frame every time
-        ;; the compositor was dirty for a non-visual reason would cost a round trip
-        ;; and a parent repaint for nothing (D48, D50).
+        ;; already what the parent is showing: do not attach, do not commit, and give
+        ;; the slot straight back.  Committing an unchanged frame every time the
+        ;; compositor was dirty for a non-visual reason would cost a round trip and a
+        ;; parent repaint for nothing.
         (setf (buffer-slot-free-p slot) t)
         (record-frame-damage backend frame damage)
         (return-from present-nested-frame nil))
@@ -624,25 +654,23 @@ its damage rather than its size (D48, D50)."
   nil)
 
 ;;; ---------------------------------------------------------------------------
-;;; The pointer's picture, again
+;;; The pointer's picture
 ;;; ---------------------------------------------------------------------------
 ;;
-;; D39 stopped this session drawing a cursor of its own, because the parent draws one
-;; over our surface.  That left the client's cursor image with nowhere to appear: a
-;; terminal's I-beam over its text and its resize arrow on its frame are the client
-;; saying what the pointer *means* there, and a session that shows one arrow
-;; everywhere throws that away (D41).
+;; The parent draws a cursor over this session's surface, and the client under the
+;; pointer may have an image of its own: a terminal's I-beam over its text and its
+;; resize arrow on its frame are the client saying what the pointer means there, and
+;; one arrow everywhere would throw that away.
 ;;
 ;; So the division is by picture, not by session: this compositor draws the client's
 ;; image, and the parent is told to draw nothing while it is being drawn.  The way to
 ;; say "nothing" to another compositor as its client is wl_pointer.set_cursor with a
-;; fully transparent image, and to give the parent its own cursor back, set_cursor
-;; with no surface at all.  When there is no client image (over the bare output, or
-;; over a window whose client sets none) this session stays out of it and the parent's
-;; cursor is what a person sees.
+;; fully transparent image.  When there is no client image -- over the bare output, or
+;; over a window whose client sets none -- this session draws its own arrow, because
+;; set_cursor with no surface means *hide* to a compositor, not "use your default".
 
 (defun ensure-blank-cursor-surface (backend)
-  "A 1x1 fully transparent cursor surface, made once."
+  "A 1x1 fully transparent cursor surface, made once and kept on BACKEND."
   (or (nested-blank-cursor-surface backend)
       (let* ((surface (wc:wl-compositor.create-surface (nested-parent-compositor backend)))
              (pool (wc:make-client-pool (nested-shm backend) 4))
@@ -655,20 +683,19 @@ its damage rather than its size (D48, D50)."
               (nested-blank-cursor-surface backend) surface))))
 
 (defun sync-parent-cursor (backend)
-  "Tell the parent to draw nothing while we draw the client's pointer image.
+  "Tell the parent to draw nothing while the scene's cursor is visible.
 
 Called once per dispatched cycle, after the inner frame has decided what the scene's
-cursor is.  Three cases, and the middle one is the point: a client image is being drawn
--- hide the parent's; no client image -- give the parent the pointer back; nothing
-changed --- say nothing, because a set_cursor per cycle would be a request per frame for
-a picture nobody is looking at."
+cursor is.  The request goes out when the parent has not been asked before, or when
+the pointer has entered again, since a compositor may reset a client's cursor on a new
+enter.  Otherwise this says nothing: a set_cursor per cycle would be a request per
+frame for a picture nobody is looking at."
   (let ((pointer (nested-pointer backend))
         (serial (nested-parent-pointer-serial backend)))
-    ;; Blank for as long as this session exists, and blank again on every new enter:
-    ;; "give the parent its cursor back" was the earlier design and it does not work,
-    ;; because set_cursor with no surface means *hide* to a compositor, not "use your
-    ;; default" -- so the pointer disappeared whenever this session had nothing of its
-    ;; own to draw (the fifth manual test's vanishing arrow, D41 revised).
+    ;; Blank for as long as this session exists, and blank again on every new enter.
+    ;; Handing the pointer back is not an option: set_cursor with no surface means
+    ;; *hide* to a compositor, not "use your default", so the pointer would vanish
+    ;; whenever this session has nothing of its own to draw.
     (when (and pointer serial
                (not (nested-closing-p backend))
                (or (not (eq :blank (nested-parent-cursor-state backend)))
@@ -693,10 +720,10 @@ a picture nobody is looking at."
 ;;; Input from the parent
 ;;; ---------------------------------------------------------------------------
 ;;
-;; Every event is translated into the same call a test or a future libinput
-;; backend makes (docs/framework.md §2: a backend only reports).  The pointer's
-;; coordinates are surface-local to our parent surface, which is output-local to
-;; us because the parent surface starts at (0, 0) inside itself.
+;; Every event is translated into the same call a test or the libinput backend
+;; makes (docs/framework.md §2: a backend only reports).  The pointer's coordinates
+;; are surface-local to the parent surface, which is output-local here because the
+;; parent surface starts at (0, 0) inside itself.
 
 (defparameter +parent-pointer-buttons+
   '((#x110 . :left) (#x111 . :right) (#x112 . :middle)))
@@ -708,14 +735,14 @@ a picture nobody is looking at."
       (:enter
        (destructuring-bind (serial surface x y) arguments
          (declare (ignore surface))
-         ;; Kept: wl_pointer.set_cursor takes the serial of a recent enter, and a
-         ;; nested session sets the parent's cursor (SYNC-PARENT-CURSOR).
+         ;; Kept because wl_pointer.set_cursor takes the serial of a recent enter:
+         ;; this session sets the parent's cursor (SYNC-PARENT-CURSOR).
          (setf (nested-parent-pointer-serial backend) serial)
          (cf:inject-pointer-motion compositor (round x) (round y))))
       (:leave
-       ;; The parent has taken the pointer: no coordinates follow, so this is a
-       ;; statement about the pointer rather than a position off the output, and it
-       ;; is what ends a drag (D43, D47).
+       ;; The parent has taken the pointer: no coordinates follow, so this says
+       ;; something about the pointer rather than naming a position off the output,
+       ;; and it is what ends a drag.
        (cf:inject-pointer-leave compositor))
       (:motion
        (destructuring-bind (time x y) arguments
@@ -741,9 +768,10 @@ a picture nobody is looking at."
       (:keymap
        (destructuring-bind (format fd size) arguments
          (declare (ignore format))
-         ;; The parent's keymap belongs to the parent's layout; our clients are sent
-         ;; ours (D28), so the descriptor is read for evidence and closed.  A client
-         ;; that never closes a received descriptor leaks one per keyboard.
+         ;; The parent's keymap belongs to the parent's layout, while this
+         ;; compositor's clients are sent its own, so the descriptor is read for
+         ;; evidence and closed.  A client that never closes a received descriptor
+         ;; leaks one per keyboard.
          (setf (slot-value backend 'parent-keymap-size) size)
          (when (and (integerp size) (plusp size))
            (let ((pointer (ignore-errors
@@ -778,9 +806,12 @@ a picture nobody is looking at."
 (defun nested-dispatch (backend &key (timeout 0))
   "One pass: the parent's events, then a cycle of the nested compositor.
 
-TIMEOUT is how long to wait for a parent event.  The two reactors are separate
-epoll sets in v0, so this is a poll loop rather than one merged wait; a nested
-session is a debugging and test backend, and merging waits is phase-4 work."
+TIMEOUT is how long the parent's socket may block, defaulting to 0.  The parent's
+reactor and the nested compositor's are separate epoll sets, so this is a poll loop
+rather than one merged wait; a nested session is a debugging and test backend, and
+merging the waits is not worth the coupling.  A parent connection that fails sets
+CLOSING-P, which ends RUN-NESTED's loop and makes later calls do nothing.  Returns
+BACKEND."
   (unless (nested-closing-p backend)
     (handler-case
         (wc:dispatch (nested-display backend) :timeout timeout)
@@ -793,13 +824,18 @@ session is a debugging and test backend, and merging waits is phase-4 work."
   (unless (nested-closing-p backend)
     (srv:run-once (headless:compositor-display (nested-compositor backend))
                   :timeout 0)
-    ;; After the inner frame, because the scene learns which client image to draw
-    ;; during it (D41).
+    ;; At this point the scene has learned which client image to draw, because the
+    ;; inner frame ran during it.
     (sync-parent-cursor backend))
   backend)
 
 (defun run-nested (backend &key (timeout 0.01))
-  "The nested session's main loop, until the nested compositor stops or the parent goes."
+  "The nested session's main loop: NESTED-DISPATCH with TIMEOUT until it ends.
+
+TIMEOUT is the per-iteration wait for parent events and defaults to 0.01 seconds.
+The loop ends when the session is closing or the nested compositor's reactor has
+stopped.  Returns BACKEND.  This blocks, so a caller with work of its own between
+passes drives NESTED-DISPATCH directly."
   (let ((reactor (srv:display-reactor
                   (headless:compositor-display (nested-compositor backend)))))
     (loop until (or (nested-closing-p backend) (reactor:stopped-p reactor))
@@ -811,12 +847,12 @@ session is a debugging and test backend, and merging waits is phase-4 work."
 ;;; ---------------------------------------------------------------------------
 
 (defun stop-nested (backend)
-  "Tear the nested session down; idempotent.
+  "Tear the nested session down and return BACKEND; idempotent.
 
-Order matters: the parent-side objects are destroyed (so the parent unmaps a window
-instead of noticing a dead socket), then our own buffers and pool, then the inner
-display.  Every step is guarded, because a failed start may have created only some
-of them."
+Order matters: the parent-side objects are destroyed first, so the parent unmaps a
+window instead of noticing a dead socket; then this session's buffers and pools; then
+the inner display.  Every step is guarded, because a failed start may have created only
+some of them.  A session that is already closing is left alone."
   (unless (nested-closing-p backend)
     (setf (nested-closing-p backend) t)
     (let ((display (nested-display backend)))

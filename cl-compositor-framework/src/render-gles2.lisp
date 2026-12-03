@@ -1,36 +1,28 @@
 ;;;; SPDX-FileCopyrightText: 2026 Edgar Denny
 ;;;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;;;
-;;;; The GPU renderer: EGL, GLES2, and the same scene pixman draws (D69, D70).
+;;;; The GPU renderer: an EGL context on the render node, GLES2, and the same
+;;;; scene pixman draws (docs/memory-and-rendering.md §6-§7).
 ;;;;
-;;;; This is the second implementation of the renderer interface, and the whole
-;;;; point of the interface is that it is the *same* scene: `cf.scene` hands a
-;;;; target items and this file turns them into textures, quads and scissor
-;;;; rectangles.  Nothing above it knows which renderer it is talking to, which is
-;;;; why a golden-image comparison between the two is a loop rather than a second
-;;;; harness.
+;;;; This is the second implementation of the renderer seam, and the point of the
+;;;; seam is that it draws the *same* scene: `cf.scene` hands a target items, and
+;;;; this file turns them into textures, quads and scissor rectangles.  Nothing
+;;;; above it knows which renderer it is talking to, so a golden-image comparison
+;;;; between two frames of one scene is a loop rather than a second harness.
 ;;;;
-;;;; Two decisions are visible in the code below.
+;;;; The context is surfaceless (EGL_PLATFORM_SURFACELESS_MESA) rather than GBM.
+;;;; Mesa imports a *libdrm dumb buffer* -- the scanout buffer this stack already
+;;;; owns -- into a texture and renders into it through a framebuffer, which is
+;;;; the whole path a scanout buffer needs, so libgbm's allocator buys nothing
+;;;; here and costs an API and a dependency.  One import mechanism then serves this
+;;;; renderer's own textures, a scanout buffer, and a client's linux-dmabuf buffer
+;;;; alike.
 ;;;;
-;;;; **Surfaceless, not GBM.**  EGL_PLATFORM_GBM_KHR is the usual way to reach a
-;;;; GPU with no window, and it is what PLAN.md phase 5 originally said.  It is not
-;;;; what this does, because it is not needed: Mesa imports a *libdrm dumb buffer*
-;;;; -- the scanout buffer this stack already owns -- into a texture and renders into
-;;;; it through a framebuffer (measured: a 256x256 XRGB8888 dumb buffer, exported
-;;;; with PRIME_HANDLE_TO_FD, imported with EGL_EXT_image_dma_buf_import, cleared
-;;;; green through an FBO, the colour read back out of the dumb buffer's own
-;;;; mapping), so libgbm's allocator is a dependency that buys nothing here, and one
-;;;; import mechanism serves our buffers and a client's linux-dmabuf buffers alike.
-;;;; The targets this file creates for now are framebuffer objects over a texture of
-;;;; their own: no device, no card, no screen -- which is what a headless golden test
-;;;; needs.  Importing a dma-buf is the next slice and the same code path.
-;;;;
-;;;; **The libwayland in the image is the driver's, and it is not ours.**  Creating
-;;;; any EGL context here makes Mesa dlopen libwayland-client.so even on the
-;;;; surfaceless platform -- measured, five mappings, before we call anything
-;;;; Wayland-shaped.  So the purity rule (D1: no libwayland, no libwlroots) can only
-;;;; mean what it was written to mean: *our* code links and calls neither.  D69 says
-;;;; so where the rule is stated, and scripts/purity-check.sh stays the check it was.
+;;;; Creating any EGL context here makes Mesa dlopen libwayland-client.so even on
+;;;; the surfaceless platform, before any Wayland-shaped call is made.  So the
+;;;; purity rule -- no libwayland, no libwlroots -- can only mean what it was
+;;;; written to mean: *this* code links and calls neither.
+;;;; scripts/purity-check.sh is the check.
 
 (in-package #:cl-user)
 
@@ -40,10 +32,10 @@
 ;;; The libraries
 ;;; ---------------------------------------------------------------------------
 ;;
-;; libEGL and libGLESv2 are driver APIs, which is what D4 allows CFFI for.  Both are
-;; loaded on demand rather than at load time: a machine with no GPU must be able to
-;; run the reference renderer, and the framework must not turn into "needs a GPU to
-;; start".
+;; libEGL and libGLESv2 are driver APIs, which is the case CFFI is allowed for
+;; here.  Both are loaded on demand rather than at load time: a machine with no GPU
+;; must be able to run the reference renderer, and the framework must not turn
+;; into "needs a GPU to start".
 ;;
 ;; The GL entry points are taken from libGLESv2 rather than through
 ;; EGL-GET-PROC-ADDRESS even though both work with Mesa: the ES library is the one
@@ -62,9 +54,9 @@
 ;;; EGL, by hand
 ;;; ---------------------------------------------------------------------------
 ;;
-;; The headers are not compiled against (D4's rule for every library here): the
-;; constants are spelled out and the shapes are simple enough that a wrong one is a
-;; compile error at the call site rather than a silent misread.
+;; No header is compiled against for any library in this tree: the constants are
+;; spelled out, and the shapes are simple enough that a wrong one is a compile
+;; error at the call site rather than a silent misread.
 
 (defconstant +egl-platform-surfaceless-mesa+ #x31DD)
 (defconstant +egl-opengl-es-api+ #x30A0)
@@ -90,9 +82,9 @@
   "EGL_DMA_BUF_PLANE0_FD_EXT.
 
 The plane keys are not evenly spaced: planes 0, 1 and 2 run 0x3272, 0x3275, 0x3278, and
-plane 3 is 0x3440, after the modifier keys (eglext.h).  Computing `plane0 + 2n' is the
-mistake that made a two-plane import EGL_BAD_PARAMETER while the same attributes written
-by hand were accepted (D78).")
+plane 3 is 0x3440, after the modifier keys (eglext.h).  Computing `plane0 + 2n' answers
+EGL_BAD_PARAMETER for a later plane while the same attributes written by hand are
+accepted, so the keys are a table.")
 (defparameter +egl-plane-fd-keys+ '(#x3272 #x3275 #x3278 #x3440))
 
 ;; DRM_FORMAT_MOD_LINEAR: what a libdrm dumb buffer is, and the only modifier this
@@ -100,14 +92,14 @@ by hand were accepted (D78).")
 (defconstant +drm-format-mod-linear+ 0)
 
 (defconstant +drm-format-mod-invalid+ #x00FFFFFFFFFFFFFF
-  "DRM_FORMAT_MOD_INVALID: `the modifier is whatever the driver derives'.
+  "DRM_FORMAT_MOD_INVALID: the modifier is whatever the driver derives.
 
 linux-dmabuf allows a client to send this in a plane's modifier, meaning the import
-should leave the layout implicit.  The EGL attributes are omitted for it rather than
-sending a modifier the driver would reject.")
+should leave the layout implicit.  The EGL attributes are omitted for it rather than a
+modifier being sent that the driver would reject.")
 
-;; Four character codes, spelled the way the kernel spells them: DRM_FORMAT_ARGB8888
-;; is little-endian A,R,G,B, i.e. the word #x34325241.
+;; Four character codes, spelled the way the kernel spells them:
+;; DRM_FORMAT_ARGB8888 is little-endian A,R,G,B, which is the word #x34325241.
 (defconstant +drm-format-argb8888+ #x34325241)   ; "AR24"
 (defconstant +drm-format-xrgb8888+ #x34325258)   ; "XR24"
 
@@ -146,16 +138,17 @@ describes a surface, and there is no surface.")
 (defun egl-proc (name)
   "The extension entry point NAME, or an error naming it.
 
-eglGetProcAddress answers NULL for a function the driver does not have, and calling
-a null pointer is a crash rather than a diagnosis; every extension call goes through
-here so that a missing extension is a sentence."
+eglGetProcAddress answers NULL for a function the driver does not have, and calling a
+null pointer is a crash rather than a diagnosis; every extension call goes through here
+so that a missing extension is a sentence.  NAME is the entry point's EGL spelling, and
+the value is a foreign pointer ready for CFFI:FOREIGN-FUNCALL-POINTER."
   (let ((pointer (%egl-get-proc-address name)))
     (when (cffi:null-pointer-p pointer)
       (error "EGL entry point ~S is not available on this driver" name))
     pointer))
 
 (defun egl-error-string (code)
-  "The EGL error name for CODE, for a message; unknown codes as hex."
+  "The EGL error name for CODE, for a message; an unknown code is spelled in hex."
   (case code
     (#x3000 "EGL_SUCCESS") (#x3001 "EGL_NOT_INITIALIZED") (#x3002 "EGL_BAD_ACCESS")
     (#x3003 "EGL_BAD_ALLOC") (#x3004 "EGL_BAD_ATTRIBUTE") (#x3005 "EGL_BAD_CONFIG")
@@ -170,17 +163,18 @@ here so that a missing extension is a sentence."
   (:report (lambda (condition stream)
              (format stream "GLES2 renderer: ~A"
                      (or (gles2-error-detail condition) "failed"))))
-  (:documentation "The GPU renderer could not be opened or used; DETAIL is the reason."))
+  (:documentation "A GPU renderer failure.  DETAIL is the reason, either a sentence
+written here or the driver's own log."))
 
 ;;; ---------------------------------------------------------------------------
 ;;; GLES2, by hand
 ;;; ---------------------------------------------------------------------------
 ;;
-;; Only what a compositor draws with: shaders, the two programs they make, textures,
-;; a framebuffer, a scissor and a readback.  No buffers, no vertex array objects (the
-;; ES2 specification lets a vertex attribute read client memory, and a compositor's
-;; quads are two arrays of eight floats), no extensions beyond the ones EGL already
-;; told us about.
+;; Only what a compositor draws with: shaders, the two programs they make,
+;; textures, a framebuffer, a scissor and a readback.  No buffers and no vertex
+;; array objects (the ES2 specification lets a vertex attribute read client
+;; memory, and a compositor's quads are two arrays of eight floats), and no
+;; extensions beyond the ones EGL reported at open time.
 
 (defconstant +gl-false+ 0)
 (defconstant +gl-true+ 1)
@@ -204,10 +198,11 @@ here so that a missing extension is a sentence."
 (defconstant +gl-linear+ #x2601)
 (defconstant +gl-rgb+ #x1907)
 (defconstant +gl-rgba+ #x1908)
-;; The format a *client's* pixel is already in.  A wl_shm ARGB8888 or XRGB8888 pixel is
-;; a little-endian 0xAARRGGBB word, so its first byte in memory is blue; a GL_RGBA
-;; upload puts that blue in the red channel and the screen has red and blue exchanged
-;; (D76).  GL_BGRA is GLES3 core and GL_EXT_texture_format_BGRA8888 in GLES2.
+;; The format a *client's* pixel is already in.  A wl_shm ARGB8888 or XRGB8888
+;; pixel is a little-endian 0xAARRGGBB word, so its first byte in memory is blue;
+;; a GL_RGBA upload puts that blue in the red channel and the screen has red and
+;; blue exchanged.  GL_BGRA is GLES3 core and GL_EXT_texture_format_BGRA8888 in
+;; GLES2.
 (defconstant +gl-bgra+ #x80E1)
 (defconstant +gl-extensions+ #x1F03)
 (defconstant +gl-unsigned-byte+ #x1401)
@@ -363,16 +358,17 @@ here so that a missing extension is a sentence."
 ;; These are the functions the golden comparison rests on, and they are pure: a
 ;; rectangle in device pixels becomes four positions in clip space, a source
 ;; rectangle becomes four texture coordinates through the seam's own transform
-;; matrix, a region becomes scissor rectangles.  A test can check all three without
-;; a GPU, which is the point of separating them from the drawing.
+;; matrix, and a region becomes scissor rectangles.  A test can check all three
+;; without a GPU, which is the point of separating them from the drawing.
 
 (defun premultiplied-components (argb)
   "ARGB as four floats in 0..1, in the order a premultiplied GL colour wants.
 
-The colour is already premultiplied (cf.render's contract), and GL's blending is
-configured for premultiplied source (ONE, ONE-MINUS-SRC-ALPHA), so no division
-happens here -- which is how a translucent rectangle comes out the same colour
-pixman's OVER produces."
+ARGB is a 32-bit 0xAARRGGBB word whose colour channels are already premultiplied, as
+cf.render requires, and GL's blending is configured for a premultiplied source (ONE,
+ONE-MINUS-SRC-ALPHA).  So each component is divided by 255 and nothing else: no
+unpremultiply happens here, which is how a translucent rectangle comes out the same
+colour pixman's OVER produces.  Returns four values: red, green, blue, alpha."
   (values (/ (ldb (byte 8 16) argb) 255.0)
           (/ (ldb (byte 8 8) argb) 255.0)
           (/ (ldb (byte 8 0) argb) 255.0)
@@ -381,9 +377,13 @@ pixman's OVER produces."
 (defun quad-positions (x y width height target-width target-height &key (flip-y t))
   "Eight floats: the corners of a device rectangle in GL clip space, as a strip.
 
-GL's clip space has y up and the compositor's device space has y down, so the
-top-left corner is the *first* pair and its y is flipped here, once, instead of in
-every draw.  The order is a triangle strip: (x,y) (x+w,y) (x,y+h) (x+w,y+h).
+X and Y are the rectangle's top-left corner in device pixels, WIDTH and HEIGHT its
+size, and TARGET-WIDTH and TARGET-HEIGHT the device size of the target it is drawn
+into, which is what maps device pixels onto the -1..1 clip range.
+
+GL's clip space has y up and the compositor's device space has y down, so the top-left
+corner is the *first* pair and its y is flipped here, once, instead of in every draw.
+The order is a triangle strip: (x,y) (x+w,y) (x,y+h) (x+w,y+h).
 
 FLIP-Y is not a style choice: whether clip-space +1 is the frame's top or its bottom
 depends on where the target's pixels *go next*.  A framebuffer object this renderer
@@ -391,8 +391,8 @@ owns is read back with glReadPixels, which hands back the bottom row first, so t
 readback reverses it and clip +1 must be the frame's top.  A target over a dma-buf is
 read by the CRTC (or a client) as memory, whose first row is the frame's top and which
 GL calls window y = 0 -- so there clip -1 must be the frame's top.  Getting this
-backwards draws a working frame upside down, which is exactly what the scanout gate
-caught (D71)."
+backwards draws a working frame upside down, which a golden comparison catches and
+nothing in the frame itself does."
   (let ((left (- (* 2.0 (/ x target-width)) 1.0))
         (right (- (* 2.0 (/ (+ x width) target-width)) 1.0))
         (top (- 1.0 (* 2.0 (/ y target-height))))
@@ -405,13 +405,18 @@ caught (D71)."
 (defun quad-texcoords (width height buffer-width buffer-height transform)
   "Eight floats: texture coordinates for a WIDTH x HEIGHT destination rectangle.
 
+WIDTH and HEIGHT are the destination rectangle in device pixels, BUFFER-WIDTH and
+BUFFER-HEIGHT the source buffer's pixels, and TRANSFORM one of the wl_output.transform
+values the buffer is shown with.  Returns a vector of eight floats: four (u, v) pairs,
+one per strip corner, in the order QUAD-POSITIONS emits them.
+
 The source point for each corner comes from the seam's TRANSFORM-MATRIX -- the same
 nine numbers pixman is given -- divided by the buffer's size to become a texture
 coordinate in 0..1.  Sharing the matrix is what makes the eight transforms one table
 rather than two implementations that agree by inspection.
 
-A texture's row 0 is the buffer's first row, and the compositor's y axis is
-top-down, so v needs no flip; the flip a reader might expect is in the positions."
+A texture's row 0 is the buffer's first row, and the compositor's y axis is top-down,
+so v needs no flip; the flip a reader might expect is in the positions."
   (let ((matrix (cf.render:transform-matrix buffer-width buffer-height width height transform)))
     (destructuring-bind (a b tx c d ty &rest _) matrix
       (declare (ignore _))
@@ -431,6 +436,11 @@ top-down, so v needs no flip; the flip a reader might expect is in the positions
 (defun scissor-rects (region target-width target-height &key (flip-y t))
   "REGION as (X Y WIDTH HEIGHT) rectangles clamped to the target, GL's y flipped.
 
+REGION is a cf.render region, TARGET-WIDTH and TARGET-HEIGHT the target's device size.
+FLIP-Y says the target is one this renderer reads back, so clip row 0 is the frame's
+bottom and each rectangle's y is measured from there; NIL leaves y as the CRTC will
+read it.
+
 An empty clip answers an empty list, and the caller draws nothing: that is the same
 answer pixman gives for an empty clip region, and the scene depends on it."
   (loop for (x y width height) in (region-rectangles region)
@@ -447,15 +457,19 @@ answer pixman gives for an empty clip region, and the scene depends on it."
 ;;; ---------------------------------------------------------------------------
 ;;
 ;; A pixman target's pixels *are* the frame: a wl_shm mapping or a dumb buffer in
-;; ARGB8888, premultiplied, little-endian, row 0 at the top.  A framebuffer object's
-;; pixels are not addressable at all, so readback is glReadPixels -- which returns
-;; bytes R,G,B,A per pixel and starts at the *bottom* row.  Two transformations
-;; happen here, and both are the kind of detail that silently inverts an image: the
-;; rows are reversed and the R and B bytes are swapped, so the result has the same
-;; meaning as TARGET-OCTETS-COPY on the other renderer.
+;; ARGB8888, premultiplied, little-endian, row 0 at the top.  A framebuffer
+;; object's pixels are not addressable at all, so readback is glReadPixels --
+;; which returns bytes R,G,B,A per pixel and starts at the *bottom* row.  Two
+;; transformations happen here, and both are the kind of detail that silently
+;; inverts an image: the rows are reversed and the R and B bytes are swapped, so
+;; the result has the same meaning as TARGET-OCTETS-COPY on the other renderer.
 
 (defun rgba-bytes-to-argb (pointer width height &key (bottom-up-p t))
   "Read WIDTH x HEIGHT RGBA bytes at POINTER as premultiplied ARGB words, top-down.
+
+POINTER is foreign memory holding four bytes per pixel, R,G,B,A, and the value is a
+fresh (UNSIGNED-BYTE 8) vector of WIDTH x HEIGHT x 4 octets holding 0xAARRGGBB words
+with the frame's first row first, ready to be compared against a pixman target.
 
 BOTTOM-UP-P says the bytes arrive with the frame's last row first, which is what
 glReadPixels returns: GL's row 0 is the bottom of the window, so a target the renderer
@@ -464,7 +478,7 @@ reversed and must be turned over.  A target over a dma-buf is the other way roun
 the CRTC reads memory top-down and the renderer draws into it accordingly -- and a
 readback of *that* is already top-down: turning it over is a screenshot upside down.
 Getting this wrong is invisible where every other check lives, because the readback is
-only used for screenshots and tests (D76)."
+only used for screenshots and tests."
   (let* ((stride (* width 4))
          (octets (make-array (* stride height) :element-type '(unsigned-byte 8))))
     (dotimes (row height)
@@ -484,12 +498,15 @@ only used for screenshots and tests (D76)."
 ;;; ---------------------------------------------------------------------------
 ;;
 ;; What the driver can import, and with which modifiers, is the whole of
-;; linux-dmabuf's format feedback (phase 5's protocol half).  It is asked here,
-;; once, at open time: the answer is a property of the device and the driver, not
-;; of a frame, and a client's params object needs it synchronously.
+;; linux-dmabuf's format feedback.  It is asked here, once, at open time: the
+;; answer is a property of the device and the driver, not of a frame, and a
+;; client's params object needs it synchronously.
 
 (defun fourcc-string (fourcc)
-  "The four characters a DRM format code is spelled with, e.g. 0x34325241 -> \"AR24\"."
+  "The four characters a DRM format code is spelled with, e.g. 0x34325241 -> \"AR24\".
+
+FOURCC is the little-endian 32-bit code DRM and linux-dmabuf share; the value is the
+name as a four-character string, which is what a log line or an error message wants."
   (let ((code fourcc))
     (coerce (loop repeat 4
                   collect (code-char (ldb (byte 8 0) code))
@@ -499,10 +516,10 @@ only used for screenshots and tests (D76)."
 (defun query-dmabuf-formats (display)
   "A list of (FOURCC . MODIFIERS) for every format DISPLAY can import.
 
-MODIFIERS is a list of 64-bit modifier values; a format with none importable is
-still listed with an empty list, which is the difference between `the driver has
-never heard of this format' and `it can import it but not with the tiling the
-client chose'."
+DISPLAY is the open EGL display.  MODIFIERS is a list of 64-bit modifier values; a
+format with none importable is still listed with an empty list, which is the
+difference between `the driver has never heard of this format' and `it can import it
+but not with the tiling the client chose'."
   (let ((formats-fn (egl-proc "eglQueryDmaBufFormatsEXT"))
         (modifiers-fn (egl-proc "eglQueryDmaBufModifiersEXT")))
     (cffi:with-foreign-object (count :int)
@@ -521,15 +538,20 @@ client chose'."
 (defconstant +modifier-capacity+ 64
   "How many modifiers to ask for per format.
 
-Mesa's own lists are under ten for every format tried here, and a format with more
-is a format whose first 64 are as good as any: the list is a capability, not a
-contract, and a modifier we do not say we can import makes a client fall back --
-which is the safe direction.  One call with real arrays rather than two calls with
-NULL, because a NULL array plus a count pointer is not accepted by every version of
-this extension and a segfault is a poor way to learn that.")
+Mesa's own lists run under ten for every format tried, and a format with more is a
+format whose first 64 are as good as any: the list is a capability, not a contract,
+and a modifier this renderer does not claim makes a client fall back -- which is the
+safe direction.  One call with real arrays rather than two calls with NULL, because a
+NULL array plus a count pointer is not accepted by every version of this extension and
+a segfault is a poor way to learn that.")
 
 (defun query-dmabuf-modifiers (modifiers-fn display format)
-  "The modifiers FORMAT can be imported with, as a list of integers."
+  "The modifiers FORMAT can be imported with, as a list of integers.
+
+MODIFIERS-FN is the driver's eglQueryDmaBufModifiersEXT, passed in so the entry point
+is looked up once per query rather than once per format; DISPLAY is the EGL display and
+FORMAT a DRM fourcc.  At most +MODIFIER-CAPACITY+ modifiers are reported, which is a
+capability answer rather than a complete one."
   (cffi:with-foreign-objects ((array :uint64 +modifier-capacity+)
                               (external :unsigned-char +modifier-capacity+)
                               (count :int))
@@ -591,7 +613,12 @@ void main() {
   (colour -1 :type fixnum))
 
 (defun compile-shader (type source what)
-  "Compile one shader; signal GLES2-ERROR with the driver's own log if it fails."
+  "Compile one shader; signal GLES2-ERROR with the driver's own log if it fails.
+
+TYPE is +GL-VERTEX-SHADER+ or +GL-FRAGMENT-SHADER+, SOURCE the GLSL text, and WHAT a
+short name for the shader to open the message with.  The value is the GL shader id,
+which the caller deletes.  A failed compile deletes the shader before signalling, so a
+broken source leaks nothing."
   (let ((shader (%gl-create-shader type)))
     (cffi:with-foreign-string (text source)
       (cffi:with-foreign-object (pointer :pointer)
@@ -624,7 +651,14 @@ void main() {
         (cffi:foreign-string-to-lisp buffer)))))
 
 (defun make-program (fragment-source what &key textured)
-  "Link the vertex shader with FRAGMENT-SOURCE and look up its variables."
+  "Link the vertex shader with FRAGMENT-SOURCE and look up its variables.
+
+FRAGMENT-SOURCE is GLSL text and WHAT names the program in an error message.  TEXTURED
+chooses which variables are looked up: true for the textured program, whose uniforms
+are TEXTURE_SAMPLER and OPAQUE_SOURCE and whose second attribute is TEXCOORD, and NIL
+for the solid program, whose uniform is COLOUR.  An unset location stays -1, which the
+draw code reads as a variable the driver dropped.  The value is a PROGRAM struct; a
+shader that does not compile or a program that does not link signals GLES2-ERROR."
   (let ((vertex (compile-shader +gl-vertex-shader+ *vertex-shader* what))
         (fragment (compile-shader +gl-fragment-shader+ fragment-source what))
         (program (%gl-create-program)))
@@ -655,17 +689,16 @@ void main() {
 (defparameter *shm-cache-budget* (* 64 1024 1024)
   "How many bytes of client pixels one GPU context may keep for buffers it is not drawing.
 
-A texture is kept per client buffer per context so that a draw need not read the
-buffer again (D81).  Kept unconditionally that is a leak with a client's cooperation:
-a client that allocates a buffer per frame -- a pool of a hundred, a resize that makes
-a new pool each time -- grows the cache by a buffer of VRAM every time it draws.  The
-bound is a budget because bytes are the cost; see SHM-CACHE-VICTIMS for what it does
-not bound (the current pass's own working set), which is the only honest way to write
-it (D82).
+A texture is kept per client buffer per context so that a draw need not read the buffer
+again.  Kept unconditionally that is a leak with a client's cooperation: a client that
+allocates a buffer per frame -- a pool of a hundred, a resize that makes a new pool each
+time -- grows the cache by a buffer of VRAM every time it draws.  The bound is a budget
+because bytes are the cost; see SHM-CACHE-VICTIMS for what it does not bound (the
+current pass's own working set), which is the only honest way to write it.
 
-64 MiB is two 3840x2160 buffers: enough that a fullscreen window and its neighbour
-keep their textures between frames, small enough that a pathological client is stopped
-long before the machine is.")
+64 MiB is two 3840x2160 buffers: enough that a fullscreen window and its neighbour keep
+their textures between frames, small enough that a pathological client is stopped long
+before the machine is.")
 
 (defclass gles2-renderer (renderer)
   ((display :initarg :display :reader gles2-renderer-display)
@@ -676,69 +709,83 @@ long before the machine is.")
    (gl-version :initarg :gl-version :reader gles2-renderer-gl-version)
    (gl-renderer :initarg :gl-renderer :reader gles2-renderer-gl-renderer)
    ;; True when this driver can take a client's pixels in the order they are in
-   ;; (GL_EXT_texture_format_BGRA8888, or GLES3, where GL_BGRA is core).  The renderer
-   ;; refuses to be made without it: a texture uploaded the other way round draws the
-   ;; right shapes in the wrong colours, and nothing in a frame would say so (D76).
+   ;; (GL_EXT_texture_format_BGRA8888, or GLES3, where GL_BGRA is core).  The
+   ;; renderer refuses to be made without it: a texture uploaded the other way
+   ;; round draws the right shapes in the wrong colours, and nothing in a frame
+   ;; would say so.
    (bgra-p :initarg :bgra-p :reader renderer-bgra-p)
    (dmabuf-formats :initarg :dmabuf-formats :reader gles2-renderer-dmabuf-formats)
    (solid-program :initarg :solid-program :reader renderer-solid-program)
    (texture-program :initarg :texture-program :reader renderer-texture-program)
    (scratch-texture :initform 0 :accessor renderer-scratch-texture)
-   ;; (BUFFER . SHM-TEXTURE) for every client shared-memory buffer this context has
-   ;; uploaded, so that closing the context can free what is still alive and a draw
-   ;; can find the texture it already has (D81).
+   ;; (BUFFER . SHM-TEXTURE) for every client shared-memory buffer this context
+   ;; has uploaded, so that closing the context can free what is still alive and a
+   ;; draw can find the texture it already has.
    (shm-caches :initform nil :accessor renderer-shm-caches)
-   ;; The number of drawing passes this context has been told about.  A cache records
-   ;; the pass it was last used in, which is the age SHM-CACHE-VICTIMS orders by (D82).
+   ;; The number of drawing passes this context has been told about.  A cache
+   ;; records the pass it was last used in, which is the age SHM-CACHE-VICTIMS
+   ;; orders by.
    (shm-cache-pass :initform 0 :type integer :accessor gles2-renderer-shm-cache-pass)
    ;; What the cache may cost, in bytes of texture: see *SHM-CACHE-BUDGET*.
    (shm-cache-budget :initarg :shm-cache-budget :initform *shm-cache-budget*
                      :type integer :accessor gles2-renderer-shm-cache-budget)
    ;; How many textures the budget has made this context give back.  A count of the
-   ;; work eviction did, so that "the bound held" can be told apart from "the bound
-   ;; was never reached" (D82).
+   ;; work eviction did, so that "the bound held" can be told apart from "the
+   ;; bound was never reached".
    (shm-cache-evictions :initform 0 :type integer
                         :accessor gles2-renderer-shm-cache-evictions)
    ;; How much client memory this context has read: calls and octets.  A cache is a
-   ;; claim about *not* reading, so the claim has to be countable -- the gate's
-   ;; evidence is these two numbers over a frame, and the frame log's DRAW= is the
-   ;; time they cost.
+   ;; claim about *not* reading, so the claim has to be countable -- these two
+   ;; numbers over a frame are its evidence, and the frame log's DRAW= is the time
+   ;; they cost.
    (upload-count :initform 0 :type integer :accessor gles2-renderer-upload-count)
    (upload-bytes :initform 0 :type integer :accessor gles2-renderer-upload-bytes)
-   ;; (BUFFER . IMPORT) for every client dma-buf this context has imported, so that
-   ;; closing the context can free what a client never destroyed (D72).
+   ;; (BUFFER . IMPORT) for every client dma-buf this context has imported, so
+   ;; that closing the context can free what a client never destroyed.
    (imports :initform nil :accessor renderer-imports)
-   ;; What the card spends on a frame, when the driver can be asked (D136).  NIL means
-   ;; there is no timer query here, which is a fact the frame log prints as *nothing*
-   ;; rather than as a zero.
+   ;; What the card spends on a frame, when the driver can be asked.  NIL means
+   ;; there is no timer query here, which is a fact the frame log prints as
+   ;; *nothing* rather than as a zero.
    (gpu-timer :initarg :gpu-timer :initform nil :accessor gles2-renderer-gpu-timer))
   (:documentation
    "A GLES2 context on the machine's GPU, with its shader programs and capabilities.
 
-DISPLAY, CONTEXT and the programs are freed by CLOSE-GLES2-RENDERER; a target holds
-its own framebuffer and texture and is freed by DESTROY-TARGET.  The capability
-slots are what the driver said at open time: they do not change while the context
-lives, and asking them once is why a client's format feedback can be answered
-without a round trip."))
+DISPLAY and CONTEXT are the EGL objects, and EGL-VENDOR, EGL-VERSION, EGL-EXTENSIONS,
+GL-VERSION and GL-RENDERER are what the driver said about itself at open time.  Those
+capability slots do not change while the context lives, and asking them once is why a
+client's format feedback can be answered without a round trip; BGRA-P is the one the
+renderer cannot do without, and DMABUF-FORMATS the driver's import list.
+
+SOLID-PROGRAM and TEXTURE-PROGRAM are the two linked programs, SCRATCH-TEXTURE a single
+texture reused for transient sources, and SHM-CACHES the per-buffer textures of client
+shared memory with SHM-CACHE-BUDGET, SHM-CACHE-PASS and SHM-CACHE-EVICTIONS describing
+the policy that bounds them.  UPLOAD-COUNT and UPLOAD-BYTES count what the cache saved,
+and GPU-TIMER is the timer query ring, or NIL when the driver has none.
+
+DISPLAY, CONTEXT and the programs are freed by CLOSE-GLES2-RENDERER; a target holds its
+own framebuffer and texture and is freed by DESTROY-TARGET."))
 
 ;;; ---------------------------------------------------------------------------
 ;;; What the card spends: GL_EXT_disjoint_timer_query
 ;;; ---------------------------------------------------------------------------
 ;;
 ;; The GPU time of a frame is the one cost this side of the driver cannot infer: a
-;; frame can issue in 20 µs and take 12 ms on the card, and DRAW= would call it free.
-;; The query is a pair of commands -- one at the first draw, one after the last -- and
-;; the driver reports the microseconds between them, measured on the card.
+;; frame can issue in 20 µs and take 12 ms on the card, and DRAW= would call it
+;; free.  The query is a pair of commands -- one at the first draw, one after the
+;; last -- and the driver reports the nanoseconds between them, measured on the
+;; card.
 ;;
-;; Three slots and no waiting.  A query's result is only read once the driver says it
-;; is available, and a frame that finds all three busy simply measures nothing; waiting
-;; for a query would stall the pipeline it is measuring, which changes the number.  So
-;; the answer arrives one or two frames after the frame it is about, and the frame
-;; log's `gpu=' is the most recent measurement rather than this frame's.
+;; Three slots and no waiting.  A query's result is only read once the driver says
+;; it is available, and a frame that finds all three busy simply measures nothing;
+;; waiting for a query would stall the pipeline it is measuring, which changes the
+;; number.  So the answer arrives one or two frames after the frame it is about,
+;; and the frame log's `gpu=' is the most recent measurement rather than this
+;; frame's.
 ;;
-;; GL_GPU_DISJOINT_EXT is the driver saying the clock was disturbed (a power event, a
-;; context switch): that sample is discarded rather than reported, and the count of
-;; discards is kept -- a run with many of them is a run whose `gpu=' is not a rate.
+;; GL_GPU_DISJOINT_EXT is the driver saying the clock was disturbed (a power
+;; event, a context switch): that sample is discarded rather than reported, and
+;; the count of discards is kept -- a run with many of them is a run whose `gpu='
+;; is not a rate.
 
 (defconstant +gl-time-elapsed-ext+ #x88BF)
 (defconstant +gl-gpu-disjoint-ext+ #x8FBB)
@@ -750,7 +797,7 @@ without a round trip."))
   (pname :unsigned-int) (params :pointer))
 
 (defstruct (gpu-timer (:constructor %make-gpu-timer))
-  "The entry points and the query ring of one context's timer (D136)."
+  "The entry points and the query ring of one context's timer."
   gen delete begin end result
   (ids (cffi:null-pointer) :type cffi:foreign-pointer)
   ;; :FREE, :OPEN (this frame is being measured) or :BUSY (issued, not ready).
@@ -762,7 +809,10 @@ without a round trip."))
   (disjoints 0 :type integer))
 
 (defun make-gpu-timer ()
-  "A timer for this context, or NIL when the driver has no timer query."
+  "A timer for this context, or NIL when the driver has no timer query.
+
+The extension string is checked first, so a driver without GL_EXT_disjoint_timer_query
+costs one string search at open time and no query objects."
   (unless (search "GL_EXT_disjoint_timer_query" (gl-string +gl-extensions+)
                   :test #'char-equal)
     (return-from make-gpu-timer nil))
@@ -794,7 +844,9 @@ without a round trip."))
   "Take every result the driver has finished; return the newest in seconds, or NIL.
 
 The disjoint flag is read once per call, before any result: it is the driver saying the
-whole interval is suspect, and a number taken beside it would be a rate nobody can use."
+whole interval is suspect, and a number taken beside it would be a rate nobody can use.
+A sample taken while the flag is set is counted as a disjoint and dropped, so the value
+returned is the newest measurement that can still be trusted."
   (let ((disjoint nil))
     (cffi:with-foreign-object (flag :int)
       (setf (cffi:mem-ref flag :int) 0)
@@ -826,11 +878,14 @@ whole interval is suspect, and a number taken beside it would be a rate nobody c
         newest))))
 
 (defmethod begin-gpu-timing ((renderer gles2-renderer))
-  "Open a query for the frame about to be drawn, if a slot is free; returns the slot or NIL."
+  "Open a query for the frame about to be drawn, if a slot is free; returns the slot or NIL.
+
+Finished results are harvested first, which is what keeps the three slots turning over
+without ever waiting on one."
   (let ((timer (gles2-renderer-gpu-timer renderer)))
     (when timer
-      ;; A frame that starts with all slots busy measures nothing, and says so by not
-      ;; moving `gpu=': waiting here would stall the pipeline being measured.
+      ;; A frame that starts with all slots busy measures nothing, and says so by
+      ;; not moving `gpu=': waiting here would stall the pipeline being measured.
       (gpu-timer-harvest timer)
       (let ((slot (position :free (gpu-timer-states timer))))
         (when slot
@@ -883,20 +938,27 @@ whole interval is suspect, and a number taken beside it would be a rate nobody c
    (texture :initform 0 :accessor target-texture)
    (clip :initform nil :accessor target-clip)
    (clipped-p :initform nil :accessor target-clipped-p)
-   ;; Set when the texture was made from a dma-buf (a scanout buffer, or a client's
-   ;; linux-dmabuf buffer): the EGLImage is ours to destroy.
+   ;; Set when the texture was made from a dma-buf (a scanout buffer, or a
+   ;; client's linux-dmabuf buffer): the EGLImage is this target's to destroy.
    (image :initform nil :accessor target-image)
    (dmabuf-p :initform nil :accessor target-dmabuf-p)
-   ;; True when clip +1 is the frame's top: a target we read back ourselves.  False
-   ;; for a dma-buf target, whose memory the CRTC reads with its first row on top.
+   ;; True when clip +1 is the frame's top: a target this renderer reads back
+   ;; itself.  False for a dma-buf target, whose memory the CRTC reads with its
+   ;; first row on top.
    (flip-y :initform t :accessor target-flip-y))
   (:documentation
    "A framebuffer object with an RGBA8 colour texture, plus a copied clip region.
 
-For now the target owns its texture, which is what a headless comparison needs: no
-device, no card, no screen.  A target *over* a dma-buf -- our scanout buffer or a
-client's linux-dmabuf buffer -- is the next slice, and it differs only in how the
-texture is created."))
+The texture is either allocated by this renderer, which is what a headless comparison
+needs -- no device, no card, no screen -- or made from an imported dma-buf: the
+scanout buffer, or a client's linux-dmabuf buffer.  FRAMEBUFFER and TEXTURE are the GL
+names, freed by DESTROY-TARGET; IMAGE is the EGLImage when TEXTURE came from a dma-buf,
+which is also this target's to destroy; CLIP holds a private copy of the region the seam
+set, and CLIPPED-P says whether anything is being clipped at all.
+
+FLIP-Y says which clip-space row is the frame's top: true for a target this renderer
+reads back itself, NIL for a dma-buf target whose memory the CRTC reads with its first
+row on top."))
 
 (defun bind-target (target)
   "Make TARGET the draw destination and set the viewport to its whole size."
@@ -908,16 +970,18 @@ texture is created."))
                        &optional (modifier +drm-format-mod-linear+))
   "Import PLANES -- a list of (FD OFFSET STRIDE), plane 0 first -- as an EGLImage.
 
-WIDTH, HEIGHT and FOURCC describe the pixels; MODIFIER says how they are laid out, and 0
-is DRM_FORMAT_MOD_LINEAR -- which is what a libdrm dumb buffer is, and why a scanout
-buffer needs no copy to become a GL target.  A client's buffer passes the modifier its
-import was agreed on with (D69's format feedback is where it comes from).
+RENDERER supplies the EGL display.  WIDTH, HEIGHT and FOURCC describe the pixels;
+MODIFIER says how they are laid out, and its default 0 is DRM_FORMAT_MOD_LINEAR -- which
+is what a libdrm dumb buffer is, and why a scanout buffer needs no copy to become a GL
+target.  A client's buffer passes the modifier its import was agreed on with, which is
+what linux-dmabuf's format feedback is for.  The value is an EGLImage this context owns
+and destroys with eglDestroyImageKHR.
 
 The *number* of planes is the client's, not the format's: an AMD tiled buffer carries its
 compression metadata as a second memory plane (offset 262144, stride 512 after a 256x256
 XRGB colour plane in the measurement that found this), and weston-simple-dmabuf-egl adds
 one `add` per plane GBM reports.  So the attributes are built for every plane handed over,
-and a driver that only wants the first ignores the rest (D78)."
+and a driver that only wants the first ignores the rest of them."
   (let ((create-image (egl-proc "eglCreateImageKHR")))
     ;; 3 general keys + 5 per plane, at most four planes, plus EGL_NONE.
     (cffi:with-foreign-object (attributes :int (+ 1 (* 2 (+ 3 (* 5 4)))))
@@ -937,9 +1001,10 @@ and a driver that only wants the first ignores the rest (D78)."
                      (put base fd)
                      (put (1+ base) offset)
                      (put (+ base 2) stride)
-                     ;; MODIFIER NIL is `implicit': a client's DRM_FORMAT_MOD_INVALID.
-                     ;; Leaving the attributes out is how that is said; sending a
-                     ;; modifier the driver did not derive is a lie the import refuses.
+                     ;; MODIFIER NIL is `implicit': a client's
+                     ;; DRM_FORMAT_MOD_INVALID. Leaving the attributes out is how
+                     ;; that is said; sending a modifier the driver did not derive
+                     ;; is a lie the import refuses.
                      (when (and modifier (gles2-renderer-dmabuf-import-modifiers-p renderer))
                        (put (+ +egl-dma-buf-plane0-modifier-lo-ext+ (* 2 plane-index))
                             (ldb (byte 32 0) modifier))
@@ -965,11 +1030,14 @@ and a driver that only wants the first ignores the rest (D78)."
 (defun allocate-target (renderer width height &key image)
   "A framebuffer object with a colour texture: from IMAGE, or allocated empty.
 
+RENDERER provides the context, WIDTH and HEIGHT are in device pixels, and IMAGE is an
+EGLImage to sample from, or NIL for a texture the renderer owns.  The value is a
+GLES2-TARGET, left bound as the current draw destination.
+
 One function, two sources of pixels -- a texture the renderer owns, or a dma-buf that
 became a texture through an EGLImage -- because everything after that point (attach,
 completeness, clear, the clip, the readback) is identical, and two copies of it would
-drift.
-  "
+drift."
   (let* ((target (make-instance 'gles2-target
                                 :renderer renderer
                                 :width width :height height :stride (* width 4)))
@@ -989,8 +1057,8 @@ drift.
             (destroy-target target)
             (error 'gles2-error
                    :detail "glEGLImageTargetTexture2DOES failed on an imported dma-buf")))
-        ;; RGBA8: GLES2 has no sized internal format, and GL_RGBA with unsigned bytes
-        ;; is what every driver implements as RGBA8.
+        ;; RGBA8: GLES2 has no sized internal format, and GL_RGBA with unsigned
+        ;; bytes is what every driver implements as RGBA8.
         (%gl-tex-image-2d +gl-texture-2d+ 0 +gl-rgba+ width height 0
                           +gl-rgba+ +gl-unsigned-byte+ (cffi:null-pointer)))
     (%gl-tex-parameter-i +gl-texture-2d+ +gl-texture-min-filter+ +gl-nearest+)
@@ -1028,12 +1096,16 @@ drift.
                                 &key (modifier +drm-format-mod-linear+))
   "A target over an imported dma-buf: the GPU draws straight into somebody's buffer.
 
-This is the scanout path (a libdrm dumb buffer, linear) and, in the next slice, a
-client's linux-dmabuf buffer (whatever modifier the import agreed on).  Nothing is
-copied: the dma-buf becomes a texture through an EGLImage, and the framebuffer object
-points at it.  The caller keeps FD open and the memory alive for the target's life;
-closing the descriptor after import is safe, because EGL holds its own reference.
-  "
+RENDERER is the context, FD a descriptor on the dma-buf, WIDTH and HEIGHT its device
+pixels, STRIDE its row pitch in bytes, FOURCC its DRM format code and MODIFIER its
+layout, defaulting to DRM_FORMAT_MOD_LINEAR.  The value is a GLES2-TARGET whose texture
+samples that memory.
+
+This is the scanout path (a libdrm dumb buffer, linear) and the client path (a
+linux-dmabuf buffer, with whatever modifier the import agreed on).  Nothing is copied:
+the dma-buf becomes a texture through an EGLImage, and the framebuffer object points at
+it.  The caller keeps FD open and the memory alive for the target's life; closing the
+descriptor after import is safe, because EGL holds its own reference."
   (let ((image (make-egl-image renderer (list (list fd 0 stride))
                                 width height fourcc modifier)))
     (allocate-target renderer width height :image image)))
@@ -1063,11 +1135,11 @@ closing the descriptor after import is safe, because EGL holds its own reference
 (defmethod flush-target ((target gles2-target))
   "Wait for the GPU to finish writing TARGET: glFinish, not glFlush.
 
-glFlush only hands the commands to the driver, which is enough for another GL reader
-and not enough for a CRTC.  A scanout buffer imported as a dma-buf is read by the
-display engine, so `the frame is in memory' has to be true before the flip, and the
-cheapest honest way to know it is to wait.  Phase 7's explicit sync replaces this with
-a fence the kernel waits on; until then the frame's cost includes it."
+glFlush only hands the commands to the driver, which is enough for another GL reader and
+not enough for a CRTC.  A scanout buffer imported as a dma-buf is read by the display
+engine, so `the frame is in memory' has to be true before the flip, and the cheapest
+honest way to know it is to wait.  An explicit-sync fence the kernel waits on would
+replace this without the wait; until then the frame's cost includes it."
   (%gl-finish)
   (when (plusp (%gl-get-error))
     (error 'gles2-error :detail "a GL error was raised drawing a frame"))
@@ -1075,6 +1147,11 @@ a fence the kernel waits on; until then the frame's cost includes it."
 
 (defmethod target-octets-copy ((target gles2-target))
   "The target's pixels as premultiplied ARGB words, top-down -- a GL readback.
+
+The value is an (UNSIGNED-BYTE 8) vector of the target's width x height x 4 octets, each
+pixel a little-endian 0xAARRGGBB word with the frame's first row first, which is what
+TARGET-OCTETS-COPY answers on the pixman renderer.  TARGET-FLIP-Y decides whether the
+rows need turning over.
 
 Synchronous by construction (glReadPixels is), which is exactly right for a test and
 exactly wrong for a frame: the render path never calls this."
@@ -1087,7 +1164,10 @@ exactly wrong for a frame: the render path never calls this."
       (rgba-bytes-to-argb pixels width height :bottom-up-p (target-flip-y target)))))
 
 (defmethod target-pixel ((target gles2-target) x y)
-  "One pixel, read back from the framebuffer: correct, and not a render path."
+  "One pixel, read back from the framebuffer: correct, and not a render path.
+
+X and Y are in device pixels from the frame's top-left corner, and the value is the
+premultiplied 0xAARRGGBB word the pixman renderer would answer for the same point."
   (bind-target target)
   (%gl-pixel-store-i +gl-pack-alignment+ 1)
   (cffi:with-foreign-object (pixel :unsigned-char 4)
@@ -1106,8 +1186,8 @@ exactly wrong for a frame: the render path never calls this."
   "Copy REGION as the clip; NIL means everywhere.
 
 The copy matters: the scene reuses its clip regions frame after frame, and the seam
-promises a renderer copies.  pixman copies inside pixman_image_set_clip_region32;
-this copies into a region the target owns."
+promises a renderer copies.  pixman copies inside pixman_image_set_clip_region32; this
+copies into a region the target owns and keeps for later draws.  Returns TARGET."
   (cond
     (region
      (let ((copy (or (target-clip target) (setf (target-clip target) (make-region)))))
@@ -1122,7 +1202,10 @@ this copies into a region the target owns."
   target)
 
 (defun clip-rects (target)
-  "TARGET's clip as scissor rectangles; the whole target when nothing is clipped."
+  "TARGET's clip as scissor rectangles; the whole target when nothing is clipped.
+
+Each rectangle is (X Y WIDTH HEIGHT) in GL's own coordinates, and an empty clip region
+answers an empty list."
   (let ((flip-y (target-flip-y target)))
     (if (target-clipped-p target)
         (scissor-rects (target-clip target) (target-width target) (target-height target)
@@ -1134,8 +1217,9 @@ this copies into a region the target owns."
 
 pixman's clip is a region and GL's scissor is one rectangle, so a clip that is not a
 single rectangle becomes one draw per rectangle -- which is also what a compositor
-wants, since the rectangles are damage boxes.  Inside FUNCTION the scissor test is
-on, so no draw can escape its clip."
+wants, since the rectangles are damage boxes.  Inside FUNCTION the scissor test is on,
+so no draw can escape its clip.  The scissor is left covering the whole target, because
+the next operation may be a clear, which honours it.  Returns TARGET."
   (let ((rects (clip-rects target)))
     (when rects
       (%gl-enable +gl-scissor-test+)
@@ -1145,12 +1229,17 @@ on, so no draw can escape its clip."
                (%gl-scissor x y width height)
                (funcall function)))
         (%gl-disable +gl-scissor-test+)
-        ;; Leave no scissor behind: the next draw may be a clear, which honours it.
+        ;; Leave no scissor behind: the next draw may be a clear, which honours
+        ;; it.
         (%gl-scissor 0 0 (target-width target) (target-height target))))
     target))
 
 (defun draw-quad (program positions texcoords)
-  "Draw one triangle strip from two arrays of eight floats, for PROGRAM."
+  "Draw one triangle strip from two arrays of eight floats, for PROGRAM.
+
+POSITIONS is four (x, y) pairs in clip space and TEXCOORDS four (u, v) pairs, or NIL for
+a program with no texture.  The arrays are handed to GL as client memory: ES2 allows a
+vertex attribute to read it, so no vertex buffer is involved."
   (cffi:with-foreign-object (position-array :float 8)
     (loop for index below 8
           do (setf (cffi:mem-aref position-array :float index) (aref positions index)))
@@ -1169,7 +1258,11 @@ on, so no draw can escape its clip."
       (%gl-draw-arrays +gl-triangle-strip+ 0 4))))
 
 (defun draw-solid (renderer target x y width height argb)
-  "A premultiplied solid rectangle, blended OVER what is beneath it."
+  "A premultiplied solid rectangle, blended OVER what is beneath it.
+
+X, Y, WIDTH and HEIGHT are device pixels already clamped to TARGET, and ARGB is a
+premultiplied 0xAARRGGBB colour.  The caller owns the clip; this only enables blending
+and gives it back off."
   (let ((program (renderer-solid-program renderer)))
     (%gl-use-program (program-id program))
     (multiple-value-bind (red green blue alpha) (premultiplied-components argb)
@@ -1186,7 +1279,13 @@ on, so no draw can escape its clip."
 
 (defun draw-texture (renderer target texture x y width height
                      buffer-width buffer-height transform filter opaque)
-  "Draw TEXTURE into a device rectangle through the seam's transform matrix."
+  "Draw TEXTURE into a device rectangle through the seam's transform matrix.
+
+X, Y, WIDTH and HEIGHT are the destination rectangle in device pixels, BUFFER-WIDTH and
+BUFFER-HEIGHT the texture's own pixels, and TRANSFORM the wl_output.transform the buffer
+is shown with.  FILTER is :NEAREST or anything else for the bilinear filter, and OPAQUE
+forces the sampled alpha to 1 for an XRGB8888 source.  The caller owns the clip and the
+blend mode."
   (%gl-bind-texture +gl-texture-2d+ texture)
   (%gl-tex-parameter-i +gl-texture-2d+ +gl-texture-min-filter+
                        (if (eq filter :nearest) +gl-nearest+ +gl-linear+))
@@ -1207,19 +1306,20 @@ on, so no draw can escape its clip."
 (defun upload-scratch (renderer pointer width height)
   "Upload POINTER into the renderer's scratch texture, replacing what it held.
 
-One texture reused for every *transient* source: a bitmap we built ourselves (the
+POINTER is foreign memory holding WIDTH x HEIGHT premultiplied 0xAARRGGBB pixels.  One
+texture is reused for every *transient* source: a bitmap this process built itself (the
 cursor image, a switcher thumbnail), which is drawn from these octets and then never
-again, so keeping the texture would only keep the pixels alive.  A client's shared
-memory used to come through here too, re-uploaded per draw; it has a texture of its own
-now, and a draw uploads only what the client damaged (D81)."
+again, so keeping a texture per image would only keep the pixels alive.  A client's
+shared memory does not come through here: it has a texture of its own, and a draw uploads
+only what the client damaged."
   (%gl-bind-texture +gl-texture-2d+ (renderer-scratch-texture renderer))
   (%gl-pixel-store-i +gl-unpack-alignment+ 1)
   ;; BGRA, because that is what the bytes are: a wl_shm ARGB8888 pixel is a
-  ;; little-endian 0xAARRGGBB word, so its first byte in memory is blue.  Uploading it
-  ;; as RGBA puts that blue in the red channel, and the frame that reaches the screen has
-  ;; red and blue exchanged -- which is not a colour-space nicety, it is the wrong
-  ;; picture, and it survived four slices because every fixture compared shapes,
-  ;; greys, and a white cursor (D76).
+  ;; little-endian 0xAARRGGBB word, so its first byte in memory is blue.  Uploading
+  ;; it as RGBA puts that blue in the red channel, and the frame that reaches the
+  ;; screen has red and blue exchanged -- which is not a colour-space nicety, it
+  ;; is the wrong picture, and no fixture that compares shapes, greys and a white
+  ;; cursor can see it.
   (%gl-tex-image-2d +gl-texture-2d+ 0 +gl-bgra+ width height 0
                     +gl-bgra+ +gl-unsigned-byte+ pointer))
 
@@ -1227,20 +1327,20 @@ now, and a draw uploads only what the client damaged (D81)."
 ;;; A client's shared memory: one texture, uploaded where it changed
 ;;; ---------------------------------------------------------------------------
 ;;
-;; The scratch texture is the wrong shape for a client's window.  The same buffer is
-;; drawn many times -- every full repaint, every repair after a missed frame, every
-;; frame of a drag where the *other* windows did not change -- and the bytes that
-;; changed between two draws are usually a fraction of the buffer.  So a wl_shm buffer
-;; gets a texture of its own that outlives the draw, and the draw uploads the damage
-;; the client named and nothing else (D81).
+;; The scratch texture is the wrong shape for a client's window.  The same buffer
+;; is drawn many times -- every full repaint, every repair after a missed frame,
+;; every frame of a drag where the *other* windows did not change -- and the bytes
+;; that changed between two draws are usually a fraction of the buffer.  So a
+;; wl_shm buffer gets a texture of its own that outlives the draw, and the draw
+;; uploads the damage the client named and nothing else.
 ;;
 ;; Two facts make this safe rather than hopeful.  The damage is recorded by the
-;; compositor at commit time, in *buffer* pixels, through the same transform table the
-;; draw uses (NOTE-BUFFER-DAMAGE in cf.scene), and the uploader below reads the
-;; client's mapping only through a rectangle it was given.  The region is unioned until
-;; every context has caught up with it, so a copy that is behind -- one frame or ten --
-;; is handed everything it missed; an upload it did not need costs a copy, and an upload
-;; it skipped is a stale pixel on screen.
+;; compositor at commit time, in *buffer* pixels, through the same transform table
+;; the draw uses (NOTE-BUFFER-DAMAGE in cf.scene), and the uploader below reads
+;; the client's mapping only through a rectangle it was given.  The region is
+;; unioned until every context has caught up with it, so a copy that is behind --
+;; one frame or ten -- is handed everything it missed; an upload it did not need
+;; costs a copy, and an upload it skipped is a stale pixel on screen.
 
 (defstruct (shm-texture (:constructor make-shm-texture (texture width height generation used)))
   (texture 0 :type fixnum)
@@ -1249,9 +1349,9 @@ now, and a draw uploads only what the client damaged (D81)."
   ;; The buffer's damage generation this texture has been brought up to.  Comparing
   ;; two integers is the whole test for "is this texture the picture or not".
   (generation 0 :type integer)
-  ;; The drawing pass this texture was last drawn in, which is what its age means.  A
-  ;; texture that has just been made counts as used in the pass that made it, so the
-  ;; eviction policy never has to special-case a new one (D82).
+  ;; The drawing pass this texture was last drawn in, which is what its age means.
+  ;; A texture that has just been made counts as used in the pass that made it, so
+  ;; the eviction policy never has to special-case a new one.
   (used 0 :type integer))
 
 (defun shm-texture-bytes (cache)
@@ -1262,27 +1362,28 @@ now, and a draw uploads only what the client damaged (D81)."
 ;;; What the cache may keep, and how it decides what to give back
 ;;; ---------------------------------------------------------------------------
 ;;
-;; A cache with no bound is a leak that a client can drive: one texture per buffer the
-;; client has *ever* drawn from, held until the buffer dies, and a client that makes a
-;; buffer per frame (a pool of a hundred, a resize that allocates a new pool each time,
-;; a video player rotating a handful of large buffers) never has to destroy any of them.
-;; D81's cache is only worth keeping if it is also given back (D82).
+;; A cache with no bound is a leak that a client can drive: one texture per buffer
+;; the client has *ever* drawn from, held until the buffer dies, and a client that
+;; makes a buffer per frame (a pool of a hundred, a resize that allocates a new
+;; pool each time, a video player rotating a handful of large buffers) never has
+;; to destroy any of them.  A cache is only worth keeping if it is also given back.
 ;;
-;; The policy is the smallest one that can be stated honestly.  Age is the pass a cache
-;; was last drawn in; the oldest goes first; and what was drawn in this pass or the one
-;; before it is never a candidate.  The last part is not a frill: a frame draws what is
-;; on screen, so evicting a visible buffer would charge every frame a whole-buffer
-;; upload forever -- the exact cost the cache exists to avoid -- and a bound that makes
-;; the compositor slower than no cache is not a bound worth having.  The consequence is
-;; stated rather than hidden: the budget bounds what is kept for buffers *not* being
-;; drawn, and a frame whose visible set is larger than the budget holds more than it.
+;; The policy is the smallest one that can be stated honestly.  Age is the pass a
+;; cache was last drawn in; the oldest goes first; and what was drawn in this pass
+;; or the one before it is never a candidate.  The last part is not a frill: a
+;; frame draws what is on screen, so evicting a visible buffer would charge every
+;; frame a whole-buffer upload forever -- the exact cost the cache exists to avoid
+;; -- and a bound that makes the compositor slower than no cache is not a bound
+;; worth having.  The consequence is stated rather than hidden: the budget bounds
+;; what is kept for buffers *not* being drawn, and a frame whose visible set is
+;; larger than the budget holds more than it.
 ;;
-;; What makes eviction safe is D81's own invariant, not a new one: a buffer with no
-;; texture uploads whole.  Giving a texture back puts the buffer back in exactly that
-;; state, so a client buffer that comes back after being given away is re-read once in
-;; full and then tracked by damage again.  The gate's eviction case is a client that
-;; cycles eight buffers under a three-buffer budget and compares the final frame against
-;; the reference renderer's.
+;; What makes eviction safe is the cache's own invariant, not a new one: a buffer
+;; with no texture uploads whole.  Giving a texture back puts the buffer back in
+;; exactly that state, so a client buffer that comes back after being given away
+;; is re-read once in full and then tracked by damage again.  The case worth
+;; testing is a client that cycles eight buffers under a three-buffer budget and
+;; compares the final frame against the reference renderer's.
 
 (defparameter *shm-cache-hot-passes* 2
   "How many passes keep a cache even when the budget says it could go.
@@ -1309,8 +1410,9 @@ bound goes wrong, and it is the part a golden frame cannot see."
         (values nil total)
         (let ((victims '())
               (candidates
-                ;; Everything but the pass that is starting and the ones just before
-                ;; it: those are the buffers a frame is likely to draw again.
+                ;; Everything but the pass that is starting and the ones just
+                ;; before it: those are the buffers a frame is likely to draw
+                ;; again.
                 (sort (remove-if (lambda (entry)
                                    (>= (shm-texture-used (cdr entry))
                                        (- pass (1- hot))))
@@ -1325,9 +1427,9 @@ bound goes wrong, and it is the part a golden frame cannot see."
 (defun evict-shm-caches (renderer)
   "Give back the textures RENDERER does not need, until it is inside its budget.
 
-Returns how many were given back.  RELEASE-BUFFER-TEXTURE takes the entry off both
-lists and frees the texture, which is the same call a destroyed buffer gets (D81), so
-there is one way for a texture to die and not two."
+Returns how many were given back.  RELEASE-BUFFER-TEXTURE takes the entry off both lists
+and frees the texture, which is the same call a destroyed buffer gets, so there is one way
+for a texture to die and not two."
   (multiple-value-bind (victims total)
       (shm-cache-victims (renderer-shm-caches renderer)
                          (gles2-renderer-shm-cache-budget renderer)
@@ -1341,8 +1443,8 @@ there is one way for a texture to die and not two."
 (defmethod renderer-begin-pass ((renderer gles2-renderer))
   "Age every cache by one pass, then give back what the budget no longer allows.
 
-Called by the scene at the start of every pass of drawing, so nothing the pass is
-about to draw can be evicted: it will be marked as used in this pass (D82)."
+Called by the scene at the start of every pass of drawing, so nothing the pass is about
+to draw can be evicted: it will be marked as used in this pass."
   (incf (gles2-renderer-shm-cache-pass renderer))
   (evict-shm-caches renderer))
 
@@ -1360,17 +1462,21 @@ eviction no frame could show."
   (length (renderer-shm-caches renderer)))
 
 (defun allocate-shm-texture (width height &optional (used 0))
-  "An empty BGRA texture of WIDTH x HEIGHT, with no pixels in it yet, used in pass USED."
+  "An empty BGRA texture of WIDTH x HEIGHT, with no pixels in it yet, used in pass USED.
+
+USED defaults to 0, which is older than any pass, so an unmarked texture is the first to
+be given back.  The texture is clamped and nearest-filtered: a client's buffer is drawn
+at 1:1 unless the destination rectangle says otherwise."
   (cffi:with-foreign-object (ids :unsigned-int 1)
     (%gl-gen-textures 1 ids)
     (let ((texture (cffi:mem-aref ids :unsigned-int 0)))
-      ;; Drain anything a previous call left behind: the check below has to be about
-      ;; this allocation, and GL's error flag is a latch.
+      ;; Drain anything a previous call left behind: the check below has to be
+      ;; about this allocation, and GL's error flag is a latch.
       (loop while (plusp (%gl-get-error)))
       (%gl-bind-texture +gl-texture-2d+ texture)
-      ;; GLES2 takes no row length, so the rows of the image have to be adjacent in
-      ;; memory; where they are not, the uploader below hands over one row at a time.
-      ;; Alignment 1 keeps a narrow row's byte count from mattering.
+      ;; GLES2 takes no row length, so the rows of the image have to be adjacent
+      ;; in memory; where they are not, the uploader below hands over one row at a
+      ;; time.  Alignment 1 keeps a narrow row's byte count from mattering.
       (%gl-pixel-store-i +gl-unpack-alignment+ 1)
       (%gl-tex-image-2d +gl-texture-2d+ 0 +gl-bgra+ width height 0
                         +gl-bgra+ +gl-unsigned-byte+ (cffi:null-pointer))
@@ -1388,13 +1494,13 @@ eviction no frame could show."
 (defun upload-shm-rows (renderer buffer cache x y width height)
   "Copy one rectangle of BUFFER's pixels into CACHE's texture.
 
-A row of a client's buffer is contiguous for WIDTH pixels starting at (X, Y), and the
-next row is STRIDE bytes away.  Where a whole width of the buffer is being copied out
-of a buffer whose stride is exactly its width, the rows are adjacent and the driver can
-have them in one call; otherwise the rectangle goes a row at a time.  That is not a
-slow path with a fast path bolted on -- it is the upload GLES2 offers without
-GL_UNPACK_ROW_LENGTH, and it is also the one that draws a buffer whose stride is
-padded correctly."
+X, Y, WIDTH and HEIGHT are in buffer pixels.  A row of a client's buffer is contiguous
+for WIDTH pixels starting at (X, Y), and the next row is STRIDE bytes away.  Where a whole
+width of the buffer is being copied out of a buffer whose stride is exactly its width,
+the rows are adjacent and the driver can have them in one call; otherwise the rectangle
+goes a row at a time.  That is not a slow path with a fast path bolted on -- it is the
+upload GLES2 offers without GL_UNPACK_ROW_LENGTH, and it is also the one that draws a
+buffer whose stride is padded correctly."
   (let* ((pointer (wayland.server:shm-buffer-pointer buffer))
          (stride (wayland.server:shm-buffer-stride buffer))
          (tight-p (= stride (* 4 (shm-texture-width cache)))))
@@ -1417,7 +1523,7 @@ padded correctly."
 
 The region lives on the buffer, not on the cache, because that is where the damage was
 recorded; it can only be cleared once no renderer is still behind, or a second renderer
-would find nothing to upload and draw the pixels from before (D81)."
+would find nothing to upload and draw the pixels from before."
   (setf (shm-texture-generation cache)
         (wayland.server:shm-buffer-damage-generation buffer))
   (let ((generation (shm-texture-generation cache)))
@@ -1430,12 +1536,16 @@ would find nothing to upload and draw the pixels from before (D81)."
   cache)
 
 (defun ensure-shm-texture (renderer buffer)
-  "RENDERER's texture for BUFFER, brought up to date with what the client damaged."
+  "RENDERER's texture for BUFFER, brought up to date with what the client damaged.
+
+The value is the GL texture id.  The buffer's damage generation decides what is uploaded:
+nothing when it matches the texture, the damaged rectangles when it does not, and the whole
+buffer when there is no texture yet."
   (let ((generation (wayland.server:shm-buffer-damage-generation buffer))
         (pass (gles2-renderer-shm-cache-pass renderer))
         (entry (assoc renderer (wayland.server:shm-buffer-caches buffer))))
     ;; Whatever happens next, this pass has used the cache: that is what keeps a
-    ;; visible buffer out of the eviction policy's reach (D82).
+    ;; visible buffer out of the eviction policy's reach.
     (when entry
       (setf (shm-texture-used (cdr entry)) pass))
     (cond
@@ -1469,24 +1579,28 @@ would find nothing to upload and draw the pixels from before (D81)."
 ;;; A client's dma-buf: imported once, drawn many times
 ;;; ---------------------------------------------------------------------------
 ;;
-;; This is the other way a client hands us pixels (D72).  The import is an EGLImage
+;; This is the other way a client hands over pixels.  The import is an EGLImage
 ;; over the client's plane plus a texture bound to it; both cost the driver a page
-;; table, not a copy, and both are created the moment the buffer is created so that
-;; "can we draw this" is answered by the request that made it rather than halfway
-;; through a frame.  A failed import is then a `failed' event, which is a thing the
-;; protocol has a name for.
+;; table, not a copy, and both are created the moment the buffer is created so
+;; that "can this be drawn" is answered by the request that made it rather than
+;; halfway through a frame.  A failed import is then a `failed' event, which is a
+;; thing the protocol has a name for.
 ;;
-;; The texture is *not* the scratch texture: the scratch texture is re-uploaded per
-;; draw from shared memory, while this one points at memory the client owns and keeps
-;; re-filling, and re-creating it per frame would throw away the whole point of the
-;; dma-buf path.
+;; The texture is *not* the scratch texture: the scratch texture is re-filled per
+;; draw from shared memory, while this one points at memory the client owns and
+;; keeps re-filling, and re-creating it per frame would throw away the whole point
+;; of the dma-buf path.
 
 (defstruct (gles2-dmabuf-import (:constructor make-gles2-dmabuf-import (image texture)))
   (image (cffi:null-pointer) :type cffi:foreign-pointer)
   (texture 0 :type fixnum))
 
 (defun release-gles2-import (renderer import)
-  "Delete IMPORT's texture and EGLImage, if this context can still be asked to."
+  "Delete IMPORT's texture and EGLImage, if this context can still be asked to.
+
+A renderer whose context has already been destroyed has no GL or EGL left to call, so
+the objects are forgotten without a call; the slots are cleared either way, which makes a
+second release a no-op."
   (when (not (cffi:null-pointer-p (gles2-renderer-context renderer)))
     (when (plusp (gles2-dmabuf-import-texture import))
       (cffi:with-foreign-object (ids :unsigned-int 1)
@@ -1505,15 +1619,20 @@ would find nothing to upload and draw the pixels from before (D81)."
 (defmethod dmabuf-buffer-import ((renderer gles2-renderer) (buffer dmabuf-buffer))
   "Import BUFFER into RENDERER's context, once; answer the cached import afterwards.
 
+The value is a GLES2-DMABUF-IMPORT, and importing an already imported buffer costs an
+association list lookup.  Every plane the client described is passed to
+MAKE-EGL-IMAGE, and a DRM_FORMAT_MOD_INVALID modifier becomes NIL, which asks the driver
+to derive the layout.
+
 Signals GLES2-ERROR when the driver refuses: the caller (cf.dmabuf) turns that into
-linux-dmabuf's own `failed' answer rather than a crash, because a client that asks for
-a modifier this driver cannot import has not done anything wrong."
+linux-dmabuf's own `failed' answer rather than a crash, because a client that asks for a
+modifier this driver cannot import has not done anything wrong."
   (or (cdr (assoc renderer (dmabuf-buffer-imports buffer)))
       (let* ((modifier (dmabuf-buffer-modifier buffer))
              ;; Every plane the client described, in order.  A compressed buffer's
              ;; metadata plane is not optional: with plane 0 alone the import is
-             ;; EGL_BAD_MATCH on this driver, and with both planes and the modifier it
-             ;; succeeds (measured, D78).
+             ;; EGL_BAD_MATCH on this driver, and with both planes and the
+             ;; modifier it succeeds.
              (image (make-egl-image renderer
                                     (mapcar (lambda (plane)
                                               (list (dmabuf-plane-fd plane)
@@ -1567,10 +1686,14 @@ a modifier this driver cannot import has not done anything wrong."
                              &key (x 0) (y 0) width height (transform 0) (filter :nearest))
   "Draw a client's linux-dmabuf buffer, through the texture its import made.
 
-The channel order is the EGL import's job, not ours: EGL_EXT_image_dma_buf_import
+X and Y default to 0, WIDTH and HEIGHT to the buffer's own pixel size, TRANSFORM to 0
+(the untransformed case) and FILTER to :NEAREST; they mean what they mean for a wl_shm
+buffer.  A buffer that cannot be drawn is skipped and the value is still T.
+
+The channel order is the EGL import's job, not this file's: EGL_EXT_image_dma_buf_import
 defines the texture's RGBA components from the DRM fourcc, so a BGRA-ordered buffer
 samples as the same colour as an RGBA-ordered one.  That is the one place this path
-differs from the wl_shm upload, where the byte order is ours to get wrong (D76)."
+differs from the wl_shm upload, where the byte order is this file's to get wrong."
   (let ((import (and (buffer-drawable-p buffer)
                      (dmabuf-buffer-import (target-renderer target) buffer))))
     (when import
@@ -1599,17 +1722,21 @@ differs from the wl_shm upload, where the byte order is ours to get wrong (D76).
 (defmethod copy-target-region ((source gles2-target) (target gles2-target) region)
   "Copy REGION of SOURCE into TARGET by drawing SOURCE's texture at 1:1.
 
+REGION is in device pixels and the targets must be the same size.  The value is T when
+the copy happened and NIL when the two targets disagree about which row is the frame's
+top, which is the one case where a texture-row-to-texture-row blit would invert the
+frame.
+
 GLES2 has no glBlitFramebuffer (that arrived in GLES3), but a copy needs no new
 machinery: the renderer already draws a texture into a rectangle through the seam's
-transform, and with the two targets the same size an identity transform makes that
-draw exactly a copy.  The target's clip does the restricting, so a debt with seven
-rectangles is seven draws -- the same shape as every other draw in this file.
+transform, and with the two targets the same size an identity transform makes that draw
+exactly a copy.  The target's clip does the restricting, so a debt with seven rectangles
+is seven draws -- the same shape as every other draw in this file.
 
-The flip check is not defensive padding: a dma-buf target is read by the CRTC with
-its first row on top, an owned target is read back with its last row first (D71), so
-a pair that disagreed would copy the frame upside down.  Both scanout targets are
-imports and always agree; the check keeps a future mixed pair from being wrong in
-silence."
+The flip check is not defensive padding: a dma-buf target is read by the CRTC with its
+first row on top, and an owned target is read back with its last row first, so a pair that
+disagreed would copy the frame upside down.  Both scanout targets are imports and always
+agree; the check keeps a future mixed pair from being wrong in silence."
   (unless (eq (target-flip-y source) (target-flip-y target))
     (return-from copy-target-region nil))
   (let ((previous-clip (when (target-clipped-p target)
@@ -1626,13 +1753,14 @@ silence."
            (call-with-clip
             target
             (lambda ()
-              ;; Deliberately NOT DRAW-TEXTURE: that draws a *buffer*, whose first row
-              ;; in memory is the frame's top, and a target's first row is not (an
-              ;; owned target's row 0 is the frame's bottom, an imported one's is its
-              ;; top -- TARGET-FLIP-Y).  A copy is texture row to texture row, so the
-              ;; quad is built the other way up (:FLIP-Y NIL) and the texcoords run
-              ;; 0 to 1: destination row R then samples source row R for a pair that
-              ;; agrees about which row is first, which is the check above.
+              ;; Deliberately NOT DRAW-TEXTURE: that draws a *buffer*, whose first
+              ;; row in memory is the frame's top, and a target's first row is not
+              ;; (an owned target's row 0 is the frame's bottom, an imported one's
+              ;; is its top -- TARGET-FLIP-Y).  A copy is texture row to texture
+              ;; row, so the quad is built the other way up (:FLIP-Y NIL) and the
+              ;; texcoords run 0 to 1: destination row R then samples source row R
+              ;; for a pair that agrees about which row is first, which is the
+              ;; check above.
               (let ((program (renderer-texture-program (target-renderer target))))
                 (%gl-bind-texture +gl-texture-2d+ (target-texture source))
                 (%gl-tex-parameter-i +gl-texture-2d+ +gl-texture-min-filter+ +gl-nearest+)
@@ -1662,8 +1790,9 @@ silence."
 (defmethod fill-target ((target gles2-target) argb)
   "Fill the target through its clip, with a premultiplied colour.
 
-A clear, not a quad: glClear honours the scissor rectangle, so the clipped case is
-the same call and the undamaged pixels are not written at all."
+ARGB is a premultiplied 0xAARRGGBB word.  A clear, not a quad: glClear honours the
+scissor rectangle, so the clipped case is the same call and the undamaged pixels are not
+written at all.  Returns TARGET."
   (bind-target target)
   (multiple-value-bind (red green blue alpha) (premultiplied-components argb)
     (call-with-clip
@@ -1676,9 +1805,12 @@ the same call and the undamaged pixels are not written at all."
 (defmethod fill-rect ((target gles2-target) x y width height argb)
   "Fill a device rectangle, clamped to the target exactly as the pixman renderer clamps.
 
+X, Y, WIDTH and HEIGHT are device pixels, out of range or partly so, and ARGB is a
+premultiplied 0xAARRGGBB colour.  Returns TARGET.
+
 Clamping is not redundant: a rectangle entirely outside must draw nothing, and on a
-scanout buffer the pixels past the edge are unmapped memory.  GL would clip it here,
-but the contract is the seam's and two renderers must answer it the same way."
+scanout buffer the pixels past the edge are unmapped memory.  GL would clip it here, but
+the contract is the seam's and two renderers must answer it the same way."
   (let ((x1 (max 0 x))
         (y1 (max 0 y))
         (x2 (min (target-width target) (+ x width)))
@@ -1695,10 +1827,13 @@ but the contract is the seam's and two renderers must answer it the same way."
                              &key (x 0) (y 0) width height (transform 0) (filter :nearest))
   "Draw a client's wl_shm buffer from its own texture, in the rectangle the scene asks for.
 
+X and Y default to 0, WIDTH and HEIGHT to the buffer's own pixel size, TRANSFORM to 0 (the
+untransformed case) and FILTER to :NEAREST.  A buffer that cannot be drawn is skipped and
+the value is still T, which is the same answer the reference renderer gives by answering
+NIL from its image.
+
 The texture is the buffer's, not the renderer's scratch: it survives the frame, and this
-draw uploads only what the client said it changed since the last one (D81).  A buffer
-that cannot be read right now is not drawn -- the reference renderer answers the same
-way, by answering NIL from its image."
+draw uploads only what the client said it changed since the last one."
   (when (buffer-drawable-p buffer)
     (bind-target target)
     (let* ((renderer (target-renderer target))
@@ -1708,9 +1843,10 @@ way, by answering NIL from its image."
            (display-height (or height buffer-height))
            (opaque (buffer-opaque-p buffer))
            (texture (ensure-shm-texture renderer buffer)))
-      ;; wl_shm ARGB8888 is premultiplied bytes B,G,R,A, which is GL's RGBA; XRGB8888
-      ;; has an undefined fourth byte, so the shader forces its alpha to 1 (the shader
-      ;; does it because GLES2 cannot upload a 3-byte pixel from a 4-byte stride).
+      ;; wl_shm ARGB8888 is premultiplied bytes B,G,R,A, which is GL's RGBA;
+      ;; XRGB8888 has an undefined fourth byte, so the shader forces its alpha to
+      ;; 1 (the shader does it because GLES2 cannot upload a 3-byte pixel from a
+      ;; 4-byte stride).
       (if opaque
           (%gl-disable +gl-blend+)
           (progn (%gl-enable +gl-blend+)
@@ -1727,7 +1863,10 @@ way, by answering NIL from its image."
 
 (defmethod release-buffer-texture ((renderer gles2-renderer)
                                    (buffer wayland.server:shm-buffer))
-  "Free RENDERER's texture for BUFFER and forget it on both sides of the list."
+  "Free RENDERER's texture for BUFFER and forget it on both sides of the list.
+
+The value is T when there was a texture to free and NIL when BUFFER had none for this
+context."
   (let ((entry (assoc renderer (wayland.server:shm-buffer-caches buffer))))
     (when entry
       (let ((cache (cdr entry)))
@@ -1743,7 +1882,12 @@ way, by answering NIL from its image."
 
 (defmethod composite-bitmap ((target gles2-target) octets width height
                              &key (x 0) (y 0) dest-width dest-height)
-  "Draw premultiplied ARGB8888 OCTETS over the target, scaled when asked."
+  "Draw premultiplied ARGB8888 OCTETS over the target, scaled when asked.
+
+OCTETS is an (UNSIGNED-BYTE 8) vector of WIDTH x HEIGHT pixels, each a little-endian
+0xAARRGGBB word; X and Y default to 0, and DEST-WIDTH and DEST-HEIGHT default to WIDTH and
+HEIGHT, so the bitmap is drawn at 1:1 unless a size is given.  The pixels go through the
+scratch texture, which is right because a bitmap is drawn once.  Returns T."
   (when (and (plusp width) (plusp height))
     (bind-target target)
     (let* ((renderer (target-renderer target))
@@ -1775,8 +1919,8 @@ way, by answering NIL from its image."
 (defun load-egl ()
   "Load libEGL and libGLESv2, or signal GLES2-ERROR saying the machine has none.
 
-Loaded on demand rather than at load time: a machine with no GPU must be able to run
-the reference renderer, and a compositor that cannot start without a GPU is not the
+Loaded on demand rather than at load time: a machine with no GPU must be able to run the
+reference renderer, and a compositor that cannot start without a GPU is not the
 compositor this project is building."
   (handler-case
       (progn (cffi:load-foreign-library 'libegl)
@@ -1786,7 +1930,10 @@ compositor this project is building."
              :detail (format nil "EGL/GLES could not be loaded: ~A" condition)))))
 
 (defun split-extensions (string)
-  "STRING as a list of extension names; NIL for NIL or an empty string."
+  "STRING as a list of extension names; NIL for NIL or an empty string.
+
+GL and EGL report their extensions as one space-separated string, and every caller wants
+the names."
   (let ((extensions '())
         (start 0))
     (when (or (null string) (zerop (length string)))
@@ -1799,19 +1946,22 @@ compositor this project is building."
             do (return (nreverse extensions)))))
 
 (defun gl-string (name)
-  "A GL string for NAME (GL_VERSION, GL_RENDERER), or an empty string."
+  "A GL string for NAME (GL_VERSION, GL_RENDERER), or an empty string.
+
+An empty string rather than NIL keeps a renderer slot a string whatever the driver
+answers, so a log line or a PRINT-OBJECT never has to test it."
   (let ((pointer (%gl-get-string name)))
     (if (cffi:null-pointer-p pointer)
         ""
         (cffi:foreign-string-to-lisp pointer))))
 
 (defun gl-bgra-available-p ()
-  "True when this context can upload bytes in the order a client already has them.
+  "A true value when this context can upload bytes in the order a client already has them.
 
 GL_BGRA is core in GLES3 and an extension in GLES2, and every driver that can run this
 renderer has one or the other.  A driver with neither would draw every client's frame
 with red and blue exchanged, so it is asked once, here, and refused rather than silently
-mis-drawn (D76)."
+mis-drawn."
   (or (not (null (search "GL_EXT_texture_format_BGRA8888"
                          (gl-string +gl-extensions+) :test #'char-equal)))
       (let ((version (gl-string +gl-version+)))
@@ -1819,15 +1969,18 @@ mis-drawn (D76)."
              (string= "OpenGL ES 3" version :end1 11 :end2 11)))))
 
 (defun make-gles2-renderer (&key (client-version 2) (shm-cache-budget *shm-cache-budget*))
-  "Open the GPU, make a GLES2 (or CLIENT-VERSION) context current, and compile the
-two programs a frame draws with.
+  "Open the GPU, make a GLES2 (or CLIENT-VERSION) context current, and compile the two
+programs a frame draws with.
 
-SHM-CACHE-BUDGET is how many bytes of client textures the context may keep; a gate
-that wants to see the bound enforced sets it small rather than allocating hundreds of
-buffers to reach 64 MiB (D82).
+CLIENT-VERSION is the EGL_CONTEXT_CLIENT_VERSION the context is asked for, 2 by default
+and 3 for a driver whose BGRA support is core.  SHM-CACHE-BUDGET is how many bytes of
+client textures the context may keep; a test that wants to see the bound enforced sets it
+small rather than allocating hundreds of buffers to reach 64 MiB.
 
-Signals GLES2-ERROR when the machine has no usable EGL, and says which step failed: a
-machine without libEGL is a fact about the machine, not a compositor bug."
+The value is a GLES2-RENDERER, left as the current context.  Signals GLES2-ERROR when the
+machine has no usable EGL, or when a step of the open fails, naming the step: a machine
+without libEGL is a fact about the machine, not a compositor bug, and a driver that cannot
+take a client's byte order is refused here rather than drawing wrong colours later."
   (load-egl)
   (let ((display (cffi:null-pointer))
         (context (cffi:null-pointer))
@@ -1906,18 +2059,21 @@ machine without libEGL is a fact about the machine, not a compositor bug."
 (defun close-gles2-renderer (renderer)
   "Release the programs, the scratch texture, the client copies, the context and the display.
 
-A second call is a no-op, which is the promise a compositor restart needs."
+RENDERER's client imports and client shared-memory textures are freed here as well,
+because they outlive the draw and would otherwise outlive the context.  The value is NIL,
+and a second call is a no-op, which is the promise a compositor restart needs."
   (let ((display (gles2-renderer-display renderer))
         (context (gles2-renderer-context renderer)))
     (unless (cffi:null-pointer-p display)
-      ;; A client's imports are ours to free: a compositor that exits with live
-      ;; buffers should not leave the driver's page tables to the process teardown,
-      ;; and every entry knows which buffer's alist to clean too (D72).
+      ;; A client's imports are this renderer's to free: a compositor that exits
+      ;; with live buffers should not leave the driver's page tables to the
+      ;; process teardown, and every entry knows which buffer's alist to clean
+      ;; too.
       (dolist (entry (copy-list (renderer-imports renderer)))
         (release-dmabuf-buffer-import renderer (car entry)))
       (setf (renderer-imports renderer) nil)
-      ;; A client's shared-memory textures outlive the draw, so they would outlive the
-      ;; context too: every one of them is ours to free here (D81).
+      ;; A client's shared-memory textures outlive the draw, so they would outlive
+      ;; the context too: every one of them is freed here.
       (dolist (entry (copy-list (renderer-shm-caches renderer)))
         (release-buffer-texture renderer (car entry)))
       (setf (renderer-shm-caches renderer) nil)
@@ -1946,30 +2102,35 @@ A second call is a no-op, which is the promise a compositor restart needs."
 ;;; ---------------------------------------------------------------------------
 
 (defun gles2-renderer-dmabuf-import-p (renderer)
-  "True when the driver imports dma-bufs at all (EGL_EXT_image_dma_buf_import)."
+  "A true value when RENDERER's driver imports dma-bufs at all
+(EGL_EXT_image_dma_buf_import)."
   (member "EGL_EXT_image_dma_buf_import"
           (gles2-renderer-egl-extensions renderer) :test #'string=))
 
 (defun gles2-renderer-dmabuf-import-modifiers-p (renderer)
-  "True when the driver can import a specific modifier, not only the linear case."
+  "A true value when RENDERER's driver can import a specific modifier, not only the linear
+case (EGL_EXT_image_dma_buf_import_modifiers)."
   (member "EGL_EXT_image_dma_buf_import_modifiers"
           (gles2-renderer-egl-extensions renderer) :test #'string=))
 
 (defmethod renderer-dmabuf-p ((renderer gles2-renderer))
   "A GPU renderer serves a dma-buf client when it can import and has a format to offer.
 
-CHECK-GLES2-RENDERER is the same three questions phase 5 asks of the context, asked
-here so that the protocol half cannot promise an import the renderer cannot do (D72)."
+CHECK-GLES2-RENDERER holds the three questions, asked here so that the protocol half
+cannot promise an import the renderer cannot do."
   (check-gles2-renderer renderer))
 
 (defmethod renderer-dmabuf-formats ((renderer gles2-renderer))
-  "The driver's own answer, cached at open time by QUERY-DMABUF-FORMATS."
+  "The driver's own answer, cached at open time by QUERY-DMABUF-FORMATS.
+
+Each entry is (FOURCC . MODIFIERS), so a protocol layer can offer both the format and the
+modifiers the driver actually imports."
   (gles2-renderer-dmabuf-formats renderer))
 
 (defun check-gles2-renderer (renderer)
   "True when RENDERER is what a GPU renderer has to be to be useful.
 
-Three things, and each one is a dependency of phase 5 rather than of this slice: a
+Three things, each of them a dependency of the dma-buf path rather than of this file: a
 context, a dma-buf import path, and at least one format to import.  A renderer that
 answers no is still a valid renderer -- it just cannot serve a dma-buf client."
   (and (not (cffi:null-pointer-p (gles2-renderer-context renderer)))

@@ -1,29 +1,23 @@
 ;;;; SPDX-FileCopyrightText: 2026 Edgar Denny
 ;;;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;;;
-;;;; The card a seat hands out: a DRM output that lives through a VT switch (4d-3).
+;;;; A DRM output on a card the seat opens, which lives through a VT switch: the output
+;;;; object, enable and disable, hotplug, resume, direct scanout, the cursor plane, and
+;;;; one log line per frame.
 ;;;;
-;;;; The first three slices of phase 4 each proved one half of the same sentence: the
-;;;; card can be taken from a free machine (D54), it can be taken back and given back
-;;;; (D55), and a session can be told when it is allowed to (D56).  None of them
-;;;; joined them, because the join is only interesting on a machine where somebody
-;;;; else owns the screen -- and that is what this module is.
+;;;; On a VT the compositor never opens /dev/dri/cardN itself.  While a seat owns the
+;;;; session the descriptor libseat handed out is the only handle that outlives a VT
+;;;; switch, and a second opener is not the process that keeps DRM master.  So the
+;;;; descriptor is opened through the seat and closed through the seat: the seat closes
+;;;; what the seat opened, and a second close(2) on a number the kernel has since
+;;;; reused would close somebody else's file.
 ;;;;
-;;;; The shape of the join is forced by the seat's contract:
-;;;;
-;;;;   * the compositor may not open /dev/dri/cardN, because while a seat owns the
-;;;;     session the descriptor is the only handle that outlives a VT switch, and the
-;;;;     second opener is not the one that keeps master (D56 §4, D55's EACCES);
-;;;;   * the descriptor is therefore opened through the seat, and closed through the
-;;;;     seat: the seat closes what the seat opened, and a second close(2) on a
-;;;;     number that has since been reused is somebody else's descriptor (this
-;;;;     module's one rule that is not obvious);
-;;;;   * enabling and disabling are callbacks, not calls, so the output registers
-;;;;     itself with the session and survives every switch without the compositor
-;;;;     touching it.
-;;;;
-;;;; What it does not do: no reactor source and no frame loop.  A compositor asks for
-;;;; a target, draws, presents, and the seat does the rest.
+;;;; Enabling and disabling are callbacks rather than calls, so VT-OUTPUT registers
+;;;; itself with the session and comes back from every switch without the compositor
+;;;; touching it.  What was programmed -- connector, CRTC and mode -- is remembered
+;;;; across a switch, so a re-enable puts back the same screen instead of whatever the
+;;;; card prefers now.  The module owns no reactor source and no frame loop: a
+;;;; compositor asks for a target, draws, and presents.
 
 (in-package #:cf.backend.vt)
 
@@ -35,17 +29,17 @@
   ((session :initarg :session :reader vt-output-session)
    (path :initarg :path :reader vt-output-path)
    ;; What was programmed, remembered across a switch so a re-enable puts back the
-   ;; same screen rather than whatever the card happens to prefer now (D55).
+   ;; same screen rather than whatever the card happens to prefer now.
    (connector-name :initarg :connector :initform nil :accessor vt-output-connector-name)
    (crtc-id :initarg :crtc-id :initform nil :accessor vt-output-crtc-id)
    (mode :initarg :mode :initform nil :accessor vt-output-mode)
-   ;; Whether the connector was named by a person or chosen by the card, because the
-   ;; two deserve different answers when a cable moves: a named connector is waited
-   ;; for, an automatic one follows whatever is connected now (D62).
+   ;; Whether a person named the connector or the card chose one.  The two deserve
+   ;; different answers when a cable moves: a named connector is waited for, an
+   ;; automatic one follows whatever is connected now.
    (connector-explicit-p :initarg :connector-explicit-p :initform nil
                          :reader vt-output-connector-explicit-p)
    ;; What the card said about that connector when the screen was last programmed, so
-   ;; a poll can tell whether the cable moved without keeping a whole inventory (D62).
+   ;; a poll can tell whether the cable moved without keeping a whole inventory.
    (connector-key :initform nil :accessor vt-output-connector-key)
    (buffer-count :initarg :buffer-count :initform 2 :reader vt-output-buffer-count)
    ;; What is held while the seat is enabled.
@@ -56,7 +50,7 @@
    ;; output is disabled: a target borrows a buffer's mapping, so making one per
    ;; frame would be a pixman image per frame for nothing.
    (targets :initform (make-hash-table :test #'eq) :reader vt-output-targets)
-   ;; What the frames are drawn with (D71): the reference renderer when NIL, or a GPU
+   ;; What the frames are drawn with: the reference renderer when NIL, or a GPU
    ;; renderer, whose targets are the same scanout buffers imported through dma-buf.
    (renderer :initarg :renderer :initform nil :reader vt-output-renderer)
    ;; Monotonic seconds of the first logged frame: the log is read next to a person
@@ -67,10 +61,10 @@
    ;; nothing still happened, and a buffer drawn in it is up to date even though
    ;; nothing changed.  BUFFER-FRAMES is the frame each buffer's pixels were last
    ;; brought up to date with, so "is this frame newer than that buffer?" is a
-   ;; comparison.  BUFFER-REPAINTS is what each buffer owes: the union of the changes
-   ;; of every frame after that one, accumulated frame by frame rather than derived
-   ;; from a shared two-frame history, so a frame that changed nothing adds nothing
-   ;; and an old frame is never forgotten (D61, D133).
+   ;; comparison.  BUFFER-REPAINTS holds one VT-BUFFER-DEBT per buffer: the union of
+   ;; the changes of every frame after that one, accumulated frame by frame rather
+   ;; than derived from a shared two-frame history, so a frame that changed nothing
+   ;; adds nothing and an old frame is never forgotten.
    (sequence :initform 0 :accessor vt-output-frame-sequence)
    (current-frame :initform nil :accessor vt-output-current-frame)
    (buffer-frames :initform (make-hash-table :test #'eq)
@@ -84,36 +78,37 @@
    (disable-hook :initform nil :accessor vt-output-disable-hook)
    (enables :initform 0 :accessor vt-output-enable-count)
    (disables :initform 0 :accessor vt-output-disable-count)
-   ;; Evidence for the same reason the two above are: how many times a cable changing
-   ;; made this output act.  A poll that finds nothing does not count (D62).
+   ;; How many times a cable changing made this output act.  A poll that finds nothing
+   ;; does not count.
    (hotplugs :initform 0 :accessor vt-output-hotplug-count)
    ;; Cursor-plane commits the kernel refused.  A counter rather than a log line
    ;; because the symptom is a pointer drawn into the frame instead of by the plane
    ;; (`cursor=frame' in the frame log), and the question a hardware run asks is
-   ;; whether that was one transient refusal or every motion (D83).
+   ;; whether that was one transient refusal or every motion.
    (cursor-errors :initform 0 :accessor vt-output-cursor-errors)
    ;; Whether the reason a pointer stays with the frame -- rather than being shown by
-   ;; the plane -- has been explained already.  A pointer the plane cannot be given is
-   ;; a decision rather than a refusal, but a decision nobody can read is the state
-   ;; D102 called a counter nobody reads (D112, D127).
+   ;; the plane -- has been logged already.  A pointer the plane cannot be given is a
+   ;; decision rather than a refusal, and a decision nobody can read is a pointer
+   ;; nobody can explain.
    (cursor-explained-p :initform nil :accessor vt-output-cursor-explained-p)
    ;; The octet vector a pointer is scaled into when its image is not the size it
-   ;; appears at.  Kept and grown, because the pointer path runs per motion (D127).
+   ;; appears at.  Kept on the output and grown, because the pointer path runs per
+   ;; motion.
    (cursor-scratch :initform nil :accessor vt-output-cursor-scratch)
    ;; Frames that were drawn and never reached the screen because the card stopped
    ;; being ours between the draw and the flip -- a VT switch, in practice, which the
-   ;; kernel does before the seat says so (D84).  A counter rather than a log line for
-   ;; the same reason the two above are: the soak's question is whether a run lost any
+   ;; kernel does before the seat says so.  A counter rather than a log line for
+   ;; the same reason the ones above are: the soak's question is whether a run lost any
    ;; frames at all, and `sequence - flips' in the statistics line is the same signal a
    ;; page-flip stall makes.
    (lost-frames :initform 0 :accessor vt-output-lost-frames)
    ;; Disables where the seat had already closed the card's descriptor, so the
-   ;; teardown had nothing left to put back (D90).  On this hardware it should equal
-   ;; DISABLES: the seat closes the devices before the hook runs (D86).  A counter
-   ;; rather than a log line for the same reason the two above are one -- the walk's
-   ;; question is whether the EBADF path was the ordinary path or the rare one.
+   ;; teardown had nothing left to put back.  On this hardware it should equal
+   ;; DISABLES: the seat closes the devices before the disable hook runs.  A counter
+   ;; rather than a log line for the same reason the ones above are one -- the question
+   ;; is whether the closed-descriptor path was the ordinary one or the rare one.
    (seat-closed :initform 0 :accessor vt-output-seat-closed-count)
-   ;; Direct scanout (D97, D98): the client buffer the screen is showing, the
+   ;; Direct scanout: the client buffer the screen is showing, the
    ;; framebuffer id that names it to the CRTC, the import that made the id (and which
    ;; must be dropped when the buffer goes), whether the frame just presented was
    ;; direct, and how many have been.  Kept per output because the plane belongs to the
@@ -121,13 +116,13 @@
    (direct-buffer :initform nil :accessor vt-output-direct-buffer)
    (direct-framebuffer :initform nil :accessor vt-output-direct-framebuffer)
    (direct-import :initform nil :accessor vt-output-direct-import)
-   ;; Framebuffers (and their imports) that named a client's buffer and may still be what
-   ;; the plane is scanning: released only after a flip has replaced them.  Releasing one
-   ;; while it is on screen makes the kernel clear the plane, and then every later flip is
-   ;; EINVAL until a modeset -- measured on card1, four refusals and the cursor plane's too
-   ;; (D125).
+   ;; Framebuffers (and their imports) that named a client's buffer and may still be
+   ;; what the plane is scanning: released only after a flip has replaced them.
+   ;; Releasing one while it is on screen makes the kernel clear the plane, and then
+   ;; every later flip is EINVAL until a modeset -- measured on card1, where four
+   ;; refusals followed, the cursor plane's among them.
    (direct-retired :initform '() :accessor vt-output-direct-retired)
-   ;; The dma-buf cursor (D99): the client image the plane is showing, the framebuffer
+   ;; The dma-buf cursor: the client image the plane is showing, the framebuffer
    ;; that names it and the import that made the framebuffer.  Separate from the direct
    ;; scanout slots on purpose -- the pointer and the screen can be different clients'
    ;; memory at the same time, and one must not evict the other.
@@ -137,36 +132,36 @@
    (direct-p :initform nil :accessor vt-output-direct-p)
    (direct-frames :initform 0 :accessor vt-output-direct-frames)
    ;; Why the last frame could not go straight to the plane, and how many different
-   ;; reasons this run has reported (D116).  The reason a person reads is in the log;
+   ;; reasons this run has reported.  The reason a person reads is in the log;
    ;; these two are what makes it once per kind rather than per frame, and they are
    ;; readable, because a refusal nobody can count is a refusal nobody can fix.
    (direct-refusal :initform nil :accessor vt-output-direct-refusal)
    (direct-refusals :initform 0 :accessor vt-output-direct-refusals)
    ;; Why the last attempt to name a client's buffer to the plane failed, in the card's
    ;; own words, or NIL.  A buffer the plane's table accepted can still be refused when
-   ;; it is named (D119), and that has to be a composited frame, not the end of the
+   ;; it is named, and that has to be a composited frame, not the end of the
    ;; session; the presenter turns this into one logged refusal.
    (direct-import-note :initform nil :accessor vt-output-direct-import-note)
    ;; The client buffers whose *commit* the plane refused.  A *list*, newest first, and
    ;; not one slot: a client hands us two or three buffers in rotation, so remembering
    ;; only the last refusal means each frame retries the other one -- measured on card1,
    ;; where a two-buffer swapchain produced 1982 refusals and never fell back to
-   ;; compositing (D124).  A buffer the card will not scan is a property of that memory;
+   ;; compositing.  A buffer the card will not scan is a property of that memory;
    ;; a buffer the client has not shown us yet is a fresh question.
    (direct-refused :initform '() :accessor vt-output-direct-refused)
    ;; How many times a refused flip has been repaired with a modeset in this run.  A
-   ;; repair that keeps being needed is a repair that is not working, and three is enough
-   ;; to know (D122).
+   ;; repair that keeps being needed is a repair that is not working, and three is
+   ;; enough to know.
    (screen-recoveries :initform 0 :accessor vt-output-screen-recoveries)
    ;; The first frame the screen refused to take, in the card's words: logged once, so a
-   ;; frozen screen is one line a person can act on rather than two thousand (D122).
+   ;; frozen screen is one line a person can act on rather than two thousand.
    (screen-loss-note :initform nil :accessor vt-output-screen-loss-note)
    ;; The layout of the last client buffer that went to the plane (fourcc, modifier,
    ;; width, height), kept after its framebuffer is released so a refused flip can say
-   ;; what the screen was showing when it was refused (D122).
+   ;; what the screen was showing when it was refused.
    (direct-layout :initform nil :accessor vt-output-direct-layout)
    ;; The machine's two clocks as they were at the last iteration, so a gap between
-   ;; them -- the time the machine was suspended -- can be noticed at all (D63).
+   ;; them -- the time the machine was suspended -- can be noticed at all.
    (last-boottime :initform nil :accessor vt-output-last-boottime)
    (last-monotonic :initform nil :accessor vt-output-last-monotonic)
    (sleep-gap :initform 0 :accessor vt-output-sleep-gap)
@@ -183,10 +178,10 @@
    (current-required :initform nil :accessor vt-output-current-required)
    ;; The same answer as a *region* rather than a box, because the repair subtracts what
    ;; the frame is about to paint from it and that question needs rectangles: two debts
-   ;; with one box are not the same debt (D75).
+   ;; with one box are not the same debt.
    (current-required-region :initform nil :accessor vt-output-current-required-region)
    ;; The part of that debt this frame repaired by *copying* from the other scanout
-   ;; buffer instead of painting it (D74): a region, or NIL when the frame owed
+   ;; buffer instead of painting it: a region, or NIL when the frame owed
    ;; nothing it could copy.  The region belongs to this output -- it is either the
    ;; repaint region of the buffer being drawn or COPY-SCRATCH -- so the frame log can
    ;; ask it for an area without owning anything.
@@ -195,32 +190,34 @@
   (:documentation
    "One screen, on a card the seat opens, that comes back by itself.
 
-ENABLED-P is DRM-SCANOUT-SCANOUT not being NIL: there is no third state in which
-the output is half on.  The two counts are evidence -- a VT switch increments the
-disable count and then the enable count, and a compositor's log can say how many
-switches it survived (the phase-4 soak asks for an eight-hour one).
+VT-OUTPUT-ENABLED-P is VT-OUTPUT-SCANOUT not being NIL: there is no third state in
+which the output is half on.  The enable and disable counts are evidence -- a VT switch
+increments the disable count and then the enable count, so a log can say how many
+switches a session survived.
 
-The session outlives the output and not the other way round, which is why this is
-not a subclass of anything and why closing it removes its hooks."))
+The session outlives the output and not the other way round, which is why this class is
+not a subclass of anything and why CLOSE-VT-OUTPUT removes the hooks it added."))
 
 (defun vt-output-enabled-p (output)
   (and (vt-output-scanout output) t))
 
 (defun vt-output-screen-p (output)
-  "True when OUTPUT has a screen on it now.
+  "True when OUTPUT has a screen programmed on it now.
 
-The same question ENABLED-P answers, said the other way round because the hotplug
-path has a state ENABLED-P cannot name on its own: a card still held with no screen
-on it, which is a cable that was pulled (D62)."
+The question VT-OUTPUT-ENABLED-P answers, phrased for the hotplug path, where the
+alternative to a screen is a card still held with no screen on it -- a cable that was
+pulled.  The two functions return the same answer; the name says which state the caller
+has in mind."
   (and (vt-output-scanout output) t))
 
 (defun vt-output-current-connector (output inventory)
   "The connector OUTPUT should be showing on, given what INVENTORY says now.
 
-An explicitly named connector is waited for: if it is gone this is NIL, and the
-screen stays given back until it returns.  One chosen automatically follows the card
--- the remembered connector while it is still connected, and otherwise the first
-connected one, which is what OPEN-VT-OUTPUT would choose today (D62)."
+Returns a connector object, or NIL when there is none to program.  A connector named
+explicitly is waited for: while it is gone the answer is NIL and the screen stays given
+back until it returns.  One chosen automatically follows the card -- the remembered
+connector while it is still connected, and otherwise the first connected one, which is
+what OPEN-VT-OUTPUT would choose today."
   (let* ((name (vt-output-connector-name output))
          (remembered (and name (drm:drm-inventory-connector inventory name))))
     (cond
@@ -239,11 +236,13 @@ connected one, which is what OPEN-VT-OUTPUT would choose today (D62)."
 
 (defgeneric open-vt-device (output session path)
   (:documentation
-   "Open PATH through SESSION for OUTPUT; returns (values DEVICE DEVICE-ID).
+   "Open PATH through SESSION on behalf of OUTPUT; returns (values DEVICE DEVICE-ID).
 
-The default is the honest one: the seat opens the descriptor, DRM-OPEN-DEVICE-FROM-
-FD adopts it without opening the path, and a failure puts the descriptor back to the
-seat rather than leaving the seat believing a device is open that is not."))
+DEVICE is a DRM device that adopted the seat's descriptor and DEVICE-ID is the seat's
+handle for it.  The default method is the honest one: the seat opens the descriptor,
+DRM-OPEN-DEVICE-FROM-FD adopts it without opening the path a second time, and a failure
+puts the descriptor back to the seat rather than leaving the seat believing a device is
+open that is not."))
 
 (defmethod open-vt-device ((output vt-output) session path)
   (multiple-value-bind (fd id) (session:open-session-device session path)
@@ -282,11 +281,12 @@ the slot is cleared by hand rather than by CLOSE-DRM-DEVICE."
 (defun revalidate-vt-screen (output device)
   "Forget a remembered connector or mode this card no longer offers.
 
-A cable pulled and put back can be the same monitor in the same socket, a different
-monitor in it, or the same monitor in another port.  A remembered mode is kept only
-while the connector still lists it, so a new monitor is programmed with its own
-preferred mode instead of one it does not have; an automatic connector that is gone
-is forgotten altogether, because the card, not the person, chose it (D62)."
+OUTPUT is the output and DEVICE the card, opened and ready to be asked.  A cable pulled
+and put back can be the same monitor in the same socket, a different monitor in it, or
+the same monitor in another port.  A remembered mode is kept only while the connector
+still lists it, so a new monitor is programmed with its own preferred mode instead of
+one it does not have; an automatic connector that is gone is forgotten altogether,
+because the card, not the person, chose it."
   (let* ((inventory (drm:drm-inventory device))
          (name (vt-output-connector-name output))
          (connector (and name (drm:drm-inventory-connector inventory name))))
@@ -308,18 +308,20 @@ is forgotten altogether, because the card, not the person, chose it (D62)."
            (setf (vt-output-mode output) nil)))))))
 
 (defun enable-vt-output (output &key quiet-p)
-  "Take the card through the seat and program the screen.  Idempotent.
+  "Take the card through the seat and program OUTPUT's screen on it; return OUTPUT.
 
 Doing this twice is not an error -- an enable callback that arrives after the
 compositor already enabled by hand is the seat being correct, not the compositor
 being wrong -- so an enabled output returns itself.
 
+QUIET-P (default NIL) says that a missing connector is a state to stay in rather than
+an error to raise.  The two callers that are not a person's command -- the seat's
+enable hook and a poll that found the cable back -- pass it, so that `no connector this
+output may program' leaves the output screenless with the descriptor held.
+
 A failure anywhere after the descriptor arrived puts the descriptor back and
 re-signals: the screen is not half taken, and the seat is not asked to close what
-the compositor still holds.  QUIET-P is for the two callers that are not a person's
-command -- the seat's enable hook, and a poll that found the cable back -- where `no
-connector this output may program' is a state to stay in, not an error to raise
-(D62)."
+the compositor still holds."
   (when (vt-output-enabled-p output)
     (return-from enable-vt-output output))
   (let ((session (vt-output-session output)))
@@ -359,7 +361,7 @@ connector this output may program' is a state to stay in, not an error to raise
                     (vt-output-height output) (drm:drm-scanout-height scanout)
                     ;; What the cable looked like when this screen was programmed: the
                     ;; poll's next answer is compared against it, not against the card's
-                    ;; opinion at some later moment (D62).
+                    ;; opinion at some later moment.
                     (vt-output-connector-key output)
                     (drm:drm-connector-hotplug-key
                      (drm:drm-scanout-connector scanout)))
@@ -370,7 +372,7 @@ connector this output may program' is a state to stay in, not an error to raise
           (error condition))))))
 
 (defun forget-vt-frame-history (output)
-  "Forget every buffer and every recorded frame; returns nothing.
+  "Forget every buffer and every recorded frame on OUTPUT; return no values.
 
 A disable destroys the scanout's buffers, so their frame numbers name memory that
 no longer exists: a re-enable gets fresh buffers, and a fresh buffer is one nobody
@@ -380,7 +382,7 @@ has painted, which is :FULL and not a stale claim about pixels."
   ;; The cursor plane's own state is not ours across a switch: the next commit has to
   ;; set its picture and its position rather than trust what it remembered, and a card
   ;; that refused the asynchronous ioctls while somebody else owned the screen is asked
-  ;; again (D129).
+  ;; again.
   (let ((scanout (vt-output-scanout output)))
     (when scanout
       (drm:drm-scanout-forget-cursor-screen scanout)))
@@ -399,11 +401,11 @@ has painted, which is :FULL and not a stale claim about pixels."
   "Forget which frame each buffer holds, keeping the frame count: the screen is stale.
 
 A frame that was drawn and never shown -- a flip lost to a card that stopped being
-ours between the draw and the flip (D84) -- leaves the display showing whatever the
+ours between the draw and the flip -- leaves the display showing whatever the
 previous flip put there, while the buffer this frame went into holds pixels the
 display never took.  The buffer history no longer describes the screen, so it is
 forgotten: the next frame paints whole and presents, which is the same answer a resume
-gets and for the same reason (D63).
+gets and for the same reason.
 
 Only the two buffer tables go: the frame sequence and the current frame are this
 session's count of what it *prepared*, and a session that lost a frame did prepare it."
@@ -412,16 +414,17 @@ session's count of what it *prepared*, and a session that lost a frame did prepa
   (values))
 
 (defun disable-vt-output (output)
-  "Give the screen back and the descriptor back.  Idempotent.
+  "Give OUTPUT's screen back to the card and its descriptor back to the seat.
 
-Closing the scanout restores the CRTC's saved state, destroys the buffers and drops
-master (D55's order); the descriptor stays open until that is done, which is why the
-two are one function and why the device is closed even if the restore signalled."
+Idempotent: an output with no screen and no device has nothing to give back.  Closing
+the scanout restores the CRTC's saved state, destroys the buffers and drops master, and
+the descriptor stays open until that is done, which is why the two are one function and
+why the device is closed even if the restore signalled."
   (let ((scanout (vt-output-scanout output)))
     (when (or scanout (vt-output-device output))
       (incf (vt-output-disable-count output))
       ;; Nothing will flip again, so there is nothing to wait for: the framebuffer that
-      ;; named a client's buffer goes back now, and the one it replaced with it (D125).
+      ;; named a client's buffer goes back now, and the one it replaced with it.
       (release-vt-direct-framebuffer output :defer nil)
       (setf (vt-output-scanout output) nil)
       (discard-frame-targets output)
@@ -429,30 +432,32 @@ two are one function and why the device is closed even if the restore signalled.
       (unwind-protect
            (when scanout
              ;; The cursor's framebuffer before the scanout goes: a framebuffer left
-             ;; naming a client's memory outlives the import that made it (D99).
+             ;; naming a client's memory outlives the import that made it.
              (release-vt-cursor-framebuffer output)
              (drm:drm-close-scanout scanout)
              ;; The seat closes the devices it handed out before this hook runs, so
              ;; the card's descriptor is usually already gone when the teardown
-             ;; starts (D86).  Counted, because "the teardown had nothing to do" is
-             ;; the healthy answer on this path and a walk log should say so (D90).
+             ;; starts.  Counted, because "the teardown had nothing to do" is the
+             ;; healthy answer on this path and a log should say so.
              (when (drm:drm-scanout-descriptor-closed scanout)
                (incf (vt-output-seat-closed-count output))))
         (close-vt-device output))))
   (values))
 
 ;;; ---------------------------------------------------------------------------
-;;; Hotplug (D62)
+;;; Hotplug
 ;;; ---------------------------------------------------------------------------
 
 (defun blank-vt-output (output)
-  "Give the screen back and keep the card: a cable was pulled, a VT was not left.
+  "Give OUTPUT's screen back and keep the card: a cable was pulled, a VT was not left.
 
 DISABLE-VT-OUTPUT closes the descriptor because a VT switch revokes it anyway.  Here
 the descriptor is the only way to ask whether the cable came back, and reopening it
 through the seat once a second would be a logind round trip per poll; so the scanout
-goes back (CRTC restored, buffers destroyed), the frame history goes with the buffers
-(D61 decision 4), and the descriptor stays."
+goes back (CRTC restored, buffers destroyed), the frame history goes with the buffers,
+and the descriptor stays.
+
+Returns no values."
   (let ((scanout (vt-output-scanout output)))
     (when scanout
       (setf (vt-output-scanout output) nil)
@@ -475,7 +480,12 @@ apply and are forgotten with it."
             (vt-output-mode output) nil))))
 
 (defun pump-vt-hotplug (output)
-  "Ask the card what is plugged in, and put the screen right if it changed.
+  "Ask the card about OUTPUT's connector, and put the screen right if it changed.
+
+OUTPUT is the VT output to poll.  The caller owns the clock, so this is one question
+rather than a loop, and the comparison is against what the card said when the screen
+was last programmed, so an unchanged answer costs nothing but a read of the connector
+list.
 
 Returns one of
 
@@ -490,7 +500,7 @@ Returns one of
   :NO-CARD       no descriptor this poll may use (the seat is disabled, or a cable is
                  out and the card is held waiting for it)
 
-The caller owns the clock: this is one question, not a loop (D59).  The comparison is
+The caller owns the clock: this is one question, not a loop.  The comparison is
 against what the card said when the screen was last programmed, so an unchanged
 answer touches nothing but a read of the connector list."
   (labels ((attempt-enable ()
@@ -534,22 +544,24 @@ answer touches nothing but a read of the connector list."
              (if (attempt-enable) :reprogrammed :failed)))))))
 
 ;;; ---------------------------------------------------------------------------
-;;; Resume (D63)
+;;; Resume
 ;;; ---------------------------------------------------------------------------
 ;;
 ;; Nothing in this stack is told that the machine slept.  logind's PrepareForSleep is
 ;; a D-Bus signal, and there is no D-Bus client here for the same reason there is no
-;; udev one (D62); libseat's listener has enable and disable and nothing else (its own
-;; header says so).  What is left is the clock: CLOCK_BOOTTIME counts through a
-;; suspend and CLOCK_MONOTONIC does not, so the difference between them is exactly the
-;; time the machine spent asleep -- and it does not move for an NTP step, because
-;; neither clock does.
+;; udev one; libseat's listener has enable and disable and nothing else (its own header
+;; says so).  What is left is the clock: CLOCK_BOOTTIME counts through a suspend and
+;; CLOCK_MONOTONIC does not, so the difference between them is exactly the time the
+;; machine spent asleep -- and it does not move for an NTP step, because neither clock
+;; does.
 
 (defun resume-gap (boottime monotonic last-boottime last-monotonic)
   "Seconds the machine spent suspended between two readings, or NIL if unknown.
 
-Pure, so the arithmetic is a test rather than a comment: BOOTTIME-THEN and
-MONOTONIC-THEN are the previous iteration's readings."
+BOOTTIME and MONOTONIC are this iteration's readings of the two clocks, and
+LAST-BOOTTIME and LAST-MONOTONIC the previous iteration's.  Pure, so the arithmetic is
+a test rather than a comment.  Answers NIL when there is no previous reading to compare
+against, and never a negative number."
   (when (and last-boottime last-monotonic)
     (max 0 (- (- boottime last-boottime) (- monotonic last-monotonic)))))
 
@@ -575,8 +587,10 @@ know is to ask the card, which GETCRTC answers without master."
 (defun pump-vt-resume (output &key (boottime (ffi:boottime-seconds))
                                        (monotonic (ffi:monotonic-seconds))
                                        (threshold 2))
-  "Notice a suspend that happened since the last call, and answer what to do.
+  "Notice a suspend since the last call for OUTPUT, and answer what to do about it.
 
+BOOTTIME and MONOTONIC default to the current readings of the two clocks, and
+THRESHOLD to 2: a gap shorter than that many seconds is clock noise, not a sleep.
 Returns one of
 
   :AWAKE         the clocks agree: the machine did not sleep
@@ -591,7 +605,7 @@ Returns one of
 
 The caller owns the clock and must call this once per loop iteration: it is two
 clock_gettime calls in the usual case, which is why it is not on the hotplug's
-one-second cadence (D63)."
+one-second cadence."
   (let ((gap (resume-gap boottime monotonic
                          (vt-output-last-boottime output)
                          (vt-output-last-monotonic output))))
@@ -623,22 +637,28 @@ one-second cadence (D63)."
                                       (buffer-count 2) device device-id renderer)
   "Make the card on PATH this compositor's screen, opened through SESSION.
 
-The output registers both hooks itself and enables immediately when the seat is
-already enabled -- which is the common case, because the compositor created the
-session a moment ago and logind enabled it inside the open call.  That is why
-OPEN-VT-OUTPUT, not the first enable callback, is where a compositor learns its
-screen size.
+Returns the new VT-OUTPUT.  The output registers both session hooks itself and enables
+immediately when the seat is already enabled -- which is the common case, because the
+compositor created the session a moment ago and logind enabled it inside the open call.
+That is why OPEN-VT-OUTPUT, not the first enable callback, is where a compositor learns
+its screen size.
 
-CONNECTOR is a name or NIL for the first connected one, CRTC-ID chooses a CRTC, and
-MODE defaults to the connector's preferred mode: the same choices DRM-OPEN-SCANOUT
-makes, passed through so a compositor can name a screen it wants.  After the first
-enable all three are remembered, so a switch back reprograms the same screen.
+CONNECTOR is a connector name, or NIL for the first connected one; CRTC-ID chooses a
+CRTC and MODE defaults to the connector's preferred mode, which are the same choices
+DRM-OPEN-SCANOUT makes, passed through so a compositor can name a screen it wants.
+BUFFER-COUNT (default 2) is how many scanout buffers the screen gets.  After the first
+enable the connector, CRTC and mode are remembered, so a switch back reprograms the same
+screen.
 
 DEVICE and DEVICE-ID are a card the caller already opened through SESSION, and are
 used instead of opening one.  A seat grants DRM master to a single descriptor per VT
 activation, so a caller that has already opened the card must hand the descriptor
 over rather than have a second one opened beside it.  Most compositors pass neither
-and let this function open the card."
+and let this function open the card.
+
+RENDERER is the renderer the frames are drawn with: NIL means the reference renderer,
+and a GPU renderer draws into the same scanout buffers imported as dma-buf.  Signals an
+error, after removing the hooks it added, when that first enable fails."
   (let ((output (make-instance 'vt-output
                                :session session :path path
                                :connector connector :crtc-id crtc-id :mode mode
@@ -648,7 +668,7 @@ and let this function open the card."
                                :renderer renderer)))
     (setf (vt-output-enable-hook output)
           ;; QUIET: a VT switch back into a session whose cable is out is a screen to
-          ;; wait for, not an error to raise inside the seat's hook (D62).
+          ;; wait for, not an error to raise inside the seat's hook.
           (lambda (session)
             (declare (ignore session))
             (enable-vt-output output :quiet-p t))
@@ -669,7 +689,8 @@ and let this function open the card."
     output))
 
 (defun close-vt-output (output)
-  "The undo of OPEN-VT-OUTPUT: the screen back, the descriptor back, the hooks gone.
+  "The undo of OPEN-VT-OUTPUT for OUTPUT: the screen back, the descriptor back, the
+hooks gone.  Returns T.
 
 Idempotent, and safe to call from a signal handler's Lisp wrapper: everything it
 does is a close, and every close in this project tolerates being the second one."
@@ -689,17 +710,18 @@ does is a close, and every close in this project tolerates being the second one.
 ;;; One frame
 ;;; ---------------------------------------------------------------------------
 ;;
-;; The compositor owns the loop and the clock; this is the two calls it makes per
-;; frame, so that the buffer choice and the flip stay in the module that knows how
-;; many buffers there are.
+;; The compositor owns the loop and the clock; this is the handful of calls it makes per
+;; frame, so that the buffer choice and the flip stay in the module that knows how many
+;; buffers there are.
 
 (defun vt-output-frame-target (output buffer)
   "A render target over BUFFER, made once and kept until OUTPUT is disabled.
 
-The reference renderer's target borrows the buffer's mapping (D58); a GPU renderer's
-target is the same memory imported as a dma-buf (D71), so either way a frame is drawn
-into the buffer the CRTC will scan, with nothing copied.  Both have to be destroyed
-before the mapping and the descriptor are: DISABLE-VT-OUTPUT does that, in that order."
+The reference renderer's target borrows the buffer's mapping; a GPU renderer's
+target is the same memory imported as a dma-buf, so either way a frame is drawn
+into the buffer the CRTC will scan, with nothing copied.  Returns the target, and
+signals whatever making one signals.  Targets have to be destroyed before the mapping
+and the descriptor are: DISABLE-VT-OUTPUT does that, in that order."
   (let ((targets (vt-output-targets output)))
     (or (gethash buffer targets)
         (setf (gethash buffer targets)
@@ -729,38 +751,35 @@ before the mapping and the descriptor are: DISABLE-VT-OUTPUT does that, in that 
 ;;
 ;; A frame is drawn into a buffer the display is not reading, so what a buffer holds is
 ;; as old as the last frame drawn into it, and the frames in between are the ones it
-;; missed.  D61 assumed the gap was one: two buffers alternate by construction
-;; (DRM-SCANOUT-NEXT-BUFFER is the buffer the display is not reading, D65), so a buffer
-;; drawn at frame N is drawn again at N + 2, and a history of the last two changes covers
-;; everything it missed.
+;; missed.  Two buffers alternate by construction (DRM-SCANOUT-NEXT-BUFFER is the buffer
+;; the display is not reading), so a buffer drawn at frame N is drawn again at N + 2,
+;; and a history of the last two changes would cover everything it missed.
 ;;
-;; The assumption fails whenever a frame presents nothing.  A frame that paints nothing
+;; That assumption fails whenever a frame presents nothing.  A frame that paints nothing
 ;; does not flip, a flip is what moves the front buffer, so the *same* buffer is drawn
-;; again and the other one falls three frames behind -- and on card1, after a stretch of
-;; frames that presented nothing, a buffer was 105 frames old and owed one band
-;; (/tmp/cursor-scale2h.log, frames 474-578; the run's four other `req=full' frames with
-;; nothing changed are buffers aged 4, 5, 3 and 3).  A two-frame history cannot say what a
-;; frame three back changed, so such a buffer was painted whole -- the ~16 ms repaint D132
-;; capped the cost of and nothing addressed the frequency of.
+;; again and the other one falls three frames behind -- and after a stretch of frames
+;; that presented nothing, a buffer was measured 105 frames old and owed one band.  A
+;; two-frame history cannot say what a frame three back changed, so such a buffer was
+;; painted whole: roughly 16 ms of repainting whose cost was capped but whose frequency
+;; was not.
 ;;
 ;; So the debt is accumulated per buffer rather than derived from a shared history: a
 ;; buffer owes the union of the changes of every frame after the one its pixels were
 ;; brought up to date with, an empty frame contributes nothing, and a wholesale change
 ;; (recorded as :FULL) makes every other buffer whole because all of its pixels were
-;; replaced.  Nothing is evicted, so there is no depth limit -- and no frame number is
-;; needed to ask the question, only to know whether a frame is newer than a buffer (D133).
+;; replaced.  Nothing is evicted, so there is no depth limit, and no frame number is
+;; needed to ask the question -- only to know whether a frame is newer than a buffer.
 ;;
 ;; What goes into a debt is what changed on the screen -- what a frame painted relative
 ;; to the frame before -- and never what a buffer had to repaint because it was whole.
 ;; Those look alike until a buffer's first paint: recording that frame as "everything
 ;; changed" makes every buffer that missed it whole, which makes the next frame's paint
-;; whole, which is recorded as "everything changed" again.  A two-buffer scanout
-;; alternates buffers by construction (DRM-SCANOUT-NEXT-BUFFER is the buffer the display
-;; is not reading, D65), so that loop would never end and the whole output would be
-;; repainted every frame (D61).
+;; whole, which is recorded as "everything changed" again.  Two buffers alternate by
+;; construction, so that loop would never end and the whole output would be repainted
+;; every frame.
 
 (defstruct (vt-buffer-debt (:constructor make-vt-buffer-debt))
-  "What one scanout buffer owes (D133).
+  "What one scanout buffer owes.
 
 PENDING is the union of the changes of the frames this buffer missed, or FULL-P when a
 frame that changed everything is one of them.  ANSWERED is the region the last
@@ -782,11 +801,12 @@ frame allocates nothing."
 
 A buffer the card has never been given is painted whole, and so is one whose pixels are
 unknown: a frame that changed everything (the first frame, a stacking change, a resume)
-while this buffer was not the one being drawn.
+while this buffer was not the one being drawn.  Answers :FULL in that case and a region
+otherwise.
 
 Otherwise the answer is the union of the changes of every frame this buffer missed,
-accumulated per buffer as the frames are recorded -- so a frame that changed nothing adds
-nothing, and a debt never goes stale for being old (D133).  Answering resets the debt:
+accumulated per buffer as the frames are recorded -- so a frame that changed nothing
+adds nothing, and a debt never goes stale for being old.  Answering resets the debt:
 the region returned is exactly what the frame now being prepared is responsible for,
 whether it paints it or repairs it by copying.
 
@@ -811,32 +831,32 @@ either merge it into its own region or draw before the next prepare."
              pending))))))
 
 (defparameter +vt-repair-copy-ceiling+ (* 1024 1024)
-  "Pixels above which a repair is *painted* instead of copied (D132).
+  "Pixels above which a repair is *painted* instead of copied.
 
 A copy reads the other scanout buffer's mapping, and a dumb buffer's mapping is
 write-combined: measured on card1, a full-screen repair (8.3M pixels, 33 MB) took ~300 ms
 of one cycle -- `dispmax=352.3ms` with `draw=0.0ms` and `cpy=8294400` in the frame log --
-where painting the same region from the scene costs ~16 ms.  Uncached reads are the reason
-the copy that wins for a status line loses for a screen.
+where painting the same region from the scene costs ~16 ms.  Uncached reads are the
+reason the copy that wins for a status line loses for a screen.
 
-Below this ceiling the copy is the cheaper answer and D74's argument holds unchanged: it
-reads no client, so no window can be sampled mid-paint.  Above it the frame paints, which
-is merely slower and always correct.")
+Below this ceiling the copy is the cheaper answer, and the argument for preferring it
+holds unchanged: it reads no client, so no window can be sampled mid-paint.  Above it the
+frame paints, which is merely slower and always correct.")
 
 (defun vt-frame-repair-region (output required damage target)
   "What of REQUIRED the copy has to supply because the frame will not paint it; or NIL.
 
-REQUIRED is this buffer's debt -- what it missed -- and DAMAGE is what the frame is about
-to paint.  Copying the part the paint already covers was D74's waste: on a steady
-animation the debt *is* the change, so every frame copied a box and then painted the same
-box over it (51% of frames5's lines read `px=46656/1 cpy=46656/1`).  The repair is
-therefore the difference, and it is empty -- NIL, no draw at all -- whenever the frame's
-own change covers the debt.
+OUTPUT owns the scratch region and TARGET is the buffer the frame is being drawn into.
+REQUIRED is this buffer's debt -- what it missed -- and DAMAGE is what the frame is
+about to paint.  Copying the part the paint already covers is waste: on a steady
+animation the debt *is* the change, so every frame would copy a box and then paint the
+same box over it.  The repair is therefore the difference, and it is empty -- NIL, no
+draw at all -- whenever the frame's own change covers the debt.
 
 The answer is a region this output owns and reuses; the caller must copy it before the
 next prepare.  A debt larger than +VT-REPAIR-COPY-CEILING+ answers NIL: those pixels are
-painted, because copying them out of a write-combined mapping costs more than drawing them
-(D132)."
+painted, because copying them out of a write-combined mapping costs more than drawing
+them."
   (when (and required (not (eq damage :full)))
     (let ((scratch (or (vt-output-copy-scratch output)
                        (setf (vt-output-copy-scratch output) (render:make-region)))))
@@ -848,8 +868,8 @@ painted, because copying them out of a write-combined mapping costs more than dr
         (t (render:region-copy scratch required)))
       (render:region-subtract scratch scratch damage)
       ;; A copy of this size is slower than the paint it replaces, because the pixels
-      ;; come out of a write-combined mapping (D132).  Answer NIL -- "not offered" ---
-      ;; and the caller paints the debt, which is what it does when no repairer exists.
+      ;; come out of a write-combined mapping.  Answer NIL -- "not offered" -- and the
+      ;; caller paints the debt, which is what it does when no repairer exists.
       (unless (or (render:region-empty-p scratch)
                   (> (render:region-area scratch) +vt-repair-copy-ceiling+))
         scratch))))
@@ -863,7 +883,7 @@ when they were painted.  Repairing the debt by copying that region costs one bli
 reads no client at all.  Re-compositing the windows to rebuild the frame instead reads
 every client's buffer again, at a moment no client chose, and a client that paints in
 place (Emacs used one shm buffer for thousands of frames) can then be sampled
-mid-paint -- a one-refresh flash of that window (D74, D73's point 3).
+mid-paint -- a one-refresh flash of that window.
 
 The copy is offered only when the other buffer is exactly one frame old and its target
 still exists.  Both are false on the first frame, after a disable, and whenever a frame
@@ -885,17 +905,18 @@ exactly the frame it holds."
         region))))
 
 (defun record-vt-frame-damage (output frame change)
-  "Remember what FRAME changed on the screen: CHANGE, or NIL for `everything'.
+  "Remember what FRAME changed on the screen for OUTPUT: CHANGE, or NIL for
+`everything'.
 
 Every buffer the frame is newer than owes it: the union of its debt and CHANGE, or
-\"pixels unknown\" when CHANGE is NIL.  A buffer drawn *in* FRAME owes nothing -- the paint
-that frame made brought its pixels up to date -- which is why the preparer records the
-buffer's frame number before the presenter gets here.
+\"pixels unknown\" when CHANGE is NIL.  A buffer drawn *in* FRAME owes nothing -- the
+paint that frame made brought its pixels up to date -- which is why the preparer records
+the buffer's frame number before the presenter gets here.  Returns NIL.
 
-CHANGE is what changed on the screen, never what a buffer repainted because it was whole
-(D61).  An empty CHANGE adds nothing, and that is the whole point of a debt being
+CHANGE is what changed on the screen, never what a buffer repainted because it was
+whole.  An empty CHANGE adds nothing, and that is the whole point of a debt being
 accumulated rather than a history being kept: the frame still happened, and no frame
-around it is evicted for it (D133)."
+around it is evicted for it."
   (maphash (lambda (buffer held)
              (when (< held frame)
                (let ((debt (vt-buffer-debt output buffer)))
@@ -914,10 +935,11 @@ around it is evicted for it (D133)."
 (defun render-vt-output (output scene &key damage (background #xFF000000))
   "Draw SCENE into the buffer the next flip will show; return that buffer.
 
-DAMAGE is a device-pixel region or NIL for a full repaint (D50, D58): a damaged
-frame paints no background, so what it did not damage keeps the pixels it had.  An
-output the seat has disabled has no buffer to draw into, and says so instead of
-drawing into memory nothing will ever scan out.
+DAMAGE is a device-pixel region of what changed, or NIL for a full repaint: a damaged
+frame paints no background, so what it did not damage keeps the pixels it had.
+BACKGROUND is the ARGB8888 colour painted first on a full repaint, opaque black by
+default.  An output the seat has disabled has no buffer to draw into, and signals an
+error instead of drawing into memory nothing will ever scan out.
 
 This is the manual frame path, for a REPL or a probe: it does not consume a frame
 number and does not record what it painted, so a compositor that wants the damage
@@ -935,51 +957,50 @@ history of MAKE-VT-FRAME-HOOKS uses those hooks and not this."
 (defun present-vt-output (output &key (timeout-ms 1000))
   "Flip to the buffer RENDER-VT-OUTPUT drew into and wait for the kernel's vblank.
 
+TIMEOUT-MS (default 1000) bounds the wait, and the answer is the flip's event.
 Waiting is the whole of this call: the next frame is drawn into the other buffer,
 which is why there are two, and a frame drawn into the buffer being scanned out
 would tear.
 
 This is the call for a caller that holds the screen; a frame that may be drawn while
 somebody else takes it wants VT-OUTPUT-PRESENT, which answers a lost frame instead of
-signalling one (D84)."
+signalling one."
   (let ((scanout (vt-output-scanout output)))
     (unless scanout
       (error "this output is disabled: there is nothing to present on"))
     (drm:drm-scanout-present-next scanout :timeout-ms timeout-ms)))
 
 ;;; ---------------------------------------------------------------------------
-;;; Direct scanout: when one client's buffer is the whole screen (D97)
+;;; Direct scanout: one client's buffer as the whole screen
 ;;; ---------------------------------------------------------------------------
 ;;
-;; The phase-5 gate asks for it in one sentence -- "direct scanout engages for a fullscreen
-;; 1080p client and disengages on popup" -- and the whole of the decision is a list of
-;; reasons not to.  A frame that composites is never wrong; a frame that sends a client's
-;; buffer straight to the plane is wrong in ways pixels do not recover from (a tiled layout
-;; read as packed shows a mosaic, not a warning), so every condition here is a refusal
-;; unless it is certainly true.
+;; A frame that composites is never wrong.  A frame that sends a client's buffer
+;; straight to the plane is wrong in ways pixels do not recover from -- a tiled layout
+;; read as packed shows a mosaic, not a warning -- so the whole of the decision is a list
+;; of reasons not to, and every condition is a refusal unless it is certainly true.
 
 (defun vt-direct-scanout-decision (output scene)
-  "Whether this frame is one client buffer that can go straight to the plane.
+  "Whether this frame on OUTPUT is one client buffer that can go straight to the plane.
 
-Answers (values BUFFER ITEM) for a direct frame, or (values NIL NIL REASON DETAIL) for a
-composited one -- four values either way, so a caller can destructure once and a test can ask
-for the reason without knowing which kind of frame it was.  REASON names the first clause of
-D97's refusal list that failed, in the order the checks are made, and DETAIL is the line a
-person reads: a run whose `direct=' is zero and whose log says nothing is a run that cannot be
-diagnosed, which is D113's argument about `cursorerr=' made about direct scanout.
+SCENE is the frame's draw list.  Answers (values BUFFER ITEM) for a direct frame, or
+(values NIL NIL REASON DETAIL) for a composited one -- four values either way, so a
+caller can destructure once and a test can ask for the reason without knowing which kind
+of frame it was.  REASON names the first check that failed, in the order the checks are
+made, and DETAIL is the line a person reads: a run whose `direct=' is zero and whose log
+says nothing is a run nobody can diagnose.
 
-The refusal list, in order: `:no-scanout' (the output is disabled), `:no-plane' (the legacy
-path: no plane object), `:no-formats' (IN_FORMATS was never read), `:pointer' (the scene has
-to paint the pointer), `:empty' (nothing is drawn at all -- a screen with no client on it),
-`:items' (more than one thing is drawn: a second window, a menu), `:not-a-buffer', `:shm'
-(a shared-memory buffer nothing can scan), `:not-drawable', `:transparent' (a buffer with
-alpha needs what is behind it), `:offset' (the window is not at the origin), `:covering'
-(an edge is left bare) and `:layout' (the plane's table does not list this format and
-modifier).  Three more are the presenter's own, after this function said yes: `:import` --
-the card refused to name the buffer to the plane (D119); `:commit` -- the plane refused the
-flip, which is a verdict about that memory and is remembered (D121); and `:room` -- the
-driver had no VRAM or IOMMU space to pin the framebuffer for that flip, which is a fact
-about the card at that moment and is *not* remembered (D134)."
+The refusal list, in order: `:no-scanout' (the output is disabled), `:no-plane' (the
+legacy path: no plane object), `:no-formats' (IN_FORMATS was never read), `:pointer' (the
+scene has to paint the pointer), `:empty' (nothing is drawn at all -- a screen with no
+client on it), `:items' (more than one thing is drawn: a second window, a menu),
+`:not-a-buffer', `:shm' (a shared-memory buffer nothing can scan), `:not-drawable',
+`:transparent' (a buffer with alpha needs what is behind it), `:offset' (the window is not
+at the origin), `:covering' (an edge is left bare) and `:layout' (the plane's table does
+not list this format and modifier).  Three more are the presenter's own, after this
+function said yes: `:import` -- the card refused to name the buffer to the plane;
+`:commit` -- the plane refused the flip, which is a verdict about that memory and is
+remembered; and `:room` -- the driver had no VRAM or IOMMU space to pin the framebuffer
+for that flip, which is a fact about the card at that moment and is *not* remembered."
   (let ((scanout (vt-output-scanout output)))
     (cond
       ((null scanout)
@@ -1002,9 +1023,9 @@ about the card at that moment and is *not* remembered (D134)."
          (cond
            ;; An empty scene is not a count: `0 things are drawn' and `2 things are
            ;; drawn' are two different situations, and a run that says both are `:items'
-           ;; says nothing when the second one arrives.  Card run D135: the startup frame
-           ;; burned the kind, and the menu's refusal -- the frame the phase-5 sentence
-           ;; is about -- was then silent, because a reason is reported once per *kind*.
+           ;; says nothing when the second one arrives.  A reason is reported once per
+           ;; kind, so the kind that the first frame burns must not be the one that
+           ;; hides the refusal a later frame is about.
            ((null drawn)
             (values nil nil :empty "nothing is drawn: there is no client window to scan"))
            ((/= 1 (length drawn))
@@ -1061,13 +1082,13 @@ about the card at that moment and is *not* remembered (D134)."
 (defun vt-buffer-refused-p (output buffer)
   "Has the plane refused the framebuffer naming BUFFER?  Prunes the dead as it asks.
 
-D121 remembers a buffer whose *commit* was refused, because that is a verdict about that
-memory: the layout will not scan, and asking again every frame is a lost frame every frame.
-The answer is a reference to the client's `wl_buffer`, which the client may destroy at any
-moment -- and a destroyed one is not a verdict about anything, so the entry goes.  It is
-pruned here, on the question, rather than at destroy time: nothing has to be told about the
-output, no registry is needed, and the memory is released on the first frame after the
-client lets go (the same shape as PRUNE-SURFACES, D26)."
+A buffer whose *commit* was refused is remembered, because that is a verdict about that
+memory: the layout will not scan, and asking again every frame is a lost frame every
+frame.  The answer is a reference to the client's `wl_buffer`, which the client may
+destroy at any moment -- and a destroyed one is not a verdict about anything, so the
+entry goes.  It is pruned here, on the question, rather than at destroy time: nothing has
+to be told about the output, no registry is needed, and the memory is released on the
+first frame after the client lets go (the same shape as PRUNE-SURFACES)."
   (let ((refused (vt-output-direct-refused output)))
     (when (some #'srv:resource-destroyed-p refused)
       (setf refused (remove-if #'srv:resource-destroyed-p refused)
@@ -1075,11 +1096,12 @@ client lets go (the same shape as PRUNE-SURFACES, D26)."
     (not (null (member buffer refused :test #'eq)))))
 
 (defun vt-output-gpu-ms (output)
-  "The most recent completed GPU measurement of a frame, in milliseconds, or NIL.
+  "The most recent completed GPU measurement of a frame on OUTPUT, in milliseconds.
 
-NIL is *no timer query on this driver* or *no frame measured yet*, and the startup line
-says which renderer this is; the frame log prints `gpu=' only when there is a number, so
-a run without one cannot be mistaken for a run with a free frame (D136)."
+Answers NIL when there is none: no timer query on this driver, no frame measured yet, or
+no GPU renderer behind OUTPUT.  The startup line says which renderer this is; the frame
+log prints `gpu=' only when there is a number, so a run without one cannot be mistaken
+for a run with a free frame."
   (let* ((renderer (vt-output-renderer output))
          (seconds (and renderer (render:gpu-frame-seconds renderer))))
     (when seconds (* 1000.0 seconds))))
@@ -1090,7 +1112,7 @@ a run without one cannot be mistaken for a run with a free frame (D136)."
 A refusal that says only `the card refused the commit' leaves the reader asking which
 buffer: a layout the plane's table accepted, a size the plane's scaling limits refused, or
 a compressed buffer that needs planes the framebuffer path cannot name are three different
-answers, and only the second is about the size (D120, D134)."
+answers, and only the second is about the size."
   (format nil "~A modifier #x~X ~Dx~D, ~D plane~:P"
           (cf.dmabuf:format-name (render:dmabuf-buffer-fourcc buffer))
           (render:dmabuf-buffer-modifier buffer)
@@ -1102,7 +1124,7 @@ answers, and only the second is about the size (D120, D134)."
   "The one client buffer that can go straight to the plane for this frame, or NIL.
 
 Answers (values BUFFER ITEM) when the screen is exactly one opaque client buffer that
-covers it, in a layout the plane says it will scan (D96), with the pointer on its own
+covers it, in a layout the plane says it will scan, with the pointer on its own
 plane or absent.  Everything else -- a popup, a second window, the switcher, a
 non-opaque buffer, a pointer the scene has to paint, a legacy (non-atomic) screen, an
 uncovered edge, a shared-memory buffer nothing can scan -- answers NIL and the frame
@@ -1115,12 +1137,13 @@ which of those it was."
 (defun ensure-vt-direct-framebuffer (output buffer)
   "A framebuffer id naming BUFFER's dma-buf to OUTPUT's CRTC, imported at most once.
 
-The import is a GEM handle and a framebuffer over it: both references to memory this
-process does not own, dropped by RELEASE-VT-DIRECT-FRAMEBUFFER when the screen stops
-showing it (or the output closes).  An import made from a *client's* descriptor is always
-a handle of this process's own -- unlike a descriptor this device exported, which comes
-back as the same handle it went out as (D95) -- so closing it here cannot empty a scanout
-buffer."
+Answers the existing framebuffer when BUFFER is the one already imported, and NIL when
+there is no plane list or the card refuses to name it.  The import is a GEM handle and a
+framebuffer over it: both references to memory this process does not own, dropped by
+RELEASE-VT-DIRECT-FRAMEBUFFER when the screen stops showing it (or the output closes).
+An import made from a *client's* descriptor is always a handle of this process's own --
+unlike a descriptor this device exported, which comes back as the same handle it went out
+as -- so closing it here cannot empty a scanout buffer."
   (or (and (eq buffer (vt-output-direct-buffer output))
            (vt-output-direct-framebuffer output))
       (let* ((scanout (vt-output-scanout output))
@@ -1130,9 +1153,10 @@ buffer."
           (release-vt-direct-framebuffer output)
           ;; A refusal here is a composited frame, never a dead compositor: the card can
           ;; disagree with its own table, and a client's descriptor can be one this
-          ;; process cannot name.  The first covering dma-buf client proved it the hard
-          ;; way -- `drmPrimeFDToHandle: Bad file descriptor' out of the presenter ended
-          ;; the session (D119).  The reason is kept for the presenter to log once.
+          ;; process cannot name.  Measured once the hard way: a
+          ;; `drmPrimeFDToHandle: Bad file descriptor' out of the presenter ended the
+          ;; session for the first covering dma-buf client.  The reason is kept for the
+          ;; presenter to log once.
           (handler-case
               (let* ((handle (drm:drm-import-dmabuf device (render:dmabuf-plane-fd plane)))
                      (framebuffer
@@ -1147,9 +1171,9 @@ buffer."
                             :offset (render:dmabuf-plane-offset plane)
                             :modifier (render:dmabuf-buffer-modifier buffer))
                          (error (condition)
-                           ;; The plane said this layout was scanable (D97 asked), so a
-                           ;; refusal here is the driver disagreeing with its own table:
-                           ;; the import goes back and the frame composites.
+                           ;; The plane said this layout was scanable, so a refusal here
+                           ;; is the driver disagreeing with its own table: the import
+                           ;; goes back and the frame composites.
                            (drm:drm-release-dmabuf-import device handle)
                            (error condition)))))
                 (setf (vt-output-direct-buffer output) buffer
@@ -1167,10 +1191,10 @@ buffer."
               nil))))))
 
 (defun vt-release-retired-framebuffers (output)
-  "Give back every framebuffer whose flip has been replaced.  Idempotent.
+  "Give back every framebuffer of OUTPUT whose flip has been replaced.  Idempotent.
 
 Called after a frame has reached the screen, because that is the first moment at which
-the framebuffer it replaced is not the one the plane is reading (D125)."
+the framebuffer it replaced is not the one the plane is reading.  Returns no values."
   (let ((scanout (vt-output-scanout output)))
     (when scanout
       (let ((device (drm:drm-scanout-device scanout)))
@@ -1208,13 +1232,13 @@ is for a scanout that is closing, where no flip will come.  Idempotent."
   (values))
 
 (defun vt-note-direct-refusal (output reason detail)
-  "Say why this frame was composited, once per kind of refusal per run.
+  "Say why OUTPUT's frame was composited, once per kind of refusal per run.
 
-A run whose `direct=' is zero and whose log says nothing is a run nobody can diagnose;
-that is D113's argument about `cursorerr=' made about direct scanout.  Once per kind,
-because the answer repeats every frame (30 times a second on a 4K screen), and a reason
-that changes -- the client committing a dma-buf after a first shm frame, a pointer
-arriving, a popup -- is logged when it changes, which is when it is news."
+REASON is the keyword and DETAIL the line a person reads.  A run whose `direct=' is zero
+and whose log says nothing is a run nobody can diagnose.  Once per kind, because the
+answer repeats every frame (30 times a second on a 4K screen), and a reason that changes
+-- the client committing a dma-buf after a first shm frame, a pointer arriving, a popup --
+is logged when it changes, which is when it is news.  Answers true when it logged."
   (unless (eq reason (vt-output-direct-refusal output))
     (setf (vt-output-direct-refusal output) reason)
     (incf (vt-output-direct-refusals output))
@@ -1224,13 +1248,14 @@ arriving, a popup -- is logged when it changes, which is when it is news."
 (defun vt-output-scannable-formats (output)
   "The primary plane's (FOURCC . MODIFIERS) table, in the shape DMABUF's feedback takes.
 
-NIL means nobody described a plane -- the legacy path, or an output that is not enabled.  An
-empty list would mean a plane that scans nothing, which is a different statement, and the
-dmabuf global treats the two differently: NIL advertises everything the renderer imports.
+NIL means nobody described a plane -- the legacy path, or an output that is not enabled.
+An empty list would mean a plane that scans nothing, which is a different statement, and
+the dmabuf global treats the two differently: NIL advertises everything the renderer
+imports.
 
-This is what makes the buffer a client allocates one the plane can show (D118): the client
-chooses from this list, so a layout it picks here is a layout `drm-format-supported-p' will
-accept when the frame is presented."
+This is what makes a buffer a client allocates one the plane can show: the client chooses
+from this list, so a layout it picks here is a layout `drm-format-supported-p' will accept
+when the frame is presented."
   (let ((scanout (vt-output-scanout output)))
     (when (and scanout (drm:drm-scanout-plane scanout))
       (let ((formats (drm:drm-scanout-in-formats scanout))
@@ -1243,7 +1268,10 @@ accept when the frame is presented."
                                       collect modifier))))))))
 
 (defparameter +screen-recovery-limit+ 3
-  "How many refused flips in a run are repaired with a modeset before giving up.")
+  "How many refused flips in a run are repaired with a modeset before giving up.
+
+A repair that has to be applied again and again is not working, so the limit turns a
+looping modeset into one logged statement that the screen cannot be recovered.")
 
 (defun vt-skip-recovery (condition why)
   "Say that a refused flip will not be repaired, and why.  Answers NIL."
@@ -1272,7 +1300,7 @@ accept when the frame is presented."
           (incf (vt-output-screen-recoveries output))
           (forget-vt-screen-contents output)
           ;; The modeset has put our buffer on the plane: the client's framebuffer it
-          ;; replaced can go (D125).
+          ;; replaced can go.
           (vt-release-retired-framebuffers output)
           (srv:log-message
            :warn
@@ -1291,18 +1319,19 @@ accept when the frame is presented."
         nil))))
 
 (defun vt-recover-screen (output condition)
-  "Put OUTPUT's own buffer back on the screen with a modeset, or answer NIL.
+  "Put OUTPUT's own buffer back on the screen with a modeset after CONDITION, or NIL.
 
-A flip changes one plane property by design (D83).  Measured on card1: after the first
-direct frame the plane was showing a client's tiled dma-buf, and *every* later commit was
-refused with EINVAL -- the compositor's own flips, and the cursor plane's -- so the screen
-froze on the client's buffer (D122).  A modeset is the same picture by a call that is
-allowed to reprogram the timing, and SETCRTC is one, so that is the repair.
+A flip changes one plane property by design.  Measured on card1: after the first direct
+frame the plane was showing a client's tiled dma-buf, and *every* later commit was refused
+with EINVAL -- the compositor's own flips, and the cursor plane's -- so the screen froze on
+the client's buffer.  A modeset is the same picture by a call that is allowed to reprogram
+the timing, and SETCRTC is one, so that is the repair.  Answers true when the repair
+worked, and NIL when it was skipped or itself failed.
 
-Not for a screen somebody took away (D84's lost frame is not ours to repair), and not more
+Not for a screen somebody took away (a lost frame is not ours to repair), and not more
 than +SCREEN-RECOVERY-LIMIT+ times: if a modeset does not settle it, a compositor that
 modesets every frame is a compositor that flickers instead of saying it cannot.  Every
-answer -- repair or skip -- is said once, because a skipped repair is a decision (D123)."
+answer -- repair or skip -- is said once, because a skipped repair is a decision."
   (let ((scanout (vt-output-scanout output)))
     (cond
       ((null scanout)
@@ -1323,14 +1352,15 @@ answer -- repair or skip -- is said once, because a skipped repair is a decision
        (vt-attempt-screen-recovery output scanout condition)))))
 
 (defun vt-output-present-composited (output)
-  "Present the compositor's own buffer, repairing the screen if a flip refuses it.
+  "Present OUTPUT's own buffer, repairing the screen if a flip refuses it.
 
-A card that will not flip is a lost frame and, where a modeset can, a repaired screen; it is
-never the end of the session (D119, D121).  The frame is drawn and not shown, which is what
-LOST-FRAMES counts, and the card's own words are logged once.
+Returns the flip's event, or :LOST.  A card that will not flip is a lost frame and, where a
+modeset can, a repaired screen; it is never the end of the session.  The frame is drawn and
+not shown, which is what the lost-frame counter records, and the card's own words are
+logged once.
 
 A frame that reaches the screen also releases the client framebuffer it replaced: that is
-the first moment at which the plane is not reading it (D125)."
+the first moment at which the plane is not reading it."
   (handler-case
       (let ((result (vt-output-present output)))
         (unless (eq result :lost)
@@ -1348,12 +1378,15 @@ the first moment at which the plane is not reading it (D125)."
           (vt-note-screen-loss output condition)))))
 
 (defun vt-output-present-frame (output compositor)
-  "Present this frame: a client's buffer straight to the plane when allowed, else ours.
+  "Present one frame of OUTPUT, a client's buffer straight to the plane when allowed.
 
-Returns (values EVENT DIRECT-P).  ENGAGING and DISENGAGING both forget what this
-output's own buffers hold: while the screen shows a client's memory, our buffers are
-not a description of it, and the first composited frame after the screen comes back
-must paint whole (the same rule a lost frame gets, D84).
+COMPOSITOR supplies the scene, and this is the presenter half of MAKE-VT-FRAME-HOOKS.
+Returns (values EVENT DIRECT-P): the flip's event or :LOST, and true when the frame was the
+client's buffer rather than the compositor's own.
+
+Engaging and disengaging both forget what this output's own buffers hold: while the screen
+shows a client's memory, our buffers are not a description of it, and the first composited
+frame after the screen comes back must paint whole (the same rule a lost frame gets).
 
 A direct frame is still a frame: the sequence advanced in the preparer and the flip is
 counted here, so sequence minus flips stays 0 across the transition and a stall cannot
@@ -1368,7 +1401,7 @@ hide in it."
          (if (null framebuffer)
              ;; No framebuffer: either a buffer with no plane list, or the card refused
              ;; to name it (ENSURE-VT-DIRECT-FRAMEBUFFER keeps the reason).  Either way
-             ;; the frame composites, and the reason is said once (D119).
+             ;; the frame composites, and the reason is said once.
              (progn (when (vt-output-direct-import-note output)
                       (vt-note-direct-refusal output :import
                                               (vt-output-direct-import-note output)))
@@ -1386,14 +1419,14 @@ hide in it."
                      (setf (vt-output-direct-p output) t)
                      (incf (vt-output-direct-frames output))
                      ;; The framebuffer this frame replaced is off the plane now, and
-                     ;; only now (D125).
+                     ;; only now.
                      (vt-release-retired-framebuffers output)
                      (values event t))
                  (drm:drm-error (condition)
                    ;; A flip of a client's buffer can be refused where a flip of ours is
                    ;; not: the layout, the plane's scaling limits, a tiled framebuffer the
                    ;; plane will not take.  It is a lost frame and a composited one after
-                   ;; it, never the end of the session (D121).
+                   ;; it, never the end of the session.
                    (forget-vt-screen-contents output)
                    (incf (vt-output-lost-frames output))
                    (cond
@@ -1407,7 +1440,7 @@ hide in it."
                       ;; Remembering the buffer would retire memory that the next attempt
                       ;; can pin -- measured on card1, where the first two engage flips of
                       ;; a 4K client were refused ENOSPC and the frames after them went
-                      ;; straight to the plane (D134).
+                      ;; straight to the plane.
                       (vt-note-direct-refusal
                        output :room
                        (format nil "~A (~A)" (princ-to-string condition)
@@ -1433,11 +1466,11 @@ hide in it."
        (values (vt-output-present-composited output) nil)))))
 
 (defun vt-note-screen-loss (output condition)
-  "Say what the screen refused to take, once in a run; count the frame lost.
+  "Say what OUTPUT's screen refused to take, once in a run; count the frame lost.
 
-The lost frame is D84's, the sentence is D123's: a run whose `lost=' climbs with nothing in
-the log is a run nobody can diagnose, and the two ways a frame is lost -- the screen was
-taken away, or the card refused the commit -- have different answers."
+CONDITION is the error the card answered.  A run whose `lost=' climbs with nothing in the
+log is a run nobody can diagnose, and the two ways a frame is lost -- the screen was taken
+away, or the card refused the commit -- have different answers.  Returns :LOST."
   (unless (vt-output-screen-loss-note output)
     (let ((note (princ-to-string condition)))
       (setf (vt-output-screen-loss-note output) note)
@@ -1448,13 +1481,14 @@ taken away, or the card refused the commit -- have different answers."
 (defun vt-output-present (output &key (timeout-ms 1000))
   "Present the frame drawn into OUTPUT's next buffer: its event, or :LOST.
 
+TIMEOUT-MS (default 1000) bounds how long the flip's completion is waited for.
+
 A frame is *lost*, and not an error, when the card stopped being ours between
 drawing it and showing it.  A VT switch takes DRM master in the kernel before the
 seat's disable callback arrives, so in that window a flip's commit answers EACCES,
 and a flip that was already queued never has its completion delivered.  Either way
 the frame will not be shown, neither is a fault in this compositor, and a session that
-died on one would be a session a person could not switch away from -- which is exactly
-what happened the first time a 60 fps client was soaked on a VT (D84).
+died on one would be a session a person could not switch away from.
 
 Losing a frame is *visible*, and that is what keeps this from hiding a stall: the
 output counts it (`lost=' in the statistics line), the frame log says `flip=lost',
@@ -1475,22 +1509,22 @@ has to see."
               (eq :await-flip (drm:drm-error-operation condition)))
           (progn (forget-vt-screen-contents output)
                  ;; Said once, because a screen that loses every frame and a screen that
-                 ;; loses none read the same in a statistics line except for one number
-                 ;; (D123).  A VT switch is the ordinary case; a completion that never
+                 ;; loses none read the same in a statistics line except for one number.
+                 ;; A VT switch is the ordinary case; a completion that never
                  ;; comes is not, and this is the only place it was ever decided.
                  (vt-note-screen-loss output condition))
           (error condition)))))
 
 ;;; ---------------------------------------------------------------------------
-;;; The pointer on the cursor plane (D83)
+;;; The pointer on the cursor plane
 ;;; ---------------------------------------------------------------------------
 ;;
 ;; A DRM session that has a cursor plane can stop drawing the pointer into the frame
 ;; at all: the plane composites it over whatever the CRTC is scanning, and moving it
 ;; is one commit that costs neither a client's pixels nor a frame.  The compositor
 ;; asks a *mover* -- this section is the one that answers -- and the answer is
-;; allowed to be no: a client's cursor image that is a dma-buf, or turned by a
-;; wl_surface transform, or bigger than the plane, is drawn by the scene instead.
+;; allowed to be no: a cursor image turned by a wl_surface transform, larger than the
+;; plane's picture, or one the card will not name is drawn by the scene instead.
 ;;
 ;; What the plane shows is exactly what the software cursor would have drawn, which
 ;; is the invariant that keeps the two paths from being two pointers: the same image
@@ -1501,9 +1535,8 @@ has to see."
   "A framebuffer id naming BUFFER, a client's cursor dma-buf, to OUTPUT's cursor plane.
 
 Imported once per image and released when the image changes or the plane stops
-showing it (D99), which is D98's lifetime rule applied to the pointer.  A buffer the
-plane cannot scan answers NIL and the scene draws the pointer, as every refusal in
-this area does (D83)."
+showing it.  A buffer the plane cannot scan answers NIL and the scene draws the
+pointer, as every refusal in this area does."
   (or (and (eq buffer (vt-output-cursor-buffer output))
            (vt-output-cursor-framebuffer output))
       (let* ((scanout (vt-output-scanout output))
@@ -1564,10 +1597,10 @@ rather than being approximated: the software path draws those correctly."
          (surface (scene:scene-cursor-surface scene)))
     (cond
       ;; Visibility first, for both shapes: the compositor says whether a pointer is
-      ;; seen at all (a nested session's parent draws one, D39), and a plane that
+      ;; seen at all (a nested session's parent draws one), and a plane that
       ;; respected it only for the built-in arrow would leave a client's hidden
       ;; pointer on the screen while the frame was told to paint none -- the "stuck
-      ;; pointer" shape D83 wrote the mover to avoid (D111).
+      ;; pointer" shape the mover exists to avoid.
       ((and (headless:compositor-cursor-visible-p compositor)
             (scene:client-cursor-usable-p surface)
             (zerop (or (srv:surface-buffer-transform surface) 0)))
@@ -1581,8 +1614,8 @@ rather than being approximated: the software path draws those correctly."
                      (max 1 (or (srv:surface-buffer-scale surface) 1))
                      (scene:scene-cursor-hotspot-x scene)
                      (scene:scene-cursor-hotspot-y scene))
-                 ;; A GPU client's pointer image is a dma-buf, and since D95/D96 the
-                 ;; plane can sample one directly -- no copy, no plane buffer (D99).
+                 ;; A GPU client's pointer image is a dma-buf, and the plane can
+                 ;; sample one directly -- no copy, no plane buffer.
                  (if (and (typep buffer 'render:dmabuf-buffer)
                           (render:buffer-drawable-p buffer))
                      (values :dmabuf buffer
@@ -1604,7 +1637,7 @@ rather than being approximated: the software path draws those correctly."
 
 The compositor calls it before every frame and after every motion, and reads the
 keyword: :PLANE when the cursor plane has the pointer (whether it moved it or hid
-it), :SCENE when it does not and the frame must paint one (D83)."
+it), :SCENE when it does not and the frame must paint one."
   (lambda () (vt-output-sync-cursor output compositor)))
 
 (defun vt-output-sync-cursor (output compositor)
@@ -1624,8 +1657,7 @@ if even hiding fails, the next motion tries again."
     (drm:drm-error (condition)
       (incf (vt-output-cursor-errors output))
       ;; Said once, with the reason: the counter alone leaves "the pointer is never
-      ;; on a plane" with no cause, which is exactly the state D83's cursor work was
-      ;; in on this card (D102).  Once, because the failure repeats per frame.
+      ;; on a plane" with no cause.  Once, because the failure repeats per frame.
       (when (= 1 (vt-output-cursor-errors output))
         (srv:log-message :warn
                          "vt: the cursor plane refused this pointer, painting it instead: ~A"
@@ -1664,8 +1696,8 @@ call would cons per motion (docs/memory-and-rendering.md §11)."
            (labels
                ((painted-once (line &rest arguments)
                   ;; A pointer the plane keeps is a decision, not a refusal, and a
-                  ;; decision nobody can read is what D102 had to fix.  Once per run:
-                  ;; the reason repeats every motion.
+                  ;; decision nobody can read is a counter nobody can act on.  Once per
+                  ;; run: the reason repeats every motion.
                   (unless (vt-output-cursor-explained-p output)
                     (setf (vt-output-cursor-explained-p output) t)
                     (apply #'srv:log-message :info line arguments)))
@@ -1673,7 +1705,7 @@ call would cons per motion (docs/memory-and-rendering.md §11)."
                   ;; IMAGE-WIDTH x IMAGE-HEIGHT are the image's own pixels.  The picture
                   ;; is the smallest whole buffer this plane takes that holds the size
                   ;; the pointer must *appear* at, and UPLOAD fills it -- scaled when
-                  ;; the two differ, direct when they do not (D127).
+                  ;; the two differ, direct when they do not.
                   (unless (drm:drm-cursor-buffer-fits-p scanout image-width image-height)
                     (return-from vt-output-cursor-plane-update :scene))
                   (multiple-value-bind (device-x device-y device-width device-height)
@@ -1687,7 +1719,7 @@ call would cons per motion (docs/memory-and-rendering.md §11)."
                                                                 device-width device-height)))
                       ;; No picture means the pointer is larger than the plane's largest
                       ;; one: the scene draws it, and a plane nobody can see is worse
-                      ;; than a painted pointer (D83).
+                      ;; than a painted pointer.
                       (unless (and picture
                                    (drm:drm-cursor-buffer-fits-p scanout picture picture))
                         (return-from vt-output-cursor-plane-update :scene))
@@ -1731,10 +1763,10 @@ call would cons per motion (docs/memory-and-rendering.md §11)."
                (:dmabuf
                 ;; first = the client's buffer, second/third = its pixel size,
                 ;; fourth = its buffer scale, fifth/sixth = the hotspot.  No upload:
-                ;; the plane samples the client's memory (D99).  What it cannot do is
+                ;; the plane samples the client's memory.  What it cannot do is
                 ;; *pad* that picture, so the size it appears at has to be one the
                 ;; plane takes whole: at least 64x64 and no more than its own
-                ;; capability (D110, D127).
+                ;; capability.
                 (let ((framebuffer (ensure-vt-cursor-framebuffer output first)))
                   (unless (and framebuffer
                                (drm:drm-cursor-buffer-fits-p scanout second third))
@@ -1757,12 +1789,12 @@ call would cons per motion (docs/memory-and-rendering.md §11)."
                         ;; says why.  Not a refusal: nothing was asked.
                         ;;
                         ;; Inside those bounds the picture is the client's own size,
-                        ;; which is why it is offered as-is rather than on D127's ladder
-                        ;; of 64/128/256: the ladder is for pictures *we* choose (and
-                        ;; therefore choose from the sizes that were measured), while
+                        ;; which is why it is offered as-is rather than on the ladder of
+                        ;; 64/128/256 that pictures this code chooses are put on: the
+                        ;; ladder exists because those sizes were measured to work, while
                         ;; this one is a size the client chose.  If the card refuses it
                         ;; the refusal is counted, and the pointer is painted from then
-                        ;; on (D102, D121).
+                        ;; on.
                         (painted-once
                          "vt: the pointer is ~Dx~D on screen and this plane takes ~Dx~D up to ~Dx~D, so it is painted: a GPU pointer image is not scaled here (D127)"
                          device-width device-height
@@ -1790,7 +1822,7 @@ call would cons per motion (docs/memory-and-rendering.md §11)."
 ;;     prepared faster than they reach the card -- a skipped frame is a frame
 ;;     whose pixels are never shown, and a *stale* one is a frame whose pixels are.
 ;;   * BUF and FRONT say where the frame went.  The rule is that a frame is drawn
-;;     where the display is not (D65), so FRONT going 0->1 means the flip landed
+;;     where the display is not, so FRONT going 0->1 means the flip landed
 ;;     on the buffer that was drawn.  FRONT naming the buffer that was *just*
 ;;     drawn while the event's user-data is not the one this flip was stamped
 ;;     with is the other case: our bookkeeping is one flip ahead of the kernel,
@@ -1802,7 +1834,7 @@ call would cons per motion (docs/memory-and-rendering.md §11)."
 ;;     change, recorded for the other buffer), and what this buffer owes because
 ;;     it was not painted last frame.  A REQ that is :FULL on every frame is a
 ;;     backend painting the screen instead of a region; a REQ that is empty while
-;;     CHG is not is a buffer being trusted with pixels it does not have (D61).
+;;     CHG is not is a buffer being trusted with pixels it does not have.
 ;;   * WAIT and GAP are milliseconds: how long the flip's completion took, and how
 ;;     long since the previous one.  A WAIT near zero on a 60 Hz mode is the kernel
 ;;     answering without a vblank -- no tear protection at all -- and a GAP far
@@ -1821,36 +1853,50 @@ call would cons per motion (docs/memory-and-rendering.md §11)."
                                   elapsed damage-area damage-rectangles
                                   client-area client-rectangles cursor
                                   copy copy-area copy-rectangles direct gpu-ms)
-  "One frame as one line; pure, so its shape is a test.
+  "One frame as one line, as a string; pure, so its shape is a test.
 
-FLIP is false for a frame that painted nothing and was not presented.  The two
-user-data numbers are the diagnostic: equal means the completion was this flip's,
-and a smaller one means the wait was satisfied by a flip that came before it.
+FRAME and SEQUENCE are the counts this backend keeps, BUFFER is the scanout buffer the
+frame was drawn into, and FRONT-BEFORE and FRONT-AFTER are the scanout's front index on
+either side of the flip.  DAMAGE, CHANGE, CLIENT and REQUIRED are boxes, :FULL, or NIL:
+what this frame painted, what changed on the screen, what the clients reported, and what
+this buffer owed for the frames it missed.  DAMAGE-AREA, DAMAGE-RECTANGLES, CLIENT-AREA
+and CLIENT-RECTANGLES replace the damage box with pixel counts, and ELAPSED is the
+frame's time in seconds.
 
-CLIENT is what the clients said they painted, which is not CHG: CHG also holds what
-the compositor inferred from a node moving or a buffer being swapped, and a client
-that damages nothing is an empty CLIENT and a whole window of CHG if it swapped
-buffers.
+FLIP is false for a frame that painted nothing and was not presented, and :LOST for a
+frame that was drawn and never reached the screen because the card stopped being ours
+between the two.  Lost is not false: a frame with nothing to show is not presented, and a
+frame that was presented and then taken away was presented.  The distinction is the whole
+of what a lost frame costs, and `flip=lost' is what a screen that vanished mid-frame
+looks like in a log.
 
-COPY is the part of the frame's work done as a copy from the other scanout buffer
-rather than as a composite (D74).  It is a separate field because it is a separate
-claim: a frame that copied a whole window read no client's buffer at all, and printing
-that as PX would make a repair look like the flash it was meant to prevent.
+USER-DATA and EXPECTED-USER-DATA are the diagnostic pair: equal means the completion was
+this flip's, and a smaller USER-DATA means the wait was satisfied by a flip that came
+before it.  KERNEL-SEQUENCE is the device's own count, DRAW-MS and WAIT-MS the drawing
+and flipping times, and GAP-MS the milliseconds since the previous flip.
 
-CURSOR is :PLANE when the pointer was left to the cursor plane rather than painted
-into this frame (D83): a screen whose pointer is composited and a screen whose pointer
-is not are two different sets of pixel costs, and a run of `cursor=plane' frames with
-`px=empty' is what a working hardware pointer looks like in a log.
+CLIENT is what the clients said they painted, which is not CHANGE: CHANGE also holds what
+the compositor inferred from a node moving or a buffer being swapped, and a client that
+damages nothing is an empty CLIENT and a whole window of CHANGE if it swapped buffers.
 
-FLIP is :LOST for a frame that was drawn and never reached the screen because the card
-stopped being ours between the two -- a VT switch, in practice (D84).  It is not false:
-a frame with nothing to show is not presented, and a frame that was presented and then
-taken away was presented.  The distinction is the whole of what a lost frame costs,
-and `flip=lost' is what a screen that vanished mid-frame looks like in a log."
+COPY, COPY-AREA and COPY-RECTANGLES describe the part of the frame's work done as a copy
+from the other scanout buffer rather than as a composite.  It is a separate field because
+it is a separate claim: a frame that copied a whole window read no client's buffer at all,
+and printing that as pixels would make a repair look like the flash it was meant to
+prevent.
+
+CURSOR is :PLANE when the pointer was left to the cursor plane rather than painted into
+this frame: a screen whose pointer is composited and a screen whose pointer is not are two
+different sets of pixel costs, and a run of `cursor=plane' frames with `px=empty' is what
+a working hardware pointer looks like in a log.
+
+DIRECT is true when the frame went straight to the plane from a client's buffer, and
+GPU-MS is the card's own cost of the most recent completed measurement, which is one or
+two frames behind this line and absent when the driver has no timer query."
   (concatenate
    'string
    ;; FRONT is NIL when the screen is showing a client's own buffer: the index is
-   ;; this scanout's, and a direct frame is not one of its buffers (D98).
+   ;; this scanout's, and a direct frame is not one of its buffers.
    (format nil "vt-frame f=~D seq=~D buf=~D front=~@[~D~]->~@[~D~] dmg=~A chg=~A cli=~A req=~A"
            frame sequence buffer front-before front-after
            (format-vt-frame-box damage) (format-vt-frame-box change)
@@ -1860,7 +1906,7 @@ and `flip=lost' is what a screen that vanished mid-frame looks like in a log."
    ;; client changed is the question a stutter or a flash asks.  CPY is the part of
    ;; that work the frame did as a copy from the other scanout buffer rather than a
    ;; composite: a frame that repairs a debt this way read no client buffer at all,
-   ;; which is the difference between a repair and a flash (D74).
+   ;; which is the difference between a repair and a flash.
    (concatenate
     'string
     (cond
@@ -1881,7 +1927,7 @@ and `flip=lost' is what a screen that vanished mid-frame looks like in a log."
 gap=~,1Fms"
                    user-data expected-user-data kernel-sequence
                    (or draw-ms 0.0) (or wait-ms 0.0) (or gap-ms -1.0))))
-   ;; The card's own cost of the most recent *completed* measurement (D136): one or two
+   ;; The card's own cost of the most recent *completed* measurement: one or two
    ;; frames behind this line, because a query waited for is a query that would change
    ;; what it measures.  Absent means no timer query on this driver, which is a
    ;; different statement from zero (and the startup line says which it is).
@@ -1890,7 +1936,7 @@ gap=~,1Fms"
        " cursor=plane"
        " cursor=frame")
    ;; Direct scanout is printed only when it happened: a run that never engaged has
-   ;; no such field, and a run that did says so on exactly the frames it did (D98).
+   ;; no such field, and a run that did says so on exactly the frames it did.
    (if direct " direct=t" "")))
 
 (defun write-vt-frame-line (stream line)
@@ -1900,31 +1946,33 @@ gap=~,1Fms"
   line)
 
 (defun make-vt-frame-hooks (output &key frame-log)
-  "The two functions a compositor needs to render into OUTPUT; values PREPARER PRESENTER.
+  "The hooks a compositor needs to render into OUTPUT: values PREPARER PRESENTER
+REPAIRER.
 
 FRAME-LOG, when given, is a stream this backend writes one line per frame to (see
 FORMAT-VT-FRAME-LINE); it changes nothing else about the frame.
 
-CF's compositor seam (docs/framework.md §2): the preparer answers which target this
-frame draws into and the least that buffer can be trusted to keep, and the presenter
-is told after the pixels are in it, so drawing and flipping stay in that order (D58).
+This is CF's compositor seam (docs/framework.md §2): the preparer answers which target
+this frame draws into and the least that buffer can be trusted to keep, the presenter is
+told after the pixels are in it, so drawing and flipping stay in that order, and the
+repairer is asked what of the debt the frame will not paint.
 
-The second answer is not :FULL every time: each buffer keeps its own debt
+The preparer's second answer is not :FULL every time: each buffer keeps its own debt
 (VT-BUFFER-REPAINT-REGION), the union of the changes of every frame after the one its
 pixels were brought up to date with, and the compositor merges that with what changed
 since its own last frame.  The presenter records the *compositor's* change -- not the
-merged region -- because that is what the other buffer will owe when it comes round
-(D61); a frame with nothing to show does not flip at all, since a flip costs a vblank's
-wait and paints no pixels (D50), and because the debt is accumulated rather than
-remembered for two frames, such a frame also costs no buffer its history (D133).
+merged region -- because that is what the other buffer will owe when it comes round.  A
+frame with nothing to show does not flip at all, since a flip costs a vblank's wait and
+paints no pixels, and because the debt is accumulated rather than remembered for two
+frames, such a frame also costs no buffer its history.
 
-The third value is a *repairer*, and it exists because the repair depends on a question
-the preparer cannot answer: what will this frame paint?  The buffer the display is not
-reading holds exactly the frame this one missed, so the debt is repaired by one copy out
-of it -- no client's buffer is read at a moment that client did not choose, which is what
-a repair that re-composited used to do (D74) -- but only the part the frame's own change
-does not already cover, or a steady animation copies the box it then paints (D75).  So
-the compositor calls the repairer after it has the damage and before it draws.
+The repairer exists because the repair depends on a question the preparer cannot answer:
+what will this frame paint?  The buffer the display is not reading holds exactly the frame
+this one missed, so the debt is repaired by one copy out of it -- no client's buffer is
+read at a moment that client did not choose, which is what re-compositing to repair the
+debt would do -- but only the part the frame's own change does not already cover, or a
+steady animation copies the box it then paints.  So the compositor calls the repairer
+after it has the damage and before it draws.
 
 When the copy is not certainly right (the first frame, after a disable, a skipped frame)
 the answer is NIL and the debt is painted, which is slower and always correct."
@@ -1950,7 +1998,7 @@ the answer is NIL and the debt is painted, which is slower and always correct."
                         (if (eq required :full) :full (render:region-bounds required))
                         ;; Kept as a region and not a box: the repairer subtracts what
                         ;; the frame will paint from it, which is a question about
-                        ;; rectangles (D75).
+                        ;; rectangles.
                         (vt-output-current-required-region output) required
                         (vt-output-current-copied output) nil)
                   (setf (gethash buffer (vt-output-buffer-frames output))
@@ -1988,7 +2036,7 @@ the answer is NIL and the debt is painted, which is slower and always correct."
                     (when present-p
                       ;; A GPU frame is still in flight when the draw calls return;
                       ;; the CRTC reads the buffer, not the renderer, so wait for
-                      ;; the memory before the flip (D71).  A no-op for pixman.
+                      ;; the memory before the flip.  A no-op for pixman.
                       (render:flush-target target)
                       (let ((started (ffi:monotonic-seconds)))
                         (multiple-value-bind (presented direct-p)
@@ -2049,7 +2097,7 @@ the answer is NIL and the debt is painted, which is slower and always correct."
                         ;; report: a `px=empty' frame opens no query, and the number
                         ;; still in hand belongs to a frame several lines back.  A
                         ;; diagnostic that reads "the card took 0.1 ms to do nothing" is
-                        ;; worse than no field at all (D136).
+                        ;; worse than no field at all.
                         :gpu-ms (and (or (eq damage :full)
                                          (not (render:region-empty-p damage)))
                                      (vt-output-gpu-ms output))
@@ -2064,7 +2112,7 @@ the answer is NIL and the debt is painted, which is slower and always correct."
                         :wait-ms wait-ms
                         :gap-ms gap-ms))))))))))))
           ;; The third hook: what of the debt this frame is not going to paint is copied
-          ;; from the other scanout buffer (D74), minus what it will paint (D75).
+          ;; from the other scanout buffer, minus what it will paint.
           (lambda (compositor target damage)
             (declare (ignore compositor))
             (setf (vt-output-current-copied output) nil)
@@ -2083,10 +2131,11 @@ the answer is NIL and the debt is painted, which is slower and always correct."
 (defun install-vt-frame-hooks (compositor output &key frame-log)
   "Wire COMPOSITOR's frames to OUTPUT: which buffer, what to repair, when to flip.
 
-One call rather than three SETFs (D75), because the three hooks are one contract and only
-one of the omissions is visible: a compositor given a preparer and a presenter but no
-repairer still draws correct frames -- it paints the debt instead of copying it -- so it
-is slower by exactly the copy, and nothing on screen says so.  Returns COMPOSITOR."
+FRAME-LOG, when given, is the stream the frame lines are written to.  One call rather
+than three SETFs, because the three hooks are one contract and only one of the omissions
+is visible: a compositor given a preparer and a presenter but no repairer still draws
+correct frames -- it paints the debt instead of copying it -- so it is slower by exactly
+the copy, and nothing on screen says so.  Returns COMPOSITOR."
   (multiple-value-bind (preparer presenter repairer)
       (make-vt-frame-hooks output :frame-log frame-log)
     (setf (headless:compositor-frame-preparer compositor) preparer
@@ -2095,7 +2144,7 @@ is slower by exactly the copy, and nothing on screen says so.  Returns COMPOSITO
     ;; The fourth hook, and the one a frame does not need: it decides whether the
     ;; pointer is a plane's business at all.  Installed here rather than at enable so
     ;; that a VT switch (which destroys the scanout and makes another) does not have
-    ;; to remember it, and answered per call rather than per session (D83).
+    ;; to remember it, and answered per call rather than per session.
     (setf (headless:compositor-cursor-mover compositor)
           (vt-output-cursor-mover output compositor))
     compositor))

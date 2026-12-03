@@ -1,31 +1,46 @@
 ;;;; SPDX-FileCopyrightText: 2026 Edgar Denny
 ;;;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;;;
-;;;; Events: the server half of the generated event generic functions.
+;;;; The server half of the generated event generic functions: sending events to
+;;;; clients.
 ;;;;
 ;;;; On the client, an event generic function means "handle this message".  Here
-;;;; it means "send it": the same generated function, the opposite direction
+;;;; it means "send it": the same generated function, in the opposite direction
 ;;;; (docs/protocol-layer.md §4.3).  A compositor writes
 ;;;;
 ;;;;   (wl-output.mode output 1 1024 768 60000)
 ;;;;
-;;;; and the schema decides the opcode, the argument encoding and whether the
-;;;; bound resource's version is new enough to be told at all.
+;;;; and SEND-EVENT does the rest: the schema supplies the opcode and the
+;;;; argument encoding, and decides whether the bound resource's version is new
+;;;; enough to be told at all.
+;;;;
+;;;; Every method below forwards to SEND-EVENT in schema order.  The protocol
+;;;; rules those calls serve -- the order wl_output events must arrive in, which
+;;;; events name an object the server allocated, how a configure's state array
+;;;; is encoded -- are stated in the section headers.
 
 (in-package #:wayland.server)
 
 ;;; ---------------------------------------------------------------------------
-;;; The one encoder
+;;; The one send path
 ;;; ---------------------------------------------------------------------------
 
 (defun send-event (resource opcode &rest arguments)
-  "Queue event OPCODE on RESOURCE with ARGUMENTS.
+  "Send event OPCODE on RESOURCE, encoding ARGUMENTS in schema order.
 
-Returns true if the event was queued, NIL if it was skipped because the bound
-resource is older than the event's :since -- a v1 wl_output must never receive
-wl_output.name, and the version check belongs here rather than in every
-compositor call site.  Sending to a destroyed resource is also a no-op: the
-object can be destroyed while an event about it is still being produced."
+RESOURCE is the bound resource the event goes out on, OPCODE the event's opcode
+(usually one of the generated +WL-...-+ constants), and ARGUMENTS one value per
+argument of that event, in the order the schema declares.  The message is
+written into the client's output buffer and leaves with the next flush.
+
+Returns T when the event was queued and NIL when it was skipped.  A resource
+older than the event's :since is skipped, because a v1 wl_output must never
+receive wl_output.name; the version check belongs here rather than in every
+compositor call site.  A destroyed resource is skipped too, since the object can
+be destroyed while an event about it is still being produced.
+
+A value of the wrong type for its slot signals an error in this image and
+nothing reaches the wire."
   (when (resource-destroyed-p resource)
     (return-from send-event nil))
   (let* ((interface (resource-interface resource))
@@ -42,8 +57,16 @@ object can be destroyed while an event about it is still being produced."
     t))
 
 (defun encode-event-argument (buffer spec value)
-  "Write VALUE for SPEC.  The values come from us, so the checks are the ones
-that catch *our* bugs: a wrong type is an error in this image, not in the wire."
+  "Write VALUE into BUFFER as the wire argument SPEC describes.
+
+BUFFER is the client's output message buffer and SPEC an argument description
+from the interface metadata.  VALUE is an integer for :INT and :UINT, a
+rational or float for :FIXED, a string for :STRING, a resource for :OBJECT and
+:NEW-ID, an octet vector for :ARRAY and a file descriptor for :FD.
+
+The values come from the server, so the checks are the ones that catch the
+server's own bugs: a wrong type signals an error in this image instead of
+reaching the wire."
   (ecase (arg-type spec)
     (:int (put-int buffer value))
     (:uint (put-uint buffer value))
@@ -88,8 +111,9 @@ that catch *our* bugs: a wrong type is an error in this image, not in the wire."
 (defmethod wl-shm.format ((shm shm) format)
   (send-event shm +wl-shm-format+ format))
 
-;; wl_shm and wl_shm_pool have error *enums*, not events: their failures travel in
-;; wl_display.error, with the interface's own code (see SHM.LISP's rejections).
+;; wl_shm and wl_shm_pool have error *enums* rather than events: a failure
+;; travels in wl_display.error, carrying the interface's own error code (see the
+;; rejections in SHM.LISP).
 
 (defmethod wl-buffer.release ((buffer shm-buffer))
   (send-event buffer +wl-buffer-release+))
@@ -106,9 +130,10 @@ that catch *our* bugs: a wrong type is an error in this image, not in the wire."
 
 ;;; ---------------------------------------------------------------------------
 ;;; wl_output
-;;;;
-;;;; Order is libwayland's and clients rely on it (docs/protocol-layer.md §8):
-;;;; geometry, mode, scale, then name and description, with done strictly last.
+;;;
+;;; Send these in libwayland's order, which clients rely on
+;;; (docs/protocol-layer.md §8): geometry, mode, scale, then name and
+;;; description, with done strictly last.
 ;;; ---------------------------------------------------------------------------
 
 (defmethod wl-output.geometry ((output output)
@@ -135,10 +160,12 @@ that catch *our* bugs: a wrong type is an error in this image, not in the wire."
 ;;; ---------------------------------------------------------------------------
 ;;; xdg-shell
 ;;;
-;;; Two events and a ping.  xdg_toplevel.configure's state list travels as an
-;;; :array of little-endian u32s; SEND-CONFIGURE (XDG-SHELL.LISP) builds it, and
-;;; an empty list is encoded as a zero-length array, which is not the same thing
-;;; as "no configure" and must not be omitted.
+;;; A configure for xdg_surface, xdg_toplevel and xdg_popup, the toplevel close,
+;;; and the wm_base ping.  xdg_toplevel.configure's state list travels as an
+;;; :array of little-endian u32s, which SEND-CONFIGURE (XDG-SHELL.LISP) encodes.
+;;; A toplevel with no states in it sends a zero-length array, which is still a
+;;; configure; it is not the same thing as "no configure", so it must not be
+;;; omitted.
 ;;; ---------------------------------------------------------------------------
 
 (defmethod xdg-surface.configure ((shell xdg-surface) serial)
@@ -160,12 +187,15 @@ that catch *our* bugs: a wrong type is an error in this image, not in the wire."
   (send-event wm-base +xdg-wm-base-ping+ serial))
 
 ;;; ---------------------------------------------------------------------------
-;;; wl_seat, wl_pointer, wl_keyboard, wl_touch (version 4, D27)
+;;; wl_seat, wl_pointer, wl_keyboard and wl_touch at version 4
 ;;;
-;;; Everything here is an event a *backend* causes by injecting input; the seat
-;;; state machine (SEAT.LISP) decides who hears it.  Events newer than the
-;;; resource's version are dropped by SEND-EVENT, so a v4 client never sees a
-;;; v5 `frame` or a v10 `repeated` key even if a future injector asks for one.
+;;; Everything here is an event that a *backend* causes by injecting input; the
+;;; seat state machine (SEAT.LISP) decides who hears it.  SEND-EVENT drops an
+;;; event whose :since is newer than the resource's version, so a v4 client is
+;;; never sent wl_pointer.frame (since 5) even if an injector asks for it.  That
+;;; gate compares versions per event and not per enum value: wl_keyboard.key is
+;;; since 1, so the version that introduced a key state such as `repeated` is
+;;; not checked here.
 ;;; ---------------------------------------------------------------------------
 
 (defmethod wl-seat.capabilities ((binding seat-resource) capabilities)
@@ -222,12 +252,13 @@ that catch *our* bugs: a wrong type is an error in this image, not in the wire."
   (send-event touch +wl-touch-cancel+))
 
 ;;; ---------------------------------------------------------------------------
-;;; The data device (D64)
+;;; The data device
 ;;;
-;;; Two of these events carry an object the *server* created -- data_offer and
-;;; selection name a wl_data_offer the target never asked for by id -- which is
-;;; why they are the first events here whose argument is a resource from the
-;;; server's own id range (docs/protocol-layer.md §3).
+;;; Three of these events carry an object the *server* created: data_offer
+;;; announces a fresh wl_data_offer under a new id, and both enter and selection
+;;; name an offer the target never asked for by id.  Those ids come from the
+;;; server's own id range, so the offer is a resource this side allocated and
+;;; the client first learns of it from the event (docs/protocol-layer.md §3).
 ;;; ---------------------------------------------------------------------------
 
 (defmethod wl-data-source.target ((source data-source) mime-type)

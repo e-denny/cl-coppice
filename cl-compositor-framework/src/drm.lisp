@@ -1,39 +1,40 @@
 ;;;; SPDX-FileCopyrightText: 2026 Edgar Denny
 ;;;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;;;
-;;;; cf.backend.drm v1: the card, what is plugged into it, a dumb buffer, and
-;;;; the screen (docs/framework.md §2, PLAN.md phase 4).
+;;;; The DRM backend: a card, what is plugged into it, a mode, dumb buffers,
+;;;; and the screen (docs/framework.md §2).
 ;;;;
-;;;; Two halves, cut where the kernel cuts them (D54, D55).
+;;;; Two halves, cut where the kernel cuts them.
 ;;;;
-;;;; The first half describes the card and cannot change the screen:
-;;;; enumerating resources, connectors, encoders and CRTCs, picking a mode,
-;;;; creating, mapping and freeing a scanout-sized dumb buffer, and adding and
-;;;; removing a framebuffer all work on a card another process owns, without DRM
-;;;; master, because none of it scans anything out.
+;;;; The first half describes the card and changes nothing on it: enumerating
+;;;; resources, connectors, encoders and CRTCs, picking a mode, creating, mapping
+;;;; and exporting a scanout-sized dumb buffer, and adding and removing a
+;;;; framebuffer.  All of that works on a card another process is presenting on,
+;;;; because none of it scans anything out, which is what makes it safe to run as
+;;;; a probe.
 ;;;;
-;;;; The second half owns the screen: SET MASTER, SETCRTC, PAGE FLIP, and the
-;;;; events the kernel reports when a flip is retired.  Taking master is not a
-;;;; side effect of a probe: a card somebody else is presenting on answers EBUSY,
-;;;; and the caller has to have decided to take the display and to have kept the
-;;;; state needed to give it back (DRM-OPEN-SCANOUT saves it, DRM-CLOSE-SCANOUT
-;;;; restores it).  Which cards a program is willing to do that to is that
-;;;; program's policy, not this module's: the gate and the demo only touch a
-;;;; virtual card unless a person names a real one (D55).
+;;;; The second half owns the screen: SET MASTER, SETCRTC, PAGE FLIP, atomic
+;;;; commits and planes, and the events the kernel reports when a flip is
+;;;; retired.  Taking master is a decision rather than a side effect of a probe:
+;;;; a card somebody else is presenting on answers EBUSY, so the caller has to
+;;;; have decided to take the display and to have kept the state needed to give it
+;;;; back (DRM-OPEN-SCANOUT saves it, DRM-CLOSE-SCANOUT restores it).  Which cards
+;;;; a program is willing to do that to is that program's policy, not this
+;;;; module's; the gate and the demo only touch a virtual card unless a person
+;;;; names a real one.
 ;;;;
-;;;; The shape is libdrm's, but the memory is ours.  Every drmMode* call hands
-;;;; back C memory that the caller has to free, so each one is freed before the
-;;;; next and what survives is a Lisp struct holding numbers and strings.  That is
-;;;; D35's rule -- C never keeps a pointer into a Lisp object, and Lisp never
-;;;; keeps a pointer into C memory -- applied to the kernel's objects instead of
-;;;; pixman's.  The one exception is stated where it happens: a mapped dumb
-;;;; buffer is a mapping we own for as long as the buffer exists.
+;;;; The shape is libdrm's, but the memory belongs to Lisp.  Every drmMode* call
+;;;; hands back C memory that the caller has to free, so each one is freed before
+;;;; the next and what survives is a Lisp struct holding numbers and strings: C
+;;;; never keeps a pointer into a Lisp object, and Lisp never keeps a pointer into
+;;;; C memory.  The one exception is stated where it happens: a mapped dumb
+;;;; buffer is a mapping owned by this module for as long as the buffer exists.
 ;;;;
 ;;;; What is pure is separate from what is a syscall.  Mode selection, refresh
 ;;;; arithmetic, connector naming and status, dumb-buffer geometry, and the
 ;;;; kernel's own view of the card through sysfs are ordinary functions over
-;;;; ordinary values -- which is why those are the ones with unit tests
-;;;; (tests/unit/drm.lisp).  The six kernel calls are a protocol of generic
+;;;; ordinary values, which is why those are the ones with unit tests
+;;;; (tests/unit/drm.lisp).  The kernel calls are a protocol of generic
 ;;;; functions, and the contract above them is plain functions, so a test can
 ;;;; stand in a recording device and see the arguments and the teardown order a
 ;;;; real card would have been given.
@@ -46,12 +47,12 @@
 ;;; The library
 ;;; ---------------------------------------------------------------------------
 ;;
-;; libdrm is a leaf dependency of the hardware path (D4: CFFI for kernel and
-;; driver APIs only), and it is loaded here and nowhere else.  We do not compile
-;; against its headers: the structs below are written out and then checked
-;; against the ABI at load time, because a wrong offset is a silent misread of
-;; kernel memory rather than a link error (the same reason wayland.ffi asserts
-;; its socket structs).
+;; libdrm is a leaf dependency of the hardware path, loaded here and nowhere else;
+;; CFFI exists for kernel and driver APIs only.  Nothing compiles against
+;; libdrm's headers: the structs below are written out and then checked against
+;; the ABI at load time, because a wrong offset is a silent misread of kernel
+;; memory rather than a link error (the same reason wayland.ffi asserts its socket
+;; structs).
 
 (cffi:define-foreign-library libdrm
   (:unix (:or "libdrm.so.2" "libdrm.so")))
@@ -63,9 +64,9 @@
 ;;; ---------------------------------------------------------------------------
 ;;
 ;; Transcribed from xf86drm.h, xf86drmMode.h and libdrm/drm_mode.h.  The field
-;; order is the ABI; the names are ours.  Only the fields this slice reads are
-;; listed, with the tail of each struct kept where a later field is needed, so
-;; that adding a field later is adding a line rather than re-deriving the layout.
+;; order is the ABI; the names are local.  Only the fields this module reads are
+;; listed, with the tail of each struct kept where a further field is needed, so
+;; that adding a field is adding a line rather than re-deriving the layout.
 
 (cffi:defcstruct drm-version
   (major :int)
@@ -192,14 +193,16 @@
   (data :pointer))
 
 (defun check-layouts ()
-  "Refuse to load if a transcribed struct does not match this libdrm's ABI.
+  "Signal an error unless every transcribed struct matches this libdrm's ABI.
 
-The sizes and the three offsets that matter were measured against the headers on
-this machine (drm_version 56, drm_mode_res 80, drm_mode_connector 88,
-drm_mode_encoder 20, drm_mode_info 68, drm_mode_crtc 100, drm_event 8,
-drm_event_vblank 32; mode_info.name at 36, connector.modes at 40, crtc.mode at 28,
-event_vblank.user_data at 8, event_vblank.sequence at 24).  These are 64-bit
-sizes, which is the same assumption wayland.ffi's socket check already makes."
+The sizes and offsets below were measured against the headers on a 64-bit machine
+(drm_version 56, drm_mode_res 80, drm_mode_connector 88, drm_mode_encoder 20,
+drm_mode_info 68, drm_mode_crtc 100, drm_event 8, drm_event_vblank 32;
+mode_info.name at 36, connector.modes at 40, crtc.mode at 28,
+event_vblank.user_data at 8, event_vblank.sequence at 24).  Those are 64-bit
+sizes, the same assumption wayland.ffi's socket check already makes.  A mismatch
+is refused at load time because reading a struct at the wrong offset misreads
+kernel memory silently instead of failing to link."
   (flet ((size (type) (cffi:foreign-type-size type))
          (offset (type slot)
            (cffi:foreign-slot-offset type slot)))
@@ -257,14 +260,14 @@ the pixman target already composites into.")
 
 (defconstant +dumb-buffer-depth+ 24
   "The depth of an ARGB8888 framebuffer: 24 colour bits and 8 that XRGB8888
-ignores.  The kernel wants depth and bpp separately and rejects 32/32 on some
-drivers.")
+ignores.  The kernel wants depth and bits-per-pixel separately and rejects 32/32
+on some drivers.")
 
-; drm_event types as read(2) reports them.
+;; drm_event types as read(2) reports them.
 (defconstant +event-vblank+ #x01)
 (defconstant +event-flip-complete+ #x02)
 
-;; The one page-flip flag this slice asks for: deliver an event when the flip is
+;; The one page-flip flag this module asks for: deliver an event when the flip is
 ;; retired.  Without it a flip is silent and there is nothing to wait for.
 (defconstant +page-flip-event+ #x01)
 
@@ -274,15 +277,15 @@ drivers.")
 (defconstant +event-buffer-size+ 1024)
 
 ;;; ---------------------------------------------------------------------------
-;;; Constants the atomic path adds (D83)
+;;; The atomic path's constants
 ;;; ---------------------------------------------------------------------------
 ;;
-;; Atomic KMS is not a different API so much as the same objects set by *name*:
-;; a request is a list of (object, property, value) triples, and the kernel either
+;; Atomic KMS is less a different API than the same objects set by *name*: a
+;; request is a list of (object, property, value) triples, and the kernel either
 ;; applies all of them or none.  That is why the properties have to be discovered
-;; rather than assumed -- there is no header that says a CRTC has an ACTIVE, a
-;; driver may not have one -- and why the enum values below are read out of the
-;; kernel's own property tables rather than written down here.
+;; rather than assumed -- no header says that a CRTC has an ACTIVE, and a driver
+;; may not have one -- and why the enum values below are read out of the kernel's
+;; own property tables rather than written down here.
 
 ;; drmSetClientCap
 (defconstant +client-cap-universal-planes+ 2
@@ -323,9 +326,9 @@ not set.  It is how a plane's `type' is read and also why it must never be writt
 ;;; ---------------------------------------------------------------------------
 ;;
 ;; One condition for the whole module, with the three things a caller needs to
-;; act on: what we were doing, what the kernel said, and which device.  The errno
-;; is not decoration: EACCES means this user was not given the card, ENOENT means
-;; there is no card, and ENOSPC means the dumb buffer was too big -- three
+;; act on: the operation that failed, what the kernel said, and which device.  The
+;; errno is not decoration: EACCES means this user was not given the card, ENOENT
+;; means there is no card, and ENOSPC means the dumb buffer was too big -- three
 ;; different answers a probe must not merge into "DRM failed".
 
 (define-condition drm-error (error)
@@ -341,19 +344,19 @@ not set.  It is how a plane's `type' is read and also why it must never be writt
                      (drm-error-errno condition)))))
 
 (defun drm-error-not-master-p (condition)
-  "Does CONDITION say this descriptor is not the card's DRM master?
+  "Does CONDITION report that this descriptor is not the card's DRM master?
 
 A commit, a restore or a drop answers EACCES when the kernel does not consider this
-descriptor the master, and at runtime there is one thing that takes master away from a
-running session: a VT switch.  The kernel does it *before* the seat tells userspace --
-logind's pause arrives after the switch has already happened -- so there is a window in
-which the screen is somebody else's and this process has not been told (D84).  An
-EACCES in that window is not a fault in the request; it is the state of the card.
+descriptor the master, and at runtime one thing takes master away from a running
+session: a VT switch.  The kernel does it *before* the seat tells userspace -- logind's
+pause arrives after the switch has already happened -- so there is a window in which
+the screen belongs to somebody else and this process has not been told.  An EACCES in
+that window is not a fault in the request; it is the state of the card.
 
 The predicate is asked of the *condition* rather than of the errno a caller reads for
-itself so that `the card left us' is one definition.  What is deliberately not
-included: EINVAL, which a drop-master answers when nobody holds the master either, and
-which a caller may only explain with other evidence (DRM-CLOSE-SCANOUT does, D84)."
+itself so that `the card left us' has one definition.  EINVAL is deliberately not
+included: a drop-master answers it when nobody holds the master either, and a caller
+can only explain it with other evidence, which DRM-CLOSE-SCANOUT supplies."
   (and (typep condition 'drm-error)
        (eql (drm-error-errno condition) ffi:+eacces+)))
 
@@ -362,7 +365,7 @@ which a caller may only explain with other evidence (DRM-CLOSE-SCANOUT does, D84
 
 `No errno' has to be askable: a missing property and a request that was never sent
 to the kernel fail for reasons the kernel did not name, and reporting whatever
-errno a previous call left behind would be a lie a log would repeat (D83)."
+errno a previous call left behind would be a lie a log would repeat."
   (error 'drm-error :operation operation
                      :errno (if errno-supplied-p errno (ffi:errno))
                      :path path))
@@ -407,10 +410,11 @@ call site."
 (cffi:defcfun ("drmModeGetConnector" %drm-mode-get-connector) :pointer
   (fd :int) (connector-id :uint32))
 
-;; The same question without the probe (D131).  `drmModeGetConnector' forces the kernel
-;; to re-read the monitor's EDID over I2C, which on this card takes up to 185 ms -- a
-;; stall in the compositor's own loop, once per poll, in the middle of a drag.
-;; `drmModeGetConnectorCurrent' answers from the state the kernel already has.
+;; The same question without the probe.  `drmModeGetConnector' forces the kernel
+;; to re-read the monitor's EDID over I2C, which on one card here takes up to 185
+;; ms -- a stall in the compositor's own loop, once per poll, in the middle of a
+;; drag.  `drmModeGetConnectorCurrent' answers from the state the kernel already
+;; has.
 (cffi:defcfun ("drmModeGetConnectorCurrent" %drm-mode-get-connector-current) :pointer
   (fd :int) (connector-id :uint32))
 
@@ -466,7 +470,7 @@ call site."
 ;; driver and the producer agreed on.  That is what a client's dma-buf needs, because
 ;; its memory is tiled or compressed in a way only its modifier describes -- asking
 ;; for it as if it were packed XRGB is a correct-looking picture made of the wrong
-;; bytes (D54's fill-rect bug in a third coat).
+;; bytes.
 (cffi:defcfun ("drmModeAddFB2" %drm-mode-add-fb2) :int
   (fd :int) (width :uint32) (height :uint32) (pixel-format :uint32)
   (handles :pointer) (pitches :pointer) (offsets :pointer) (id :pointer)
@@ -480,14 +484,15 @@ call site."
 ;; DRM_FORMAT_MOD_LINEAR: the layout every dumb buffer has, and the one a dma-buf
 ;; import may still have to name explicitly.
 (defconstant +drm-format-mod-linear+ 0)
-;; ADDFB2's flags: the framebuffer may be used with FB_DAMAGE_CLIPS, which is a
-;; damage report the kernel can skip a full repaint for.  Not asked for yet (D83).
+;; ADDFB2's flags: FB_DAMAGE_CLIPS would let the kernel skip a full repaint from a
+;; damage report.  This module does not request it, so the word is zero.
 (defconstant +drm-mode-fb2-flags-none+ 0)
-;; DRM_MODE_FB_MODIFIERS: (1 << 1), and it is not optional.  drmModeAddFB2WithModifiers'
-;; modifier array only means something when this is set.  Measured on card1 with a real
-;; client buffer: the same tiled framebuffer is refused with EINVAL when the flag is
-;; absent and accepted when it is present (D120).  A driver that accepted it without the
-;; flag would scan tiled memory as linear -- a mosaic rather than an error.
+;; DRM_MODE_FB_MODIFIERS: (1 << 1), and it is not optional.
+;; drmModeAddFB2WithModifiers' modifier array only means something when this is set.
+;; Measured on card1 with a real client buffer: the same tiled framebuffer is refused
+;; with EINVAL when the flag is absent and accepted when it is present.  A driver that
+;; accepted it without the flag would scan tiled memory as linear -- a mosaic rather
+;; than an error.
 (defconstant +drm-mode-fb-modifiers+ (ash 1 1))
 
 (defun drm-fb2-flags (modifier)
@@ -517,7 +522,7 @@ separate kernel paths, and a modifier without the flag is a request the kernel r
   (fd :int) (crtc-id :uint32) (framebuffer-id :uint32)
   (flags :uint32) (user-data :pointer))
 
-;; The legacy cursor ioctls, which are the asynchronous pair (D129).
+;; The legacy cursor ioctls, which are the asynchronous pair.
 ;;
 ;; They exist for exactly one reason: a pointer that follows a hand cannot wait for a
 ;; vblank in the ioctl that moves it.  The kernel translates both into the same plane
@@ -532,7 +537,7 @@ separate kernel paths, and a modifier without the flag is a request the kernel r
   (fd :int) (crtc-id :uint32) (x :int) (y :int))
 
 ;;; ---------------------------------------------------------------------------
-;;; The atomic path's entry points (D83)
+;;; The atomic path's entry points
 ;;; ---------------------------------------------------------------------------
 ;;
 ;; All of them are libdrm helpers rather than raw ioctls, for the reason the mode
@@ -724,8 +729,8 @@ compares it with a CRTC's index rather than with its id."
 
 BUFFER-ID 0 means the pipeline is off.  MODE is the timing it is programmed with
 and MODE-VALID-P says whether the kernel thinks that timing is real.  Reading
-this needs no master, which is what makes it useful: it is the state the next
-slice has to put back when it gives the screen back."
+this needs no master, which is what makes it useful: it is the state a scanout has
+to put back when it gives the screen back."
   (id 0 :type (unsigned-byte 32))
   (buffer-id 0 :type (unsigned-byte 32))
   (x 0 :type (unsigned-byte 32))
@@ -770,10 +775,10 @@ slice has to put back when it gives the screen back."
 ;;; Hotplug: the same question asked twice
 ;;;
 ;;; The kernel's hotplug is a udev change event, and this project has no udev
-;;; dependency (D4 names the libraries it uses, and udev is not one).  What a card
-;;; *is* willing to answer at any time, without master, is GETRESOURCES and
-;;; GETCONNECTOR -- so "did a cable move?" is asked, not delivered (D62).  The
-;;; answer is reduced to a value two calls compare with EQUAL.
+;;; dependency: CFFI covers kernel and driver APIs only.  What a card *is* willing
+;;; to answer at any time, without master, is GETRESOURCES and GETCONNECTOR -- so
+;;; "did a cable move?" is asked, not delivered.  The answer is reduced to a value
+;;; two calls compare with EQUAL.
 
 (defun drm-mode-key (mode)
   "The part of MODE that changes what a screen looks like."
@@ -803,7 +808,7 @@ never reports a disconnect."
 ;;; The device
 ;;; ---------------------------------------------------------------------------
 
-;;; The two numbers linux-dmabuf feedback needs (D134).  A client matches the dev_t in a
+;;; The two numbers linux-dmabuf feedback needs.  A client matches the dev_t in a
 ;;; tranche against the DRM nodes it can open, so it has to be the number the kernel gave
 ;;; the node -- stat(2)'s st_rdev -- and the render node has to be the one belonging to the
 ;;; same card, which is the kernel's own topology in /sys, not a guess from the name.
@@ -838,7 +843,7 @@ GPUs gets the one that belongs to the card that was opened."
   "The sampling device's dev_t for the GPU behind CARD-PATH, or NIL when there is none.
 
 This is MAIN-DEVICE in linux-dmabuf feedback: the device buffers are imported to and
-sampled from, which on this stack is the render node Mesa renders on (D134)."
+sampled from, which on this stack is the render node Mesa renders on."
   (let ((path (drm-render-node-path card-path)))
     (and path (ffi:device-number path))))
 
@@ -855,11 +860,11 @@ sampled from, which on this stack is the render node Mesa renders on (D134)."
    (event-leftovers :initform nil :accessor drm-device-event-leftovers)
    (flips :initform 0 :accessor drm-device-flips)
    ;; Whether this descriptor's driver does atomic commits: :UNKNOWN until asked,
-   ;; then the kernel's answer (D83).
+   ;; then the kernel's answer.
    (atomic-p :initform :unknown :accessor drm-device-atomic-p)
    ;; Per-object property tables, per-property descriptions, and the plane list.
    ;; All three are fixed for the life of the card's objects, which is why they are
-   ;; caches rather than queries; DRM-FORGET-PROPERTIES is the way out (D83).
+   ;; caches rather than queries; DRM-FORGET-PROPERTIES is the way out.
    (property-cache :initform (make-hash-table :test #'equal)
                    :reader drm-device-property-cache)
    (property-detail-cache :initform (make-hash-table :test #'eql)
@@ -896,17 +901,20 @@ others, and a half event must not be parsed as a whole one."))
 
 Not the same question as DRM-DEVICE-OPEN-P, which is this object's own bookkeeping.
 The seat closes a device's descriptor itself at a VT switch, before this compositor's
-disable hook runs (D86), and nothing tells the DRM object: it still holds the number.
-A teardown that asks the bookkeeping takes a closed number to the kernel and gets EBADF
+disable hook runs, and nothing tells the DRM object: it still holds the number.  A
+teardown that asks the bookkeeping takes a closed number to the kernel and gets EBADF
 back; one that asks the descriptor learns the truth.  A generic function because it is
-a kernel fact and a recording device has to be able to answer it (D85)."))
+a kernel fact and a recording device has to be able to answer it."))
 
 (defmethod drm-descriptor-open-p ((device drm-device))
   (let ((fd (drm-device-fd device)))
     (and (integerp fd) (not (minusp fd)) (ffi:fd-open-p fd))))
 
 (defun close-drm-device (device)
-  "Close DEVICE's descriptor.  Idempotent, like every Close in this project."
+  "Close DEVICE's descriptor.
+
+Closing a descriptor that is already closed does nothing, so a teardown may call
+this unconditionally.  Returns no values."
   (when (drm-device-open-p device)
     (ffi:close-fd (drm-device-fd device))
     (setf (drm-device-fd device) nil))
@@ -927,18 +935,18 @@ if the version ioctl fails, so a failed open never leaves a descriptor behind."
   "Adopt an already-open DRM descriptor and read what it says about itself.
 
 This is how a compositor gets a card that a seat holds: libseat opens the node on
-its behalf and hands over the descriptor, and the compositor does not open the
-node itself -- while a seat owns the session the descriptor is the only handle
-that survives a VT switch, and opening the path again asks for a second,
-unentitled view of the same card (D56, the TakeDevice route).  FD is taken over:
-CLOSE-DRM-DEVICE closes it, and a caller closes it itself only if this signals.
+its behalf and hands over the descriptor, so the compositor does not open the node
+itself.  While a seat owns the session the descriptor is the only handle that
+survives a VT switch, and opening the path again asks for a second, unentitled view
+of the same card.  FD is taken over: CLOSE-DRM-DEVICE closes it, and a caller closes
+it itself only if this signals.
 
-PATH is what the descriptor refers to, for messages; the default says this
-process did not open it by name.  ATTRIBUTES is the kernel's answer, and NIL
-means ask the kernel.  A test supplies it to adopt a descriptor with no card
-behind it, the same way a recording device stands in for the kernel's other
-calls: what is left to prove here is the handover, and a handover is counted in
-descriptors, not in driver strings."
+PATH names what the descriptor refers to, for messages; the default says this
+process did not open it by name.  ATTRIBUTES is the kernel's answer, and NIL means
+ask the kernel.  A test supplies it to adopt a descriptor with no card behind it, the
+same way a recording device stands in for the kernel's other calls: what is left to
+prove here is the handover, and a handover is counted in descriptors, not in driver
+strings."
   (unless (and (integerp fd) (not (minusp fd)))
     (drm-failed 'open-from-fd :errno ffi:+ebadf+ :path path))
   (adopt-drm-device fd path :attributes attributes))
@@ -1050,9 +1058,9 @@ that supplied ATTRIBUTES itself has already said what the descriptor is."
 (defun write-mode-info (mode pointer)
   "Write MODE into the ::STRUCT DRM-MODE-INFO at POINTER.
 
-Every field is written, including the ones this slice never looks at (the sync
-edges, hskew, vscan): left at whatever the allocator had, a mode is not the mode
-we chose."
+Every field is written, including the ones this module never looks at (the sync
+edges, hskew, vscan): left at whatever the allocator had, the struct is not the mode
+that was chosen."
   (unless (cffi:pointerp pointer)
     (error "write-mode-info needs a foreign pointer, got ~S" pointer))
   (labels ((put (name value)
@@ -1104,11 +1112,11 @@ without a constant that might itself be wrong."
         collect (cffi:mem-aref pointer :uint32 index)))
 
 (defun read-connector (fd id &key (probe t))
-  "One connector as a DRM-CONNECTOR, or NIL if it went away while we looked.
+  "One connector as a DRM-CONNECTOR, or NIL if it went away while it was read.
 
 PROBE asks the kernel to re-read the monitor (EDID over I2C), which is what a caller that
 is about to *program* a screen wants and what a once-a-second hotplug poll must not pay:
-the cached state answers \"is the cable still there\" just as well (D131)."
+the cached state answers \"is the cable still there\" just as well."
   (let ((connector (if probe
                        (%drm-mode-get-connector fd id)
                        (%drm-mode-get-connector-current fd id))))
@@ -1182,7 +1190,7 @@ the cached state answers \"is the cable still there\" just as well (D131)."
   "Enumerate DEVICE.  Signals DRM-ERROR when the resource query fails.
 
 PROBE is passed to every connector: true for a caller that will program the screen, NIL
-for the hotplug poll (D131)."
+for the hotplug poll."
   (let ((resources (%drm-mode-get-resources (device-fd device))))
     (when (cffi:null-pointer-p resources)
       (drm-failed 'drm-mode-get-resources :path (drm-device-path device)))
@@ -1209,7 +1217,7 @@ for the hotplug poll (D131)."
       (%drm-mode-free-resources resources))))
 
 ;;; ---------------------------------------------------------------------------
-;;; Properties, planes and atomic commits (D83)
+;;; Properties, planes and atomic commits
 ;;; ---------------------------------------------------------------------------
 ;;
 ;; Everything up to here speaks the legacy API: one ioctl per object, one object
@@ -1243,8 +1251,8 @@ for the hotplug poll (D131)."
 
 libdrm's Set helpers answer 0 on success and a negative errno on failure, which is
 the opposite of the question being asked: a `plusp' here would report every driver
-that said yes as one that said no, and the fallback would be the only path anybody
-ever measured (it was, for one probe run)."
+that said yes as one that said no, so the fallback would be the only path anybody
+ever measured."
   (zerop (%drm-set-client-cap (device-fd device) capability value)))
 
 (defun drm-atomic-available-p (device)
@@ -1286,7 +1294,7 @@ of (id . value), in the kernel's order.
 One call, no cache: this is the syscall DRM-PROPERTY-TABLE is a cache *of*, and
 splitting the two is what makes the cache testable -- the recording devices in the
 tests answer it, count it, and can therefore say whether a second frame asked the
-kernel again (D85).")
+kernel again.")
   (:method ((device drm-device) object-id object-type)
     (let ((properties (%drm-mode-object-get-properties
                        (device-fd device) object-id object-type)))
@@ -1311,23 +1319,22 @@ kernel again (D85).")
 
 Cached on the device: the property set of an object is fixed for its lifetime, and
 a frame that asked the kernel for a CRTC's property list would be a syscall per
-property per frame, which is how a compositor spends 4% of a core on a syscall.
+property per frame, which is how a compositor spends 4% of a core on syscalls.
 
 :VALUE is what the kernel says the property is *now*, which is what an immutable
-property has to be read for: a plane's `type' is a number in an enum table, and the
-entry per kind of plane means the value is what says which kind this one is --
-looking up a name would answer for whichever plane we asked about last."
+property has to be read for: a plane's `type' is a number in an enum table, where
+the number says which kind of plane this one is, and a name looked up from the enum
+table would answer for whichever plane was asked about last."
   (let* ((cache (drm-device-property-cache device))
          ;; Keyed by the object *and* the type it was asked about: drmModeObject's
          ;; id space is shared, and asking for a plane's properties as if it were a
          ;; connector answers with the plane's list -- which the cache would then
-         ;; hand to a caller that asked the right question (D83).
+         ;; hand to a caller that asked the right question.
          ;;
-         ;; The key is a cons and the table is EQUAL, which is not a detail: it was
-         ;; EQL, every lookup built a fresh cons that could never be EQL to a stored
-         ;; one, so the cache missed every time and grew an entry per query -- six a
-         ;; frame, each with a table of eleven properties, which is a soak's 20 KB a
-         ;; frame and a kernel read per property per frame as well (D85).
+         ;; The key is a cons and the table is EQUAL.  That is not a detail: a fresh
+         ;; cons is built per lookup and can never be EQL to a stored one, so an EQL
+         ;; table would miss every time, keep a kernel read per property per frame,
+         ;; and grow an entry per query.
          (key (cons object-id object-type)))
     (or (gethash key cache)
         (setf (gethash key cache)
@@ -1385,15 +1392,15 @@ back NIL, which is a hotplug between two calls and not an error."
         :value))
 
 ;;; ---------------------------------------------------------------------------
-;;; Property blobs: IN_FORMATS and what a plane will actually scan (D96)
+;;; Property blobs: IN_FORMATS and what a plane will actually scan
 ;;; ---------------------------------------------------------------------------
 ;;
 ;; A plane that accepts a fourcc may not accept every layout that fourcc can be
 ;; stored in.  IN_FORMATS is the kernel's answer -- a blob of formats and, per
 ;; modifier, the subset of those formats it may be used with -- and the difference
-;; matters for direct scanout: a GPU client hands us a tiled, compressed buffer whose
+;; matters for direct scanout: a GPU client hands over a tiled, compressed buffer whose
 ;; modifier is the only thing that says how to read it, and "XRGB8888 is supported"
-;; would let us name a framebuffer that scans the wrong bytes.  Linear is one value
+;; would let a framebuffer be named that scans the wrong bytes.  Linear is one value
 ;; among many (DRM_FORMAT_MOD_LINEAR, 0), and DRM_FORMAT_MOD_INVALID means "no
 ;; modifier was given at all".
 
@@ -1404,8 +1411,8 @@ back NIL, which is a hotplug between two calls and not an error."
    "BLOB-ID's bytes on DEVICE, or NIL when the kernel no longer has that blob.
 
 A blob may be destroyed between the property read and this call -- a mode changed, a
-plane re-created -- so NIL is an answer rather than an error.  A generic function for
-D85's reason: it is a kernel read and a recording device has to be able to answer it."))
+plane re-created -- so NIL is an answer rather than an error.  A generic function
+because it is a kernel read and a recording device has to be able to answer it."))
 
 (defmethod drm-property-blob-octets ((device drm-device) blob-id)
   (when (and (integerp blob-id) (plusp blob-id))
@@ -1475,8 +1482,8 @@ buffer as supported in the wrong format, and nothing on screen would say so."
 
 NIL when the plane has no IN_FORMATS property, which a driver that does not do atomic
 commits answers -- and then nothing here may assume a layout is supported.  A generic
-function because it is a kernel read and a recording device has to be able to answer it
-(D85)."))
+function because it is a kernel read and a recording device has to be able to answer
+it."))
 
 (defmethod drm-plane-in-formats ((device drm-device) plane-id)
   (let ((blob-id (drm-property-value device plane-id "IN_FORMATS"
@@ -1528,10 +1535,10 @@ selection rule used."
   "One plane: what it is for, which CRTCs may drive it, and what it can sample.
 
 TYPE comes from the plane's own `type' property (immutable, and the kernel's word
-for it), not from its position in the list.  POSSIBLE-CRTICS is the mask over CRTC
-*indices* in the resources array, which is the same encoding an encoder's possible
-mask uses -- and the same index arithmetic, so DRM-PLANE-FOR-CRTC and
-DRM-CONNECTOR-CRNCS answer the same question the same way."
+for it), not from its position in the list.  POSSIBLE-CRTCS is the mask over CRTC
+*indices* in the resources array, the same encoding an encoder's possible mask uses
+-- and the same index arithmetic, so DRM-PLANE-FOR-CRTC and DRM-CONNECTOR-CRTCS
+answer the same question the same way."
   (id 0 :type (unsigned-byte 32))
   (type :unknown :type keyword)
   (possible-crtcs 0 :type (unsigned-byte 32))
@@ -1590,7 +1597,7 @@ planes and a cursor plane looks like a thing the card does not have."
   "The first plane of TYPE that may drive CRTC-ID, or NIL when the card has none.
 
 The mask is over the *index* of the CRTC in the resources array, which is the same
-order DRM-INVENTORY keeps and the same rule DRM-CONNECTOR-CRNCS follows for
+order DRM-INVENTORY keeps and the same rule DRM-CONNECTOR-CRTCS follows for
 encoders: a mask is a set of positions, and a position is not an id."
   (let* ((inventory (drm-inventory device))
          (index (position crtc-id (mapcar #'drm-crtc-id (drm-inventory-crtcs inventory)))))
@@ -1623,7 +1630,7 @@ once at commit.  Freeing it here is the only thing that can leak."
        (%drm-mode-atomic-free ,request))))
 
 (defvar *atomic-commit-watching* nil
-  "Whether the commit being built keeps a record of what it names (D103).
+  "Whether the commit being built keeps a record of what it names.
 
 A kernel that refuses an atomic commit answers EINVAL and nothing else, naming no
 property and no value -- so the request is the only evidence there is, and a request is
@@ -1653,7 +1660,7 @@ zero where a property should be is a modeset the kernel would accept and a scree
 that would not come on, and a refusal to try is the honest alternative.
 
 The triple is also recorded on *ATOMIC-COMMIT-TRAIL* when something is watching, so a
-commit the kernel refuses can say what it asked for (D103)."
+commit the kernel refuses can say what it asked for."
   (note-atomic-property object-id object-type property-name value)
   (let ((property-id (drm-property-id device object-id property-name
                                       :object-type object-type)))
@@ -1702,7 +1709,7 @@ FLAGS is a combination of +PAGE-FLIP-EVENT+, +ATOMIC-TEST-ONLY+,
                                         (cffi:make-pointer (or user-data 0)))))
     (when (minusp result)
       ;; EINVAL names nothing.  The trail names everything the request asked for, which
-      ;; is the only evidence a refusal of this kind leaves (D103).
+      ;; is the only evidence a refusal of this kind leaves.
       (when *atomic-commit-trail*
         (wayland.server:log-message
                          :warn "vt: the card refused an atomic commit (errno ~D); it named: ~A"
@@ -1713,7 +1720,7 @@ FLAGS is a combination of +PAGE-FLIP-EVENT+, +ATOMIC-TEST-ONLY+,
   (values))
 
 ;;; ---------------------------------------------------------------------------
-;;; Modesets and flips, atomically (D83)
+;;; Modesets and flips, atomically
 ;;; ---------------------------------------------------------------------------
 ;;
 ;; A modeset and a flip are the same operation at two sizes: one commit that names
@@ -1802,9 +1809,9 @@ DRM-AWAIT-FLIP can tell this completion from an older one."
 ;;
 ;; A dumb buffer is the only kind of framebuffer a card without a GPU driver (or
 ;; without EGL) needs: the kernel allocates a linear chunk of memory, hands back
-;; a handle, a pitch and a size, and lets us mmap it.  Then the pixels are ours
-;; to write with pixman, and a framebuffer object names that memory so a CRTC
-;; can scan it out.
+;; a handle, a pitch and a size, and lets the caller mmap it.  Then the pixels
+;; belong to this process to write with pixman, and a framebuffer object names that
+;; memory so a CRTC can scan it out.
 ;;
 ;; Three resources, and the order they are released in is the contract:
 ;;
@@ -1823,7 +1830,7 @@ DRM-AWAIT-FLIP can tell this completion from an older one."
    (bits-per-pixel :initarg :bits-per-pixel :reader dumb-buffer-bits-per-pixel)
    ;; 24 for a scanout buffer (XRGB8888: the fourth byte is padding) and 32 for a
    ;; cursor (ARGB8888: the fourth byte is the pointer's transparency).  ADDFB takes
-   ;; depth and bpp separately and the pair is what picks the format (D83).
+   ;; depth and bpp separately and the pair is what picks the format.
    (depth :initarg :depth :initform +dumb-buffer-depth+ :reader dumb-buffer-depth)
    (handle :initarg :handle :reader dumb-buffer-handle)
    (pitch :initarg :pitch :reader dumb-buffer-pitch)
@@ -1832,7 +1839,7 @@ DRM-AWAIT-FLIP can tell this completion from an older one."
    (framebuffer-id :initform nil :accessor dumb-buffer-framebuffer-id)
    ;; The dma-buf descriptor this buffer was exported as, if a GPU renderer asked for
    ;; one.  Opened once and closed when the buffer dies: reopening it every frame
-   ;; would leak a descriptor per frame (D71).
+   ;; would leak a descriptor per frame.
    (dmabuf-fd :initform nil :accessor dumb-buffer-dmabuf-fd))
   (:documentation
    "A linear 32-bit image the kernel allocated for us, its mapping, and the
@@ -1936,7 +1943,7 @@ infinite loop."
     (parse-drm-events-from-pointer (cffi:inc-pointer data start) (- end start))))
 
 ;;; ---------------------------------------------------------------------------
-;;; The kernel calls, as a protocol of twelve functions
+;;; The kernel calls, as a protocol of generic functions
 ;;; ---------------------------------------------------------------------------
 ;;
 ;; Two layers, on purpose.  The generic functions below are the *only* place in
@@ -1950,8 +1957,8 @@ infinite loop."
 ;;
 ;; The split exists so that a unit test can stand in a recording device: it
 ;; overrides these and sees exactly the arguments and the order a real card would
-;; have been given, without a card, a kernel, or root (D7: generic functions where
-;; wlroots has vtables).
+;; have been given, without a card, a kernel, or root.  It is the Lisp equivalent of
+;; the vtable wlroots builds these calls around.
 
 (defgeneric drm-inventory (device &key probe)
   (:documentation
@@ -1959,53 +1966,68 @@ infinite loop."
 
 PROBE says whether the kernel may re-read each monitor's EDID.  It defaults to true --
 the right answer for a caller about to program a screen -- and the hotplug poll passes
-NIL, because a probe on this card costs up to 185 ms inside the compositor's loop (D131)."))
+NIL, because a probe on this card costs up to 185 ms inside the compositor's loop."))
 
 (defgeneric drm-claim-dumb (device width height bits-per-pixel)
-  (:documentation "CREATE_DUMB.  Returns (values handle pitch size-bytes)."))
+  (:documentation
+   "CREATE_DUMB: allocate WIDTH x HEIGHT at BITS-PER-PIXEL on DEVICE.
+
+Returns three values: the kernel's GEM HANDLE, the PITCH in bytes and the SIZE in
+bytes.  The memory is not mapped and no framebuffer names it yet."))
 
 (defgeneric drm-map-dumb-memory (device handle size)
-  (:documentation "MAP_DUMB and mmap.  Returns the mapping, read-write."))
+  (:documentation
+   "MAP_DUMB followed by mmap: map HANDLE's SIZE bytes read-write.
+
+Returns the foreign pointer the mapping starts at.  DRM-UNMAP-DUMB-MEMORY releases it."))
 
 (defgeneric drm-unmap-dumb-memory (device buffer)
   (:documentation "munmap BUFFER's mapping."))
 
 (defgeneric drm-allocate-framebuffer (device buffer)
-  (:documentation "ADDFB.  Returns the framebuffer id the kernel assigned."))
+  (:documentation
+   "ADDFB: name BUFFER's memory to a CRTC.  Returns the framebuffer id the kernel
+assigned."))
 
 (defgeneric drm-release-framebuffer (device id)
-  (:documentation "RMFB."))
+  (:documentation "RMFB: drop the framebuffer ID.  The memory it named stays."))
 
 (defgeneric drm-release-dumb (device handle)
   (:documentation "DESTROY_DUMB: frees the memory the handle names."))
 
 (defgeneric drm-query-master (device)
-  (:documentation "IS_MASTER: is DEVICE master right now?  A recording device
-answers from its own slot, which is why the contract asks rather than calling
-DRM-IS-MASTER itself."))
+  (:documentation
+   "IS_MASTER: is DEVICE master right now?
+
+A recording device answers from its own slot, which is why the contract asks rather
+than calling DRM-IS-MASTER itself."))
 
 (defgeneric drm-request-master (device)
-  (:documentation "SET_MASTER.  A card another client is presenting on answers
-EBUSY, which is the kernel's way of refusing to take the screen from it."))
+  (:documentation
+   "SET_MASTER.  A card another client is presenting on answers EBUSY, which is the
+kernel's way of refusing to take the screen from it."))
 
 (defgeneric drm-release-master (device)
   (:documentation "DROP_MASTER: give the card back."))
 
 (defgeneric drm-program-crtc (device crtc-id framebuffer-id x y connector-ids mode)
-  (:documentation "SETCRTC with CONNECTOR-IDS and MODE, or with neither (which
-switches the CRTC off)."))
+  (:documentation
+   "SETCRTC with CONNECTOR-IDS and MODE, which switches the CRTC on, or with neither,
+which switches it off."))
 
 (defgeneric drm-queue-page-flip (device crtc-id framebuffer-id user-data)
-  (:documentation "PAGE_FLIP, asking for the completion event.  Returns before the
-flip is retired: DRM-AWAIT-FLIP is what waits."))
+  (:documentation
+   "PAGE_FLIP, asking for the completion event.
+
+Returns before the flip is retired: DRM-AWAIT-FLIP is what waits, and USER-DATA is
+the stamp the completion carries back."))
 
 (defgeneric drm-read-events (device &key timeout-ms)
-  (:documentation "The next events the kernel has for DEVICE, as plists, or NIL
-after TIMEOUT-MS.
+  (:documentation
+   "The next events the kernel has for DEVICE, as plists, or NIL after TIMEOUT-MS.
 
-One read(2) can hold several events, so what is not consumed is kept on the
-device; a partial record at the end of a read is kept as octets and prepended to
-the next one."))
+One read(2) can hold several events, so what is not consumed is kept on the device; a
+partial record at the end of a read is kept as octets and prepended to the next one."))
 
 ;;; ---------------------------------------------------------------------------
 ;;; The contract
@@ -2019,7 +2041,7 @@ framebuffer id yet.
 
 The driver chooses the pitch, and a pitch below WIDTH x 4 is refused here rather
 than trusted: every pixel access multiplies by it, so a driver answering with a
-narrower pitch would have us write one row over another."
+narrower pitch would make each row write over the previous one."
   (unless (and (plusp width) (plusp height))
     (error "a dumb buffer needs a positive size, got ~Dx~D" width height))
   (multiple-value-bind (handle pitch size) (drm-claim-dumb device width height bits-per-pixel)
@@ -2081,7 +2103,7 @@ can go to a plane at all (direct scanout).  Importing a descriptor this device e
 may name the same GEM object and hand back the same handle number, so a caller must
 compare before releasing: closing a handle it shares with a scanout buffer it still
 needs empties that buffer (DRM-RELEASE-DMABUF-IMPORT).  A generic function because it
-is a kernel call and a recording device has to be able to answer it (D85)."))
+is a kernel call and a recording device has to be able to answer it."))
 
 (defmethod drm-import-dmabuf ((device drm-device) descriptor)
   (cffi:with-foreign-object (handle :uint32)
@@ -2110,7 +2132,7 @@ actually produced and the layout its modifier describes, which is the only way a
 or compressed buffer is scanned as the pixels it holds rather than as their bytes in
 another order.  OFFSET is where the image starts in the buffer, because a client may
 export a plane of a larger allocation.  A generic function so a recording device can
-count framebuffers without a card (D85)."))
+count framebuffers without a card."))
 
 (defmethod drm-add-framebuffer2 ((device drm-device) &key width height fourcc handle pitch
                                               (offset 0) modifier)
@@ -2200,12 +2222,13 @@ SIGBUS waiting for the next render."
 ;; a screen showing freed memory.
 
 (defun drm-refresh-master (device)
-  "What was recorded about DEVICE's master state; the kernel is not asked.
+  "What DRM-TAKE-MASTER and DRM-DROP-MASTER recorded about DEVICE; the kernel is not
+asked.
 
 There is no side-effect-free way to ask: the kernel has no `am I master' ioctl, and
-libdrm's drmIsMaster tries to take master.  So the state is what DRM-TAKE-MASTER and
-DRM-DROP-MASTER recorded -- which is also the only thing closing a scanout needs to
-know, and the reason a refused SET MASTER is not an error this function can hide."
+libdrm's drmIsMaster tries to take master.  So the state is what taking and dropping
+the master recorded -- which is also the only thing closing a scanout needs to know,
+and the reason a refused SET MASTER is not an error this function can hide."
   (drm-device-master-p device))
 
 (defun drm-take-master (device)
@@ -2217,14 +2240,14 @@ seat hands out a descriptor, not the right, and logind is the one that grants it
 does not).  T means the kernel agreed.
 
 The record is the kernel's answer and nothing else, which is why DRM-REFRESH-MASTER
-is not called here: it used to ask libdrm's drmIsMaster, and that is a SET MASTER call
-in disguise, so the `answer' could be yes for a card that had just refused us."
+is not called here: it would ask libdrm's drmIsMaster, and that is a SET MASTER call in
+disguise, so the `answer' could be yes for a card that had just refused."
   (drm-request-master device)
   (setf (drm-device-master-p device) t)
   t)
 
 (defun drm-drop-master (device)
-  "Give DEVICE back, and record that we did.  Idempotent.
+  "Give DEVICE back, and record that it was given back.  Idempotent.
 
 The record is cleared only after the kernel accepted the drop, so a drop that failed
 leaves the device marked master -- which is the truth."
@@ -2281,7 +2304,7 @@ Both branches are real and only one of them takes connectors:
 
 A state that is inconsistent -- a mode with no framebuffer -- is restored as off,
 because that is the nearest legal state to it and the kernel will not accept the
-combination we read."
+combination that was read."
   (let* ((buffer-id (drm-crtc-buffer-id state))
          ;; A saved framebuffer the card no longer lists is a state that cannot be
          ;; put back: the memory belonged to a process that is gone (a crash, a killed
@@ -2290,7 +2313,7 @@ combination we read."
          ;; CRTC naming a framebuffer that no longer exists, and the next session's
          ;; restore would fail on it.  Such a CRTC is restored as off, the same answer
          ;; an inconsistent state gets and for the same reason -- there is nothing
-         ;; left to show (D83).
+         ;; left to show.
          (live-p (or (zerop buffer-id)
                      (member buffer-id
                              (drm-inventory-framebuffers (drm-inventory device)))))
@@ -2386,8 +2409,8 @@ the kernel's and not ours."
 
 vkms is the kernel's virtual KMS: a card with a connector, modes, flips and
 vblank, and no screen on the other end.  It is the only card this project's gate
-and demo will take master from without being told to (D55); a real driver is a
-person's decision, because taking it takes their screen."
+and demo will take master from without being told to; a real driver is a person's
+decision, because taking it takes their screen."
   (member (string-downcase (or name "")) '("vkms") :test #'string=))
 
 (defun drm-connector-crtcs (inventory connector)
@@ -2425,10 +2448,10 @@ one this connector's encoders allow.
 The screen the connector is already on wins over an idle CRTC, and it is not a theft:
 a connector's encoder names the CRTC that drives it, so that CRTC is *this* screen.
 Leaving it to program a second one strands the first, and a modeset that moves a
-connector away while its old CRTC stays active is an inconsistent atomic state -- which
-is exactly what card1 refused with EINVAL before this rule (D104).  With several
-outputs each connector takes its own CRTC this way; a connector attached to none still
-gets an idle one, because then there is nothing of its own to take."
+connector away while its old CRTC stays active is an inconsistent atomic state, which
+one card refuses with EINVAL.  Programming the connector's own CRTC avoids that.  With
+several outputs each connector takes its own CRTC this way; a connector attached to none
+still gets an idle one, because then there is nothing of its own to take."
   (let* ((possible (or (drm-connector-crtcs inventory connector)
                        (mapcar #'drm-crtc-id (drm-inventory-crtcs inventory)))))
     (when crtc-id
@@ -2457,7 +2480,7 @@ gets an idle one, because then there is nothing of its own to take."
                      :reader drm-scanout-saved-connectors)
    (front :initform 0 :accessor drm-scanout-front)
    (frames :initform 0 :accessor drm-scanout-frames)
-   ;; Which way the screen is programmed: atomic (D83) or the legacy SETCRTC and
+   ;; Which way the screen is programmed: atomic or the legacy SETCRTC and
    ;; PAGE_FLIP.  ATOMIC-P is the answer this scanout is using, and ATOMIC-NOTE says
    ;; why when it is NIL -- the driver's lack of the capability, or the condition a
    ;; test commit raised.  A fallback nobody can read is a bug with a workaround.
@@ -2465,52 +2488,53 @@ gets an idle one, because then there is nothing of its own to take."
    (atomic-note :initarg :atomic-note :initform nil :reader drm-scanout-atomic-note)
    ;; The CRTC's primary plane, when the atomic path found one.
    (plane :initarg :plane :initform nil :accessor drm-scanout-plane)
-   ;; What that plane will scan, read once at open (D96): the formats it takes and,
+   ;; What that plane will scan, read once at open: the formats it takes and,
    ;; per modifier, which of those formats.  NIL on the legacy path, where there is no
    ;; plane to ask -- and then direct scanout is not offered, because what would be
    ;; promised to a client is a layout nobody described.
    (in-formats :initarg :in-formats :initform nil :accessor drm-scanout-in-formats)
    (modifiers :initarg :modifiers :initform nil :accessor drm-scanout-modifiers)
-   ;; The CRTC's cursor plane and what draws the pointer on it (D83).
+   ;; The CRTC's cursor plane and what draws the pointer on it.
    (cursor-plane :initarg :cursor-plane :initform nil :reader drm-scanout-cursor-plane)
    (cursor-buffer :initform nil :accessor drm-scanout-cursor-buffer)
    ;; The largest square picture this plane takes, read from the driver's own
-   ;; capability once at open: the ladder a pointer's picture is chosen from (D127).
-   ;; A slot because the question is asked per pointer change, and an ioctl per
-   ;; pointer change is a syscall per motion for an answer that cannot change.
+   ;; capability once at open: the ladder a pointer's picture is chosen from.  A slot
+   ;; because the question is asked per pointer change, and an ioctl per pointer
+   ;; change is a syscall per motion for an answer that cannot change.
    (cursor-picture-max :initarg :cursor-picture-max :initform nil
                        :accessor drm-scanout-cursor-picture-max)
    ;; Evidence for the frame log and the gate: how many times the plane was given a
-   ;; new picture, how many times it was moved, and whether it is showing (D83).
+   ;; new picture, how many times it was moved, and whether it is showing.
    (cursor-uploads :initform 0 :accessor drm-scanout-cursor-uploads)
    (cursor-moves :initform 0 :accessor drm-scanout-cursor-moves)
    (cursor-shown-p :initform nil :accessor drm-scanout-cursor-shown-p)
-   ;; Whether the bisection of a refused cursor commit has been asked already (D106).
-   ;; One probe per scanout: the refusal repeats per frame, and the answer cannot.
+   ;; Whether the bisection of a refused cursor commit has been asked already:
+   ;; one probe per scanout, because the refusal repeats per frame and the answer
+   ;; cannot change.
    (cursor-probed-p :initform nil :accessor drm-scanout-cursor-probed-p)
    ;; The largest image written into the cursor buffer, in pixels: what the buffer
    ;; holds, which is what decides whether a whole-buffer commit shows the pointer at
-   ;; the size the caller asked for (D112).  A slot rather than a local because the
-   ;; upload and the commit are two calls with a frame between them.
+   ;; the size the caller asked for.  A slot rather than a local because the upload and
+   ;; the commit are two calls with a frame between them.
    (cursor-written-width :initform 0 :accessor drm-scanout-cursor-written-width)
    (cursor-written-height :initform 0 :accessor drm-scanout-cursor-written-height)
    (cursor-cleared-p :initform nil :accessor drm-scanout-cursor-cleared-p)
    ;; How many times the buffer had to be cleared, and why: once when it is first
    ;; written and once whenever the picture shrinks.  A count rather than a flag because
-   ;; "the tail was cleared" and "the buffer was made ready" are different facts (D112).
+   ;; "the tail was cleared" and "the buffer was made ready" are different facts.
    (cursor-clears :initform 0 :accessor drm-scanout-cursor-clears)
    ;; How many times the plane's buffer was replaced because the pointer needed a
    ;; different picture size.  Right-sizing a pointer is only a saving if it does not
-   ;; churn, so the number is in the statistics line and a run is the evidence (D127).
+   ;; churn, so the number is in the statistics line and a run is the evidence.
    (cursor-buffer-changes :initform 0 :accessor drm-scanout-cursor-buffer-changes)
    ;; What the last cursor commit cost, the most any commit cost, and how many of them
-   ;; the card made us wait for.  A blocking atomic commit finishes at the vblank that
-   ;; shows it, so on card1 a commit is ~16 ms -- which is fine once a frame and fatal
-   ;; once a motion event (D128).  Numbers, because the lag is otherwise a feeling.
+   ;; the card made the compositor wait for.  A blocking atomic commit finishes at the
+   ;; vblank that shows it, so on one card a commit is ~16 ms -- fine once a frame and
+   ;; fatal once a motion event.  Numbers, because the lag is otherwise a feeling.
    ;; What the legacy cursor ioctls last showed, so a commit that changes nothing sends
    ;; nothing, and whether they refused (a card that will not take them keeps the
    ;; atomic path, and says so once).  HANDLE, WIDTH and HEIGHT are the picture the
-   ;; plane is scanning; X and Y are where it is, in device pixels (D129).
+   ;; plane is scanning; X and Y are where it is, in device pixels.
    (cursor-legacy-handle :initform nil :accessor drm-scanout-cursor-legacy-handle)
    (cursor-legacy-width :initform 0 :accessor drm-scanout-cursor-legacy-width)
    (cursor-legacy-height :initform 0 :accessor drm-scanout-cursor-legacy-height)
@@ -2527,26 +2551,26 @@ gets an idle one, because then there is nothing of its own to take."
    ;; is the screen doing now": on a card with kernel fbdev emulation the console
    ;; re-programs the screen asynchronously when the last master goes, so a caller
    ;; that asked afterwards would be asking about the console's frame, not this
-   ;; scanout's restore (D83).
+   ;; scanout's restore.
    (restored-state :initform nil :accessor drm-scanout-restored-state)
    ;; The condition that said the card had been taken away from under this scanout --
-   ;; a VT switch drops DRM master in the kernel first (D84).  NIL is the ordinary
-   ;; case, and a slot rather than a log line for the same reason the counters above
-   ;; are: what a teardown did about a screen it no longer owned is evidence.
+   ;; a VT switch drops DRM master in the kernel first.  NIL is the ordinary case, and
+   ;; a slot rather than a log line for the same reason the counters above are: what a
+   ;; teardown did about a screen it no longer owned is evidence.
    (master-loss :initform nil :accessor drm-scanout-master-loss)
    ;; Refusals collected while closing a scanout whose card was gone: everything the
-   ;; teardown could not do, kept rather than signalled (D84).
+   ;; teardown could not do, kept rather than signalled.
    (release-refusals :initform nil :accessor drm-scanout-release-refusals)
    ;; The teardown found the descriptor gone before it could ask the card anything:
-   ;; the seat closed it at a VT switch (D86), so there is nothing left to put back
-   ;; and nothing to fail about.  T means "this teardown did no ioctl at all", which
-   ;; is a fact about the screen and the answer to "was the descriptor closed twice".
+   ;; the seat closed it at a VT switch, so there is nothing left to put back and
+   ;; nothing to fail about.  T means "this teardown did no ioctl at all", which is a
+   ;; fact about the screen and the answer to "was the descriptor closed twice".
    (descriptor-closed :initform nil :accessor drm-scanout-descriptor-closed)
    (last-event :initform nil :accessor drm-scanout-last-event)
    (open-p :initform t :accessor drm-scanout-open-p))
   (:documentation
-   "A CRTC we took, the connector it drives, the mode it is programmed with, and
-the buffers we flip between.
+   "A CRTC taken for an output, the connector it drives, the mode it is programmed
+with, and the buffers flipped between.
 
 FRAMES counts completed flips, so it is the frame number the next buffer is chosen
 with.  SAVED-STATE is the CRTC as it was before this object existed -- the thing
@@ -2555,7 +2579,7 @@ closing idempotent and makes presenting a closed scanout an error rather than a
 flip into nowhere.
 
 ATOMIC-P, PLANE and CURSOR-PLANE are how this screen is programmed: one atomic
-commit of named properties when the driver supports it (D83), the legacy SETCRTC and
+commit of named properties when the driver supports it, the legacy SETCRTC and
 PAGE_FLIP otherwise, with ATOMIC-NOTE carrying the reason for the fallback.  The
 pointer is drawn by the cursor plane when there is one, and by the scene when there
 is not -- one flag, two implementations, and the output decides per frame."))
@@ -2579,14 +2603,14 @@ is not -- one flag, two implementations, and the output decides per frame."))
 Asked of FRONT, not of a frame counter.  OPEN-SCANOUT programs the CRTC with buffer
 0, so the display is reading buffer 0 before any frame is drawn, and the first frame
 must go into buffer 1 -- a frame drawn into the buffer the display is reading is a
-tear, and it was one on every enable (VT switch back, replug, resume) until this
-asked the scanout where the picture is instead of counting presents.
-tests/unit/drm-modeset.lisp, THE-FIRST-FRAME-AFTER-AN-ENABLE...
+tear.  The rule is to ask the scanout where the picture is instead of counting
+presents, which holds after every enable: a VT switch back, a replug, a resume.
+See THE-FIRST-FRAME-AFTER-AN-ENABLE in tests/unit/drm-modeset.lisp.
 
 FRONT is NIL when the screen is showing memory that is not one of these buffers -- a
-direct-scanout frame, where the plane holds a client's dma-buf (D98).  Then none of
-them is being read and any will do; buffer 0 is the one OPEN-SCANOUT left programmed,
-which is also the oldest thing in the set."
+direct-scanout frame, where the plane holds a client's dma-buf.  Then none of them is
+being read and any will do; buffer 0 is the one OPEN-SCANOUT left programmed, which
+is also the oldest thing in the set."
   (if (null (drm-scanout-front scanout))
       (drm-scanout-buffer scanout 0)
       (drm-scanout-buffer scanout (mod (1+ (drm-scanout-front scanout))
@@ -2603,7 +2627,7 @@ so a failed open never leaves a card taken.
 CONNECTOR is a DRM-CONNECTOR or a name such as `Virtual-1'; the first connected
 connector is used when it is NIL.  MODE defaults to the connector's choice.
 
-The screen is programmed atomically when the driver commits atomically (D83): the
+The screen is programmed atomically when the driver commits atomically: the
 connector's CRTC, the CRTC's mode and the primary plane's framebuffer are one
 request, and that request is *tested* before it is made.  A driver without atomic
 commits, or a commit the kernel refuses, falls back to SETCRTC and PAGE_FLIP and
@@ -2636,12 +2660,11 @@ path, because driving it is the same shape of commit."
          (screen-modifiers nil))
     (unwind-protect
          (progn
-           ;; Master is best effort here, and the reason is measured (D59): a VT
-           ;; seat hands over a descriptor and logind may not have granted the right,
-           ;; so SET MASTER answers EACCES on a card nobody else is using; wlroots
-           ;; carries on and lets the modeset decide, and so does this.  EBUSY (another
-           ;; client owns the card) is tolerated the same way: the CRTC programming is
-           ;; where the kernel says no, and that error is the honest one.
+           ;; Master is best effort here.  A VT seat hands over a descriptor and
+           ;; logind may not have granted the right, so SET MASTER answers EACCES on a
+           ;; card nobody else is using; the CRTC programming is where the kernel says
+           ;; no, and that error is the honest one.  EBUSY (another client owns the
+           ;; card) is tolerated the same way.
            (handler-case (drm-take-master device)
              (drm-error (condition)
                (unless (member (drm-error-errno condition)
@@ -2653,7 +2676,7 @@ path, because driving it is the same shape of commit."
                  saved-connectors (drm-crtc-connectors
                                    (drm-inventory device) crtc-id))
            ;; A fresh object set: a property id or a plane list read before a driver
-           ;; reload would be about objects that no longer exist (D83).
+           ;; reload would be about objects that no longer exist.
            (drm-forget-properties device)
            (dotimes (index buffer-count)
              (let ((buffer (drm-create-dumb device width height)))
@@ -2662,7 +2685,7 @@ path, because driving it is the same shape of commit."
                (drm-add-framebuffer device buffer)))
            (setf buffers (nreverse buffers))
            ;; Two ways to program the same screen, and the atomic one is tried first
-           ;; with a reason kept when it does not happen (D83).
+           ;; with a reason kept when it does not happen.
            (setf atomic-p (drm-atomic-available-p device))
            (when atomic-p
              (handler-case
@@ -2678,7 +2701,7 @@ path, because driving it is the same shape of commit."
                                         :framebuffer-id (drm-add-framebuffer device (first buffers))
                                         :mode mode)
                    ;; The plane's own answer to "what will you scan", kept on the
-                   ;; scanout so a frame does not re-read a blob to ask (D96).
+                   ;; scanout so a frame does not re-read a blob to ask.
                    (multiple-value-setq (screen-formats screen-modifiers)
                      (drm-plane-in-formats device (drm-plane-id plane)))
                    (setf cursor-plane (drm-plane-for-crtc device crtc-id :cursor)))
@@ -2731,8 +2754,8 @@ be drawing into the frame the display is still reading, which is why there is no
 version of this that does not wait.
 
 The flip is one property of one plane on the atomic path -- the framebuffer changes
-and nothing else does -- and PAGE_FLIP on the legacy one (D83).  Both ask for the
-same completion event, so what a caller waits on is the same event either way."
+and nothing else does -- and PAGE_FLIP on the legacy one.  Both ask for the same
+completion event, so what a caller waits on is the same event either way."
   (unless (drm-scanout-open-p scanout)
     (error "this scanout is closed"))
   (let* ((device (drm-scanout-device scanout))
@@ -2762,9 +2785,9 @@ same completion event, so what a caller waits on is the same event either way."
 
 The frame direct scanout presents: the memory is the client's, so it is not one of
 this scanout's buffers and the front index cannot say which buffer is on screen --
-it is set to NIL, which is the honest answer (see DRM-SCANOUT-FRONT and D97).  Nothing
-here allocates or imports: naming the client's memory to the CRTC is the caller's,
-because the import's lifetime is the client's buffer's, not one frame's."
+it is set to NIL, which is the honest answer (see DRM-SCANOUT-FRONT).  Nothing here
+allocates or imports: naming the client's memory to the CRTC is the caller's, because
+the import's lifetime is the client's buffer's, not one frame's."
   (unless (drm-scanout-open-p scanout)
     (error "this scanout is closed"))
   (let* ((device (drm-scanout-device scanout))
@@ -2783,7 +2806,7 @@ because the import's lifetime is the client's buffer's, not one frame's."
     event))
 
 ;;; ---------------------------------------------------------------------------
-;;; The pointer on a plane (D83)
+;;; The pointer on a plane
 ;;; ---------------------------------------------------------------------------
 ;;
 ;; A cursor plane exists to make the pointer cost nothing: the compositor moves one
@@ -2819,7 +2842,7 @@ because the import's lifetime is the client's buffer's, not one frame's."
 
 The capability is a *maximum*, and every driver that has a cursor plane at all
 documents one.  A driver that answers zero gets the size every cursor theme uses.
-Capped at 256: pictures above that were never measured on any card here (D110)."
+Capped at 256: larger pictures were never measured on any card here."
   (let ((fd (device-fd device)))
     (values (let ((width (capability fd +cap-cursor-width+)))
               (if (plusp width) (min width 256) 64))
@@ -2831,20 +2854,20 @@ Capped at 256: pictures above that were never measured on any card here (D110)."
   (drm-cursor-capability-size (drm-scanout-device scanout)))
 
 (defconstant +cursor-picture-floor+ 64
-  "The smallest whole picture a cursor plane here is offered: 64x64 (D110).
+  "The smallest whole picture a cursor plane here is offered: 64x64.
 
 Measured on card1: whole pictures of 16x16 and 32x32 were refused EINVAL and 64x64 was
 accepted, so a pointer smaller than this cannot be *shown* -- it can only be padded into
-a picture of this size with transparent pixels around it, which is what D112 did at the
-plane's maximum and what D127 does at the smallest size that works.")
+a picture of this size with transparent pixels around it, which is what the plane's
+maximum does for a large picture and this size for a small one.")
 
 (defun drm-cursor-picture-size (scanout image-width image-height)
   "The smallest picture this plane takes that holds a WIDTH x HEIGHT image; NIL if none.
 
-A picture is a square on the ladder 64, 128, 256 -- the three sizes D110 measured as
-accepted -- and never larger than the plane's own capability.  Sizes between them are
-not asked about: the ladder is the evidence, and a driver that accepts 100x100 but not
-128x128 does not exist in any measurement here.
+A picture is a square on the ladder 64, 128, 256 -- the three sizes measured as accepted
+-- and never larger than the plane's own capability.  Sizes between them are not asked
+about: the ladder is the evidence, and a driver that accepts 100x100 but not 128x128 does
+not exist in any measurement here.
 
 NIL means this image cannot be shown by the plane at all: it is larger than the plane's
 largest picture, or the plane's capability is below the floor, which is a plane whose
@@ -2864,12 +2887,12 @@ SIZE defaults to the plane's maximum square -- the smaller of the two capabiliti
 every picture here is a square -- which is what a caller that has not thought about
 pictures gets; the pointer path asks for the smallest picture that holds the image
 (DRM-CURSOR-PICTURE-SIZE), which is 64x64 for every pointer a theme has at scale 1.
-A buffer of the wrong size is destroyed and made again -- DUMB buffers cannot be
+A buffer of the wrong size is destroyed and made again -- dumb buffers cannot be
 resized -- so the caller that wants a different size says so once per pointer change
 and DRM-SCANOUT-CURSOR-BUFFER-CHANGES counts it.
 
 A *fresh* buffer has to be cleared before anything is written into it: the plane shows
-the whole picture (D112) and a new dumb buffer is not promised to be zero."
+the whole picture and a new dumb buffer is not promised to be zero."
   (let* ((size (or size
                    (multiple-value-bind (width height) (drm-scanout-cursor-size scanout)
                      (min width height))))
@@ -2894,17 +2917,17 @@ the whole picture (D112) and a new dumb buffer is not promised to be zero."
   (:documentation
    "Make the plane's buffer a WIDTH x HEIGHT picture; true when it now is.
 
-A generic function so that a scanout which records its kernel calls can answer it --
-and so a test can say what a plane does without a card, which is D111's seam used for
-the buffer the pointer's picture lives in."))
+A generic function so that a scanout which records its kernel calls can answer it, and
+so a test can say what a plane does without a card.  The seam exists for the buffer the
+pointer's picture lives in."))
 
 (defmethod drm-scanout-ensure-cursor-picture ((scanout drm-scanout) width height)
   "Make the plane's buffer a WIDTH x HEIGHT picture, replacing a different size.
 
 The old buffer is *hidden* before it is destroyed, and hiding is what keeps a released
 framebuffer from being the one a plane is reading: for the primary plane that mistake
-cleared the CRTC and refused every commit after it (D125).  One plane down the rule is
-the same and the cost is smaller -- the next upload shows the pointer again in the same
+cleared the CRTC and refused every commit after it.  One plane down the rule is the
+same and the cost is smaller -- the next upload shows the pointer again in the same
 call."
   (let ((buffer (drm-scanout-cursor-buffer scanout)))
     (when (and buffer
@@ -2944,17 +2967,20 @@ not jump by its hotspot when a scale-2 output picks up the plane."
 
 (defgeneric drm-scanout-upload-cursor-rows (scanout pointer stride width height)
   (:documentation
-   "Copy WIDTH x HEIGHT rows of a client's pointer image into the cursor plane's buffer.  A generic function so that a scanout which records its kernel calls
-can answer it, which is the only way this path is testable without a card (D111)."))
+   "Copy WIDTH x HEIGHT rows of a client's pointer image into the cursor plane's
+buffer.
+
+A generic function so that a scanout which records its kernel calls can answer it, which
+is the only way this path is testable without a card."))
 
 (defun drm-clear-cursor-buffer (scanout)
   "Zero the cursor plane's buffer: premultiplied ARGB8888 with alpha 0 is no pixel.
 
-The plane shows the *whole* buffer (D112), so everything the pointer's image does not
-cover has to be transparent rather than whatever the last pointer left there -- a
-larger cursor's tail would still be on screen.  Called when the image shrinks and when
-the buffer is made; not per frame, because an image that grows or moves within the
-same region overwrites what it covered."
+The plane shows the *whole* buffer, so everything the pointer's image does not cover
+has to be transparent rather than whatever the last pointer left there -- a larger
+cursor's tail would still be on screen.  Called when the image shrinks and when the
+buffer is made; not per frame, because an image that grows or moves within the same
+region overwrites what it covered."
   (let* ((buffer (drm-scanout-cursor-buffer scanout))
          (mapping (and buffer (dumb-buffer-pointer buffer))))
     (when mapping
@@ -2969,8 +2995,8 @@ same region overwrites what it covered."
 (defun drm-note-cursor-image (scanout width height)
   "Record that the buffer now holds a WIDTH x HEIGHT image, clearing it when it must be.
 
-The plane shows the whole buffer (D112), so everything the image does not cover has to
-be transparent: cleared once when the buffer is first written, and again whenever the
+The plane shows the whole buffer, so everything the image does not cover has to be
+transparent: cleared once when the buffer is first written, and again whenever the
 picture shrinks, because a smaller image cannot cover the one before it.  Growing needs
 no clear -- the new pixels cover the old ones and the rest is already transparent."
   (when (or (not (drm-scanout-cursor-cleared-p scanout))
@@ -3019,16 +3045,17 @@ both strides.  Returns true when the image fit the plane's buffer."
 
 (defgeneric drm-scanout-upload-cursor (scanout octets width height)
   (:documentation
-   "Copy WIDTH x HEIGHT premultiplied ARGB8888 octets into the cursor plane's buffer.  A generic function so that a scanout which records its kernel calls
-can answer it, which is the only way this path is testable without a card (D111)."))
+   "Copy WIDTH x HEIGHT premultiplied ARGB8888 octets into the cursor plane's buffer.
+
+A generic function so that a scanout which records its kernel calls can answer it, which
+is the only way this path is testable without a card."))
 
 (defmethod drm-scanout-upload-cursor ((scanout drm-scanout) octets width height)
   "Copy a WIDTH x HEIGHT premultiplied ARGB8888 image into the cursor buffer.
 
 Returns true when it fit.  An image larger than the plane's buffer is refused rather
-than clipped: the caller has a software cursor that can draw it, and half a pointer
-on the screen would be a defect nobody would connect to a capability.
-"
+than clipped: the caller has a software cursor that can draw it, and half a pointer on
+the screen would be a defect nobody would connect to a capability."
   (let* ((buffer (drm-cursor-picture-for-upload scanout width height))
          (buffer-width (and buffer (dumb-buffer-width buffer)))
          (buffer-height (and buffer (dumb-buffer-height buffer))))
@@ -3061,7 +3088,7 @@ Unlike ATOMIC-COMMIT this never signals, because here a refusal is the answer."
       (result-errno result))))
 
 (defun format-cursor-bisection (plane-id framebuffer bare full)
-  "One line saying which half of a refused cursor commit the card objects to (D105).
+  "One line saying which half of a refused cursor commit the card objects to.
 
 BARE and FULL are the errnos the two TEST_ONLY probes answered, or NIL for a shape the
 card accepted.  The verdict is deliberately narrow: the bare pair names a plane and a
@@ -3086,8 +3113,8 @@ rather than for the pair itself -- so a refused bare probe clears nothing."
   "Show FRAMEBUFFER on PLANE at (X, Y) as one TEST_ONLY commit; answer its errno.
 
 The same request a cursor commit makes, with every number a caller's choice rather than
-the pointer's, so a refusal can be attributed to one of them (D107).  NIL means the
-kernel's checks accepted it."
+the pointer's, so a refusal can be attributed to one of them.  NIL means the kernel's
+checks accepted it."
   (with-atomic-request (request device)
     (atomic-set-plane device request plane-id "CRTC_ID" crtc-id)
     (atomic-set-plane device request plane-id "FB_ID" framebuffer)
@@ -3099,7 +3126,7 @@ kernel's checks accepted it."
     (drm-test-commit device request)))
 
 (defun format-cursor-sweep (plane-id whole-errno primary-errno)
-  "Which of the three things that differ from the working commit is refused (D107).
+  "Which of the three things that differ from the working commit is refused.
 
 WHOLE-ERRNO is the refused request's framebuffer shown *whole* on the cursor plane, and
 PRIMARY-ERRNO is that same framebuffer on the primary plane -- a commit this run is
@@ -3123,7 +3150,7 @@ cursor plane takes the picture whole, so only the subrectangle was refused)."
                    "the framebuffer itself: format, layout or size")))))
 
 (defun format-cursor-size-sweep (plane-id results)
-  "Which whole-picture sizes PLANE accepts, and the smallest of them (D109).
+  "Which whole-picture sizes PLANE accepts, and the smallest of them.
 
 RESULTS is a list of (WIDTH HEIGHT ERRNO) in the order asked, three elements rather than
 a dotted pair because the third one *is* a value and not a rest: ERRNO is NIL for accepted
@@ -3148,7 +3175,7 @@ it would not show are two different facts."
 
 (defun format-cursor-scale-probe (plane-id source-width source-height
                                             width height errno)
-  "Whether PLANE scales a whole picture at all (D109).
+  "Whether PLANE scales a whole picture at all.
 
 ERRNO is the answer to showing the SOURCE-WIDTH x SOURCE-HEIGHT picture at
 WIDTH x HEIGHT -- the one question a per-size fix cannot answer, because a scaled pointer
@@ -3171,7 +3198,7 @@ sends a destination that is not its source's size however large the buffer is."
 
 The buffer is created for the question and released with it: never mapped, so no pixel is
 touched, and no framebuffer is left alive.  :UNKNOWN when the buffer or its framebuffer
-could not be made, which is a different fact from a picture the plane refuses (D109)."
+could not be made, which is a different fact from a picture the plane refuses."
   (let ((buffer nil))
     (unwind-protect
          (handler-case
@@ -3196,7 +3223,7 @@ could not be made, which is a different fact from a picture the plane refuses (D
                                                           &key
                                                             (framebuffer-width src-width)
                                                             (framebuffer-height src-height))
-  "Ask the card what it objects to in a refused cursor commit (D105, D107).
+  "Ask the card what it objects to in a refused cursor commit.
 
 Called only after a refusal, and once per scanout (the caller sets
 DRM-SCANOUT-CURSOR-PROBED-P first), because the refusal repeats per frame and the
@@ -3209,9 +3236,8 @@ answer cannot.  Four TEST_ONLY commits, nothing programmed:
 
 The first two split the request; the last two split the three things the refused
 request differs from a working commit in at once -- the plane, the crop and the
-framebuffer (D107).  Signals DRM-ERROR only when an object lacks a property to ask
-with, which the caller ignores: a probe that cannot ask must not cost the frame it was
-asked about."
+framebuffer.  Signals DRM-ERROR only when an object lacks a property to ask with, which
+the caller ignores: a probe that cannot ask must not cost the frame it was asked about."
   (let* ((device (drm-scanout-device scanout))
          (cursor-plane (drm-scanout-cursor-plane scanout))
          (plane-id (drm-plane-id cursor-plane))
@@ -3243,10 +3269,10 @@ asked about."
                                              :src-height framebuffer-height)
                    (drm-error () :unknown))))
            (sweep-sizes ()
-             ;; D108 answered "the pointer's own size is refused too", which leaves the
-             ;; size itself as the rule.  Squares from 16 to the plane's maximum, plus
-             ;; the pointer's own rectangle, all shown whole: the table is the rule, and
-             ;; the maximum in it is the control this run is known to accept (D109).
+             ;; The pointer's own size is refused too, which leaves the size itself as
+             ;; the rule.  Squares from 16 to the plane's maximum, plus the pointer's
+             ;; own rectangle, all shown whole: the table is the rule, and the maximum
+             ;; in it is the control this run is known to accept.
              (let ((sizes (sort (remove-duplicates
                                  (cons (list src-width src-height)
                                        (mapcar (lambda (edge) (list edge edge))
@@ -3292,27 +3318,28 @@ asked about."
         (values bare full)))))
 
 (defconstant +cursor-commit-slow-seconds+ 0.004
-  "A cursor commit slower than this is the card making us wait, not doing the work.
+  "A cursor commit slower than this is the card making the compositor wait, not doing
+the work.
 
 One plane, one framebuffer, one rectangle: the work is a handful of registers.  What
 takes milliseconds is the *commit's own completion* -- a blocking atomic commit finishes
 at the vblank that shows it -- and that is the difference between a pointer that costs a
-frame and a pointer that costs an input loop (D128).")
+frame and a pointer that costs an input loop.")
 
 (defun format-cursor-commit-wait (seconds)
-  "One line saying the card made a cursor update wait, and what that costs (D128).
+  "One line saying the card made a cursor update wait, and what that costs.
 
 Pure, so its shape is a test: a slow update is a fact about the *cadence* a pointer can be
 shown at, and the line has to say what to do with it rather than only how long it was.
 It covers both paths -- the asynchronous pair and the atomic fallback -- because either one
-can be the slow one on a card that disagrees with its documentation (D129)."
+can be the slow one on a card that disagrees with its documentation."
   (format nil "vt: a cursor update took ~,1Fms: the card makes it wait for the vblank ~
 that shows it, so committing the pointer once per motion sets the pace of the input loop -- ~
 once per frame is the cadence (D128, D129)"
           (* 1000 seconds)))
 
 (defun drm-note-cursor-commit-time (scanout seconds)
-  "Record what a cursor commit cost, and say once when the card made us wait for it."
+  "Record what a cursor commit cost, and say once when the card made the commit wait."
   (setf (drm-scanout-cursor-commit-seconds scanout) seconds)
   (when (> seconds (drm-scanout-cursor-commit-max-seconds scanout))
     (setf (drm-scanout-cursor-commit-max-seconds scanout) seconds))
@@ -3327,7 +3354,7 @@ once per frame is the cadence (D128, D129)"
 
 A card that answers EINVAL or ENOSYS to `drmModeSetCursor` is a card whose pointer moves
 by atomic commits only; saying so once is the difference between that and a pointer that
-silently waits for a vblank per motion (D129)."
+silently waits for a vblank per motion."
   (format nil "vt: the legacy cursor ioctls were refused (~A); the pointer moves by atomic ~
 commit from now on, which costs a vblank per commit (D128, D129)" condition))
 
@@ -3335,13 +3362,13 @@ commit from now on, which costs a vblank per commit (D128, D129)" condition))
   (:documentation
    "Show HANDLE as the cursor plane's picture at WIDTH x HEIGHT, through the legacy
 `drmModeSetCursor`, which is asynchronous.  HANDLE 0 hides the pointer.  A generic
-function so a recording scanout can answer it (D111)."))
+function so a recording scanout can answer it."))
 
 (defgeneric drm-scanout-move-cursor (scanout x y)
   (:documentation
    "Move the cursor plane to (X, Y) in device pixels, through the legacy
 `drmModeMoveCursor`, which is asynchronous.  A generic function so a recording scanout
-can answer it (D111)."))
+can answer it."))
 
 (defmethod drm-scanout-set-cursor-bo ((scanout drm-scanout) handle width height)
   (let ((result (%drm-mode-set-cursor (device-fd (drm-scanout-device scanout))
@@ -3369,15 +3396,15 @@ subtracted, which is what the ioctl takes.
 
 A refusal is not fatal and does not repeat: the fact is recorded on the scanout
 (`cursor-legacy-failed-p`), the run says why once, and every later commit goes to the
-atomic path -- which is slower and always correct (D129).
+atomic path -- which is slower and always correct.
 
 Answers two values: whether the plane is showing what was asked, and whether anything
 had to be *sent* to make that true.  A frame that asks for the position the plane is
 already at sends nothing, and the caller does not count it as a move.
 
 The pair is *timed* with the same instrument as the atomic fallback: \"asynchronous\" is
-a claim about this card, and the number that says whether it holds is the cycle time
-(D128-D130), so a slow legacy update has to be visible in `cursorwait=` too."
+a claim about this card, and the number that says whether it holds is the cycle time,
+so a slow legacy update is visible in `cursorwait=` too."
   (handler-case
       (let ((handle (dumb-buffer-handle buffer))
             (sent nil)
@@ -3414,9 +3441,9 @@ a claim about this card, and the number that says whether it holds is the cycle 
   "Forget what the cursor plane was last told, because the screen was programmed again.
 
 Called when the seat gives the screen back or takes it again: the plane's state is not
-ours across a switch, so the next commit must `set` and `move` rather than trust what it
-remembered -- and a card that refused the legacy ioctls while somebody else owned the
-screen is asked again (D129)."
+this scanout's across a switch, so the next commit must `set` and `move` rather than
+trust what it remembered -- and a card that refused the legacy ioctls while somebody
+else owned the screen is asked again."
   (setf (drm-scanout-cursor-legacy-handle scanout) nil
         (drm-scanout-cursor-legacy-width scanout) 0
         (drm-scanout-cursor-legacy-height scanout) 0
@@ -3430,27 +3457,27 @@ screen is asked again (D129)."
   (:documentation
    "Show BUFFER as the pointer at (X, Y) through one *blocking* atomic commit.
 
-The fallback, and the shape D112 measured: the whole buffer, one buffer pixel to one
+The fallback, and the shape the card demands: the whole buffer, one buffer pixel to one
 device pixel.  A generic function because the choice between this and the legacy ioctls
-is exactly what a test has to be able to see without a card (D111, D129)."))
+is exactly what a test has to be able to see without a card."))
 
 (defgeneric drm-scanout-commit-cursor (scanout x y)
   (:documentation
-   "Put the cursor plane at (X, Y) showing the plane's own buffer, whole.  A generic
-function so that a scanout which records its kernel calls can answer it, which is the
-only way this path is testable without a card (D111)."))
+   "Put the cursor plane at (X, Y) showing the plane's own buffer, whole.
+
+A generic function so that a scanout which records its kernel calls can answer it, which
+is the only way this path is testable without a card."))
 
 (defun drm-cursor-commit-picture (scanout)
   "The buffer a whole-buffer cursor commit shows, and its size; NIL when there is none.
 
 The picture is the buffer and the buffer is the picture, so it is *read* here and never
-made: D127's first run on card1 failed because this method asked for the plane's buffer
-without a size, which made a 256x256 buffer over the 64x64 picture the caller had just
-written -- and answered NIL on every frame with no refusal to show for it, so the only
-symptom was `cursor=frame` 616 times and `cursorbuf=1`.
+made: a version that asked for the plane's buffer without a size made a 256x256 buffer
+over the 64x64 picture the caller had just written, and answered NIL on every frame
+with no refusal to show for it.
 
 Answers NIL when there is no buffer, or when nothing has been written into it: an
-uploaded image is what makes a commit worth sending (D112)."
+uploaded image is what makes a commit worth sending."
   (let ((buffer (drm-scanout-cursor-buffer scanout)))
     (when (and buffer (plusp (drm-scanout-cursor-written-width scanout)))
       (values buffer
@@ -3462,24 +3489,24 @@ uploaded image is what makes a commit worth sending (D112)."
 
 The picture is the **whole buffer**, sampled from (0,0) and shown at the buffer's own
 size, one buffer pixel to one device pixel.  That is the shape this card demands: its
-cursor plane takes pictures of 64x64 and up and refuses a subrectangle of a larger one
-(D110), so the plane's buffer is made the picture's size and the pointer's image is
-written into its corner -- the buffer becomes the pointer, instead of the pointer being
-cropped out of the buffer (D112).  The caller sizes the buffer before it uploads
-(DRM-SCANOUT-ENSURE-CURSOR-PICTURE) and this method only reads it, because a commit
-that *chose* a size would be a second answer to the same question.
+cursor plane takes pictures of 64x64 and up and refuses a subrectangle of a larger one,
+so the plane's buffer is made the picture's size and the pointer's image is written into
+its corner -- the buffer becomes the pointer, instead of the pointer being cropped out
+of the buffer.  The caller sizes the buffer before it uploads
+(DRM-SCANOUT-ENSURE-CURSOR-PICTURE) and this method only reads it, because a commit that
+*chose* a size would be a second answer to the same question.
 
 Which path: the **legacy cursor ioctls**, which are asynchronous, and the blocking
-atomic commit only when the card refuses them (D129).  That choice is not an
-optimisation -- a blocking commit completes at the vblank that shows it, so a pointer
-driven by one sets the pace of the whole loop; 23 cycles a second on a 30 Hz screen is
-what `the window is jagged' looks like (D128).
+atomic commit only when the card refuses them.  That choice is not an optimisation -- a
+blocking commit completes at the vblank that shows it, so a pointer driven by one sets
+the pace of the whole loop; 23 cycles a second on a 30 Hz screen is what a jagged
+window looks like.
 
 Returns true when the plane is showing the pointer, NIL when there is nothing to show."
   (multiple-value-bind (buffer buffer-width buffer-height)
       (drm-cursor-commit-picture scanout)
     (unless buffer
-      ;; Nothing uploaded yet: the scene's business, and not worth a commit (D112).
+      ;; Nothing uploaded yet: the scene's business, and not worth a commit.
       (return-from drm-scanout-commit-cursor nil))
     (let ((shown nil)
           (sent nil))
@@ -3515,7 +3542,7 @@ The commit **blocks** (no NONBLOCK), and that is why it is the fallback and not 
 path: two nonblocking commits on one plane are not allowed to get ahead of each other
 (the kernel answers EBUSY), so the choice is between waiting for the commit here or
 having it coalesced by the kernel's own cursor update, which is what the legacy ioctl
-does (D129)."
+does."
   (let* ((device (drm-scanout-device scanout))
          (plane-id (drm-plane-id (drm-scanout-cursor-plane scanout))))
     (with-atomic-request (request device)
@@ -3529,12 +3556,12 @@ does (D129)."
                              :crtc-width buffer-width :crtc-height buffer-height)
       ;; Blocking: see this function's docstring.  Nothing waits for a pointer, but
       ;; two unsynchronised commits on one plane are refused with EBUSY.  What the wait
-      ;; costs is measured, because it is the number that decides the cadence (D128).
+      ;; costs is measured, because it is the number that decides the cadence.
       (let ((started (wayland.ffi:monotonic-seconds)))
         (handler-case (atomic-commit device request 0)
         (drm-error (condition)
           ;; EINVAL names nothing, so the first refusal is bisected into its two halves
-          ;; -- once, because the refusal then repeats every frame (D106).  TEST_ONLY
+          ;; -- once, because the refusal then repeats every frame.  TEST_ONLY
           ;; programs nothing, so the frame this commit was for is unaffected.
           (unless (drm-scanout-cursor-probed-p scanout)
             (setf (drm-scanout-cursor-probed-p scanout) t)
@@ -3550,20 +3577,22 @@ does (D129)."
 
 (defgeneric drm-scanout-commit-cursor-framebuffer (scanout framebuffer x y width height src-width src-height)
   (:documentation
-   "Put the cursor plane at (X, Y) showing FRAMEBUFFER, sampled SRC-WIDTH x SRC-HEIGHT.  A generic function so that a scanout which records its kernel calls
-can answer it, which is the only way this path is testable without a card (D111)."))
+   "Put the cursor plane at (X, Y) showing FRAMEBUFFER, sampled SRC-WIDTH x SRC-HEIGHT.
+
+A generic function so that a scanout which records its kernel calls can answer it, which
+is the only way this path is testable without a card."))
 
 (defmethod drm-scanout-commit-cursor-framebuffer ((scanout drm-scanout) framebuffer x y width height src-width src-height)
   "Put the cursor plane at (X, Y) showing FRAMEBUFFER, sampled SRC-WIDTH x SRC-HEIGHT.
 
-The dma-buf cursor (D99): the pixels are a client's, named to the plane by the caller
-because the import's lifetime is the image's, so there is no upload here and no plane
-buffer involved.  SRC is the image's own size and CRTC the size it should appear at --
-the two numbers that make output scale and a client's buffer scale the same question.
+The dma-buf cursor: the pixels are a client's, named to the plane by the caller because
+the import's lifetime is the image's, so there is no upload here and no plane buffer
+involved.  SRC is the image's own size and CRTC the size it should appear at -- the two
+numbers that make output scale and a client's buffer scale the same question.
 
 Blocking, for DRM-SCANOUT-COMMIT-CURSOR's reason: the kernel refuses two nonblocking
 commits on one plane that get ahead of each other (EBUSY), and a pointer has exactly
-that shape of traffic (D83)."
+that shape of traffic."
   (let* ((device (drm-scanout-device scanout))
          (plane-id (drm-plane-id (drm-scanout-cursor-plane scanout))))
     (with-atomic-request (request device)
@@ -3578,7 +3607,7 @@ that shape of traffic (D83)."
         (handler-case (atomic-commit device request 0)
           (drm-error (condition)
             ;; Same bisection as the dumb-buffer path, with the client's framebuffer --
-            ;; the number the probe is asking about is this one's (D106).
+            ;; the number the probe is asking about is this one's.
             (unless (drm-scanout-cursor-probed-p scanout)
               (setf (drm-scanout-cursor-probed-p scanout) t)
               (ignore-errors
@@ -3593,13 +3622,17 @@ that shape of traffic (D83)."
 
 (defgeneric drm-scanout-hide-cursor (scanout)
   (:documentation
-   "Turn the cursor plane off, if it is showing.  A generic function so that a scanout which records its kernel calls
-can answer it, which is the only way this path is testable without a card (D111)."))
+   "Turn the cursor plane off, if it is showing.
+
+A generic function so that a scanout which records its kernel calls can answer it, which
+is the only way this path is testable without a card."))
 
 (defgeneric drm-cursor-hide-atomic (scanout)
   (:documentation
-   "Turn the cursor plane off with one blocking atomic commit.  A generic because the
-legacy path is what a test has to be able to see instead of it (D111, D129)."))
+   "Turn the cursor plane off with one blocking atomic commit.
+
+A generic function because the legacy path is what a test has to be able to see instead
+of it."))
 
 (defmethod drm-scanout-hide-cursor ((scanout drm-scanout))
   "Turn the cursor plane off.  Idempotent: hiding a hidden pointer is not a commit.
@@ -3610,7 +3643,7 @@ painting the pointer into the scanout buffer at the same moment.
 
 Hidden through the legacy ioctl when it is available -- handle 0 is that call's way of
 turning the plane off -- because a hide is a pointer update too and a blocking one would
-wait for a vblank (D129)."
+wait for a vblank."
   (when (drm-scanout-cursor-shown-p scanout)
     (unless (and (not (drm-scanout-cursor-legacy-failed-p scanout))
                  (handler-case
@@ -3633,7 +3666,7 @@ wait for a vblank (D129)."
   (values))
 
 (defmethod drm-cursor-hide-atomic ((scanout drm-scanout))
-  "Turn the cursor plane off with one blocking atomic commit: the fallback (D129)."
+  "Turn the cursor plane off with one blocking atomic commit: the fallback."
   (let* ((device (drm-scanout-device scanout))
          (plane-id (drm-plane-id (drm-scanout-cursor-plane scanout))))
     (with-atomic-request (request device)
@@ -3642,7 +3675,7 @@ wait for a vblank (D129)."
         ;; rectangle (`enabling inactive plane without framebuffer', EINVAL), and a
         ;; request that changes only FB_ID leaves the old CRTC and the old rectangle
         ;; in the plane's state.  Measured the hard way on vkms: FB_ID = 0 alone is
-        ;; EINVAL, all ten properties zero is a hidden pointer (D83).
+        ;; EINVAL, all ten properties zero is a hidden pointer.
         (atomic-set-plane device request plane-id "CRTC_ID" 0)
         (atomic-set-plane device request plane-id "FB_ID" 0)
         (atomic-set-plane-rect device request plane-id
@@ -3663,30 +3696,30 @@ restore that fails must not also leak the buffers, and a buffer that will not go
 away must not leave the card taken.
 
 The one exception is a card that was taken away while this scanout held it -- a VT
-switch, which the kernel does *before* the seat's disable callback arrives (D84).
-Then the restore and the drop answer `not master', and there is nothing here to put
-back: the screen is already somebody else's and the kernel frees what the descriptor
-held.  Those refusals are recorded on the scanout (DRM-SCANOUT-MASTER-LOSS and
-DRM-SCANOUT-RELEASE-REFUSALS) rather than signalled, because a teardown that died on
-the switch would be a session a person could not switch away from.
+switch, which the kernel does *before* the seat's disable callback arrives.  Then the
+restore and the drop answer `not master', and there is nothing here to put back: the
+screen is already somebody else's and the kernel frees what the descriptor held.  Those
+refusals are recorded on the scanout (DRM-SCANOUT-MASTER-LOSS and
+DRM-SCANOUT-RELEASE-REFUSALS) rather than signalled, because a teardown that died on the
+switch would be a session a person could not switch away from.
 
 Idempotent: a second call does nothing."
   (when (drm-scanout-open-p scanout)
     (setf (drm-scanout-open-p scanout) nil)
     (let ((device (drm-scanout-device scanout))
           (failures '()))
-      ;; D90: the seat closes the devices it handed out before it runs this
-      ;; compositor's disable hook (D86), so at a VT switch the descriptor this
-      ;; scanout holds may already be closed.  Asking the descriptor once is what
-      ;; turns a teardown that would answer EBADF four times into one that knows
-      ;; there is nothing to put back: the kernel freed what the descriptor held
-      ;; when it closed, and the screen belongs to the console now.
+      ;; The seat closes the devices it handed out before it runs this compositor's
+      ;; disable hook, so at a VT switch the descriptor this scanout holds may already
+      ;; be closed.  Asking the descriptor once is what turns a teardown that would
+      ;; answer EBADF four times into one that knows there is nothing to put back: the
+      ;; kernel freed what the descriptor held when it closed, and the screen belongs
+      ;; to the console now.
       (unless (drm-descriptor-open-p device)
         ;; Nothing to put back and no ioctl that could say so: the kernel freed what
         ;; the descriptor held when the seat closed it, and master went with it.  The
         ;; bookkeeping is corrected here because the teardown is the last thing that
         ;; knows this scanout existed; the descriptor itself is CLOSE-VT-DEVICE's to
-        ;; drop, by hand, and it does (D86).
+        ;; drop, by hand, and it does.
         (setf (drm-scanout-descriptor-closed scanout) t
               (drm-scanout-master-p scanout) nil
               (drm-device-master-p device) nil))
@@ -3700,14 +3733,14 @@ Idempotent: a second call does nothing."
                      ;; somebody else's, and the console programs it for itself.
                      ;; Recorded, not signalled -- and recorded rather than skipped,
                      ;; because a restore that did not happen is a fact about the
-                     ;; screen (D84).
+                     ;; screen.
                      (cond
                        ((and (drm-scanout-master-p scanout)
                              (null (drm-scanout-master-loss scanout))
                              (drm-error-not-master-p condition))
                         (setf (drm-scanout-master-loss scanout) condition))
                        ;; A descriptor that went away between the question above and
-                       ;; this call is the same fact arriving late (D90).
+                       ;; this call is the same fact arriving late.
                        ((eql (drm-error-errno condition) ffi:+ebadf+)
                         (setf (drm-scanout-descriptor-closed scanout) t))
                        (t (push condition failures))))))))
@@ -3720,13 +3753,13 @@ Idempotent: a second call does nothing."
                                        :connector-ids
                                        (drm-scanout-saved-connectors scanout))))
           ;; Recorded here, before the master bit is dropped and before any console can
-          ;; take the screen back: this is what *our* restore left (D83).  There is
-          ;; nothing to read when the descriptor was already closed (D90).
+          ;; take the screen back: this is what the restore left.  There is nothing to
+          ;; read when the descriptor was already closed.
           (unless (drm-scanout-descriptor-closed scanout)
             (setf (drm-scanout-restored-state scanout)
                   (ignore-errors (drm-crtc-state device (drm-scanout-crtc-id scanout))))))
         ;; The cursor buffer before the frames it is composited over: it is the
-        ;; newest resource and the one a plane may still be showing (D83).
+        ;; newest resource and the one a plane may still be showing.
         (when (drm-scanout-cursor-buffer scanout)
           (attempt (lambda ()
                      (ignore-errors (drm-scanout-hide-cursor scanout))
@@ -3739,7 +3772,7 @@ Idempotent: a second call does nothing."
                        (drm-error (condition)
                          ;; Dropping a master nobody holds answers EINVAL, and after
                          ;; the restore above has said the card is gone that is the
-                         ;; same fact rather than a second failure (D84).
+                         ;; same fact rather than a second failure.
                          (unless (drm-scanout-master-loss scanout)
                            (error condition))))))
           (setf (drm-scanout-master-p scanout) nil)))
@@ -3747,7 +3780,7 @@ Idempotent: a second call does nothing."
       ;; that is ours to insist on: the CRTC and the framebuffers belong to whoever
       ;; has the screen now, and the kernel frees what the descriptor holds.  The
       ;; refusals are kept on the scanout so the teardown of a screen somebody else
-      ;; took is still evidence, and are not signalled (D84).
+      ;; took is still evidence, and are not signalled.
       (when failures
         (if (drm-scanout-master-loss scanout)
             (setf (drm-scanout-release-refusals scanout) (nreverse failures))
@@ -3755,33 +3788,32 @@ Idempotent: a second call does nothing."
   (values))
 
 ;;; ---------------------------------------------------------------------------
-;;; The cursor is in the frame: rendering into the scanout (D58)
+;;; The cursor in the frame: rendering into the scanout
 ;;; ---------------------------------------------------------------------------
 ;;
 ;; A session with no cursor plane draws the pointer into the same mapping the CRTC
 ;; scans out of, as the last thing the scene draws; a session with one leaves it to
-;; the plane (D83, further down this file).  Either way the *scene* render below is
-;; what a frame is, and two facts make that a function of its own rather than a line
-;; in a compositor.
+;; the plane (further down this file).  Either way the *scene* render below is what a
+;; frame is, and two facts make that a function of its own rather than a line in a
+;; compositor.
 ;;
 ;;   1. The buffer's pitch is the driver's, not the width's.  A dumb buffer at
-;;      3840x2160 on this monitor has pitch 15360 (= width * 4), but the kernel is
+;;      3840x2160 on one monitor has pitch 15360 (= width * 4), but the kernel is
 ;;      allowed to pad it, and every write goes through the target's stride.  A
 ;;      picture drawn as if stride were width * 4 is a sheared picture, and a clip
-;;      that ignores the padding writes into a row it does not own -- D55's fill-rect
-;;      bug in a different coat.
+;;      that ignores the padding writes into a row it does not own.
 ;;   2. The scene already draws the cursor last, at the output's scale, with the
-;;      client's image or the built-in arrow (D40, D41).  So "the cursor in the
-;;      scanout" is not a second renderer: it is the same scene render, given a
-;;      target over the scanout buffer instead of an in-memory one.  This is the
-;;      function that says so, and the only place that knows both halves.
+;;      client's image or the built-in arrow.  So "the cursor in the scanout" is not
+;;      a second renderer: it is the same scene render, given a target over the
+;;      scanout buffer instead of an in-memory one.  This is the function that says
+;;      so, and the only place that knows both halves.
 
 (defun drm-scanout-target (buffer)
   "A pixman target over BUFFER's mapping, at the driver's pitch.
 
-The mapping stays ours: the target borrows it, and DESTROY-TARGET frees only the
-pixman image.  That is the contract MAKE-TARGET-OVER-POINTER states, and it is why
-this can be done per frame without copying 33 MB."
+The mapping belongs to the dumb buffer: the target borrows it, and DESTROY-TARGET
+frees only the pixman image.  That is the contract MAKE-TARGET-OVER-POINTER states, and
+it is why this can be done per frame without copying 33 MB."
   (render:make-target-over-pointer (dumb-buffer-mapping buffer)
                                    (dumb-buffer-width buffer)
                                    (dumb-buffer-height buffer)
@@ -3792,9 +3824,8 @@ this can be done per frame without copying 33 MB."
 
 DAMAGE is a region in device pixels, or NIL for the whole buffer.  The background is
 painted only on a full repaint: a damaged frame must leave the rest of the buffer as
-it was, or the buffer's age stops meaning anything (D50).  The cursor is drawn by the
-scene, last, into this mapping -- a software cursor in the scanout, because this
-design has no hardware cursor plane.
+it was, or the buffer's age stops meaning anything.  The scene draws the cursor last,
+into this mapping, whenever the pointer is composited here rather than put on a plane.
 
 Nothing is presented here.  DRM-SCANOUT-PRESENT is what flips and waits for the
 kernel's vblank: drawing and presenting are separate so a compositor can draw the
@@ -3822,8 +3853,8 @@ back from the mapping before they ever reach a display."
 Read-only, and allowed without master, which is what makes it usable as a poll while
 a compositor is presenting on the card.  The poll asks for the *current* connector state
 rather than forcing a probe: a probe is an EDID read over I2C, measured at up to 185 ms on
-this card, and this runs once a second inside the loop every frame is drawn in (D131).
-The state is still the kernel's own -- it probes at hotplug and at open -- so a cable that
+this card, and this runs once a second inside the loop every frame is drawn in.  The
+state is still the kernel's own -- it probes at hotplug and at open -- so a cable that
 moved is a different key, which is the only question a poll asks."
   (drm-inventory-hotplug-key (drm-inventory device :probe nil)))
 
@@ -3981,8 +4012,8 @@ descriptor to be readable; -1 waits until it is."
 ;;
 ;; libdrm's view of the card and the kernel's are two independent witnesses, and
 ;; the gate compares them.  Reading sysfs is also how a probe answers questions
-;; about a card it cannot open at all, which is the case on a machine whose
-;; session has not given us the node.
+;; about a card it cannot open at all, which is the case on a machine whose session
+;; has not handed over the node.
 
 (defun read-file-or-nil (path)
   (let ((file (uiop:probe-file* path)))
@@ -4014,7 +4045,7 @@ is the node whose name is `card' followed only by digits."
 
 Each plist has :NAME, :STATUS, :ENABLED, :DPMS and :MODES as the files spell
 them, so that comparing it with libdrm's view compares two witnesses instead of
-asking our own arithmetic the same question twice."
+asking one arithmetic the same question twice."
   (let ((directory (uiop:probe-file* (uiop:ensure-directory-pathname root)))
         (prefix (concatenate 'string card "-")))
     (loop for entry in (and directory (uiop:subdirectories directory))
@@ -4053,7 +4084,7 @@ closing it.
 The kernel's uevent is not always the same answer: vkms presents as a faux device
 and /sys reports `faux_driver', while libdrm and the driver itself say `vkms'.
 A program deciding whether a card is a test bed or somebody's screen needs the
-name the driver answers to, so this asks the card (D55)."
+name the driver answers to, so this asks the card."
   (let ((device (open-drm-device path)))
     (unwind-protect (drm-device-driver-name device)
       (close-drm-device device))))
@@ -4061,7 +4092,7 @@ name the driver answers to, so this asks the card (D55)."
 (defun drm-device-paths (&key (directory "/dev/dri"))
   "The card nodes in DIRECTORY, sorted: `card0', `card1'.
 
-Not render nodes and not control nodes: this slice programs CRTCs, and a render
+Not render nodes and not control nodes: this module programs CRTCs, and a render
 node has none."
   (let ((path (uiop:probe-file* (uiop:ensure-directory-pathname directory))))
     (sort (loop for entry in (and path (uiop:directory-files path))

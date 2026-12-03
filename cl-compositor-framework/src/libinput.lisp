@@ -2,42 +2,40 @@
 ;;;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;;;
 ;;;; cf.backend.libinput: devices into events, events into the seat
-;;;; (docs/framework.md §2, PLAN.md phase 4).
+;;;; (docs/framework.md §2).
 ;;;;
 ;;;; libinput is the part of the stack that knows what a trackpad is.  It owns
 ;;;; the heuristics -- acceleration, tap-to-click, disable-while-typing, the
 ;;;; button that means "middle" on a two-button touchpad -- and it hands back one
 ;;;; flat stream of events: a key with its evdev code, a motion delta, a button, a
 ;;;; scroll value.  Everything above it works in output coordinates, keysym names
-;;;; and Wayland serials, so this module is exactly the translation between the
-;;;; two, plus the two pieces of state a translation needs (where the pointer is,
-;;;; and which devices are open).
+;;;; and Wayland serials, so this module translates between the two and keeps the
+;;;; two pieces of state that translation needs: where the pointer is, and which
+;;;; devices are open.
 ;;;;
-;;;; Three facts shape it.
+;;;; Three facts shape the design.
 ;;;;
 ;;;;   1. libinput does not open devices itself; it calls back.  open_restricted
 ;;;;      returns a descriptor (or a negative errno), close_restricted gives it
-;;;;      back.  That is the hook a seat plugs into (cf.session), and it is also
+;;;;      back.  That is the hook a seat (cf.session) plugs into, and it is also
 ;;;;      why this module works without one: with the `input' group, opening the
 ;;;;      path directly is the same call to open(2), and libinput cannot tell.
 ;;;;
-;;;;   2. The context has a descriptor, not the devices.  libinput_get_fd() is
-;;;;      pollable, and libinput_dispatch() moves events from the devices into the
-;;;;      queue; only then does libinput_get_event() return anything, and every
-;;;;      event returned has to be destroyed.  A compositor that never dispatches
-;;;;      gets no input at all, which is the same shape as the seat connection.
+;;;;   2. The context holds the descriptor; the devices are behind it.
+;;;;      libinput_get_fd() is pollable, and libinput_dispatch() moves events from
+;;;;      the devices into the queue.  Only then does libinput_get_event() return
+;;;;      anything, and every event returned has to be destroyed.
 ;;;;
-;;;;   3. Deltas are not positions.  A mouse reports how far it moved; the
-;;;;      compositor's seat wants where the pointer is, in output pixels.  The
-;;;;      accumulation and the clamp to the output are therefore ours, and they are
-;;;;      the part with unit tests (tests/unit/libinput.lisp) because they are
-;;;;      arithmetic, not a device.
+;;;;   3. Deltas are not positions.  A mouse reports how far it moved; the seat
+;;;;      wants where the pointer is, in output pixels.  The accumulation and the
+;;;;      clamp to the output are therefore ours, and they carry the unit tests
+;;;;      (tests/unit/libinput.lisp) because they are arithmetic, not a device.
 ;;;;
-;;;; What is deliberate here, and stated again in D56: the legacy
-;;;; LIBINPUT_EVENT_POINTER_AXIS is ignored.  Since libinput 1.19 every scroll is
-;;;; also delivered as one of SCROLL_WHEEL / SCROLL_FINGER / SCROLL_CONTINUOUS,
-;;;; and the legacy event is documented as sent *in addition* to them, so reading
-;;;; both means scrolling twice as fast as the finger moved.
+;;;; The legacy LIBINPUT_EVENT_POINTER_AXIS is deliberately left undecoded.  Since
+;;;; libinput 1.19 every scroll is also delivered as one of SCROLL_WHEEL /
+;;;; SCROLL_FINGER / SCROLL_CONTINUOUS, and the legacy event is documented as sent
+;;;; *in addition* to them, so reading both would scroll twice as fast as the
+;;;; finger moved.
 
 (in-package #:cl-user)
 
@@ -49,8 +47,9 @@
 ;;
 ;; libinput is loaded here and nowhere else.  libudev is loaded on first use
 ;; rather than at load time: a path context (libinput_path_create_context) does
-;; not need udev at all, and a machine without it can still run a compositor
-;; against a named device -- which is what the gate's virtual keyboard uses.
+;; not need udev at all, so a machine without it can still run a compositor
+;; against a named device -- which is what a test harness's virtual keyboard
+;; does.
 
 (cffi:define-foreign-library libinput
   (:unix (:or "libinput.so.10" "libinput.so")))
@@ -64,9 +63,9 @@
 ;;; Structs and constants
 ;;; ---------------------------------------------------------------------------
 ;;
-;; Both are two slots of one field each; the sizes are asserted at load time
-;; because an interface struct of the wrong shape is a callback into whatever
-;; follows it in memory.
+;; libinput_interface is two function pointers, declared here to match libinput.h
+;; exactly: a struct of the wrong shape is a callback into whatever follows it in
+;; memory.
 
 (cffi:defcstruct libinput-interface
   (open-restricted :pointer)
@@ -89,10 +88,11 @@
 (defconstant +cap-keyboard+ 0)
 (defconstant +cap-pointer+ 1)
 (defconstant +cap-touch+ 2)
-;; A touchpad is the device libinput calls a *gesture* device: pointer plus gestures.  A
-;; mouse does not have it, which is the test the natural-scrolling default below turns on
-;; -- natural scrolling means "the content moves with the fingers", and a wheel has no
-;; fingers.  libinput's enum, not a bit field.
+;; A touchpad is the device libinput calls a *gesture* device: pointer plus
+;; gestures.  A mouse does not have it, which is the test the natural-scrolling
+;; default in CONFIGURE-DEVICE turns on -- natural scrolling means "the content
+;; moves with the fingers", and a wheel has no fingers.  libinput's enum, not a
+;; bit field.
 (defconstant +cap-gesture+ 3)
 
 (defconstant +key-released+ 0)
@@ -139,7 +139,7 @@
   (event :pointer))
 
 ;; libinput 1.x frees a context by dropping the last reference; there is no
-;; libinput_destroy any more, and its absence is a link error rather than a
+;; libinput_destroy any more, and calling one would be a link error rather than a
 ;; silent behavioural difference.
 (cffi:defcfun ("libinput_unref" %unref) :pointer
   (context :pointer))
@@ -226,6 +226,10 @@
 ;;; ---------------------------------------------------------------------------
 ;;; Conditions
 ;;; ---------------------------------------------------------------------------
+;;
+;; One condition for every failure this module can detect, because they all mean
+;; the same thing to a caller: a libinput (or libudev, or seat) call did not do
+;; what was asked, and the operation names which one.
 
 (define-condition input-error (error)
   ((operation :initarg :operation :reader input-error-operation)
@@ -252,9 +256,10 @@
     (404 . :scroll-wheel)
     (405 . :scroll-finger)
     (406 . :scroll-continuous))
-  "libinput event type -> what this module does with it.  Unlisted types are
-counted as ignored, not as errors: a device may report touch, gestures or
-switches that this slice does not decode yet.")
+  "libinput event type -> what this module does with it.
+
+Unlisted types are counted as ignored rather than reported as errors: a device may
+send touch, gesture or switch events that this module does not decode yet.")
 
 (defun event-kind (type)
   "The keyword for a libinput event TYPE, or NIL when the type is not decoded."
@@ -263,11 +268,14 @@ switches that this slice does not decode yet.")
 (defparameter +buttons+
   '((#x110 . :left) (#x111 . :right) (#x112 . :middle)
     (#x113 . :side) (#x114 . :extra))
-  "evdev button code -> the name a composer's policy switches on.")
+  "evdev button code -> the name a compositor's policy switches on.")
 
 (defun button-name (code)
   "The keyword for an evdev button CODE, or CODE itself when it has no name."
   (or (cdr (assoc code +buttons+)) code))
+
+;; The two state enums, spelled the way the seat speaks them.  libinput numbers them
+;; per event type, which is why there are two functions for one keyword pair.
 
 (defun key-state-keyword (state)
   (if (= state +key-pressed+) :pressed :released))
@@ -287,7 +295,7 @@ switches that this slice does not decode yet.")
 
 This is the boundary the unit tests stand on: everything downstream of it (pointer
 accumulation, clamping, key naming, what the sink is told) is ordinary Lisp, and a
-test can construct these without a device, a descriptor or a library."
+test can build these without a device, a descriptor or a library."
   (type 0 :type integer)
   (kind nil)
   (key 0 :type integer)
@@ -307,20 +315,22 @@ test can construct these without a device, a descriptor or a library."
 ;;; ---------------------------------------------------------------------------
 
 (defun clamp-coordinate (value limit)
-  "Clamp VALUE into [0, LIMIT-1] as an integer, or 0 when there is no output yet.
+  "Clamp VALUE into [0, LIMIT-1] as an integer, or return 0 with no output yet.
 
-The same rule as the framework's own clamp (D47), applied to the position the
-device implies rather than to a grab's copy of it."
+LIMIT is the output's size in device pixels and NIL or zero means there is no output
+to clamp to.  The arithmetic is the same as the framework's own clamp, applied to the
+position the device implies rather than to a grab's copy of it."
   (if (or (null limit) (not (plusp limit)))
       0
       (max 0 (min (round value) (1- limit)))))
 
 (defun accumulate-pointer (driver dx dy)
-  "Move the driver's pointer by (DX, DY) and return the clamped position.
+  "Move DRIVER's pointer by (DX, DY), clamped to its output, and return the position.
 
-Clamped to the output, not allowed to wander: a pointer pushed past an edge and
-brought back must come back from the edge, not from 3000 pixels outside it, or the
-first motion after a long drag teleports."
+Returns two values, the new X and Y.  The clamp applies to the stored position, not
+to the delta: a pointer pushed past an edge and brought back must come back from the
+edge, not from 3000 pixels outside it, or the first motion after a long drag
+teleports."
   (let* ((width (input-driver-width driver))
          (height (input-driver-height driver))
          (x (clamp-coordinate (+ (input-driver-pointer-x driver) dx) width))
@@ -366,10 +376,29 @@ first motion after a long drag teleports."
    (config-applied :initform 0 :accessor input-driver-config-applied-count)
    (callback-errors :initform '() :accessor input-driver-callback-errors))
   (:documentation
-   "A libinput context and the state that turns its stream into seat traffic.
+   "A libinput context and the state that turns its event stream into seat traffic.
 
-One driver per seat.  DEVICES maps a device's sysname to what was learned about
-it, and the order of the plist in that table is the order the log prints."))
+ID is the number the two interface callbacks travel through C as user_data, and the
+key this driver is registered under.  SESSION is the cf.session:session devices are
+opened through, or NIL when they are opened directly; either way libinput sees the
+same open(2).  SINK is the function of (kind payload) that DELIVER calls, and it is
+the policy seam of the module.
+
+WIDTH and HEIGHT are the output the pointer is clamped to, in device pixels, and
+POINTER-X and POINTER-Y are the pointer position in those coordinates.  Both start
+at zero; CLAMP-COORDINATE treats a zero or missing size as no output yet.
+
+DEVICES maps a device's sysname to the plist DEVICE-INFO builds from its
+DEVICE_ADDED event, and the key order of that plist is fixed by that function.
+OPEN-FDS maps a descriptor handed to libinput to whatever opened it -- a seat's
+device id, or T for a direct open -- because close_restricted gets the descriptor
+back and nothing else.
+
+SOURCE is the reactor source that polls the context and SUSPENDED-P is true between
+SUSPEND-INPUT and RESUME-INPUT.  The counters (INPUT-DRIVER-EVENT-COUNT and its
+neighbours) and the CALLBACK-ERRORS list are what a log line or a test reads;
+conditions raised by the callbacks and by the sink are recorded there rather than
+propagated."))
 
 (defvar *drivers* (make-hash-table)
   "Driver id -> driver, for the two interface callbacks.  Same trick as
@@ -386,14 +415,20 @@ cf.session's *SESSIONS*: an integer travels through C as user_data.")
 ;;; ---------------------------------------------------------------------------
 ;;; The interface libinput calls back into
 ;;; ---------------------------------------------------------------------------
+;;
+;; libinput asks the application to open and close devices, and both answers land
+;; here.  The user_data pointer is what names the driver, and a descriptor nobody
+;; recognises is refused.
 
 (defun %open-restricted (driver path flags)
   "Open PATH for libinput and return a descriptor, or a negative errno.
 
-libinput's contract: on failure return -errno rather than signalling.  Through a
-seat the descriptor belongs to the seat; directly it is ours, and either way
-close_restricted gets only the fd back, so the fd -> what-opened-it map is kept
-here."
+This is libinput's contract: on failure return -errno rather than signalling.  FLAGS
+is the open(2) flag word libinput would have passed, and it is ignored here because
+neither route accepts it: session:open-session-device takes a path, and FFI:OPEN-PATH
+already opens read/write and non-blocking.  Through a seat the descriptor belongs to
+the seat; directly it is ours.  Either way close_restricted eventually gets only the
+descriptor back, so the fd -> what-opened-it map is kept here."
   (handler-case
       (let ((fd (if (and (input-driver-session driver)
                          (session:session-enabled-p (input-driver-session driver)))
@@ -412,7 +447,9 @@ here."
       (- (or (session:session-error-errno condition) ffi:+eacces+)))))
 
 (defun %close-restricted (driver fd)
-  "Give a descriptor back: to the seat when it came from one, to close(2) when not."
+  "Give a descriptor back: to the seat when it came from one, to close(2) when not.
+
+A descriptor this driver never handed out is left alone."
   (multiple-value-bind (owner known-p) (gethash fd (input-driver-open-fds driver))
     (when known-p
       (remhash fd (input-driver-open-fds driver))
@@ -425,10 +462,10 @@ here."
 (defun %interface ()
   "A fresh interface struct, with both callbacks installed.
 
-Allocated per driver, even though the two callbacks are the same functions: the
+Allocated per driver even though the two callbacks are the same functions.  The
 user_data pointer that tells them which driver is calling comes from the context,
 not from the struct, so nothing about the struct is per-driver -- but a shared one
-would be freed by the first driver to close."
+would be freed by whichever driver closed first."
   (let ((struct (cffi:foreign-alloc '(:struct libinput-interface))))
     (setf (cffi:foreign-slot-value struct '(:struct libinput-interface) 'open-restricted)
           (cffi:get-callback 'open-restricted-callback)
@@ -458,29 +495,33 @@ would be freed by the first driver to close."
 ;;; ---------------------------------------------------------------------------
 
 (defun deliver (driver kind payload)
-  "Hand KIND and PAYLOAD to the driver's sink.
+  "Hand KIND and PAYLOAD to DRIVER's sink and return KIND.
 
-The sink is a function, not a generic function, because it is a *policy* seam (a
-compositor's seat, a test's recording list) rather than an implementation seam
-like the kernel calls.  A sink that signals is recorded, not propagated: input
-decoding must not stop because a compositor's policy objected to one event."
+The sink is a function rather than a generic function because it is a *policy*
+seam -- a compositor's seat, a test's recording list -- and not an implementation
+seam like the kernel calls.  A sink that signals is recorded in the driver's
+CALLBACK-ERRORS, not propagated: input decoding must not stop because a policy
+objected to one event."
   (handler-case (funcall (input-driver-sink driver) kind payload)
     (error (condition) (push condition (input-driver-callback-errors driver))))
   kind)
 
 (defun device-info (device)
-  "A plist describing a libinput device, copied out while the event is alive.
+  "A plist describing DEVICE, copied out while the event carrying it is alive.
 
-Nothing here keeps the device pointer: libinput's device objects are refcounted,
-and the event that carried this one is destroyed as soon as the handler returns."
+The keys are :NAME, :SYSNAME, :VENDOR, :PRODUCT and :CAPS, which holds any of
+:KEYBOARD, :POINTER, :TOUCH and :GESTURE.  A missing name becomes the empty string.
+Nothing here keeps the device pointer: libinput's device objects are refcounted, and
+the event that carried this one is destroyed as soon as the handler returns."
   (let ((name (%device-get-name device))
         (sysname (%device-get-sysname device))
         (caps '()))
     (when (plusp (%device-has-capability device +cap-keyboard+)) (push :keyboard caps))
     (when (plusp (%device-has-capability device +cap-pointer+)) (push :pointer caps))
     (when (plusp (%device-has-capability device +cap-touch+)) (push :touch caps))
-    ;; Recorded because it is the distinction the natural-scrolling default turns on, and
-    ;; a device's capabilities are the only place that answer can be read afterwards.
+    ;; Recorded because it is the distinction the natural-scrolling default turns
+    ;; on, and a device's capabilities are the only place that answer can be read
+    ;; afterwards.
     (when (plusp (%device-has-capability device +cap-gesture+)) (push :gesture caps))
     (list :name (if (cffi:null-pointer-p name) "" (cffi:foreign-string-to-lisp name))
           :sysname (if (cffi:null-pointer-p sysname) "" (cffi:foreign-string-to-lisp sysname))
@@ -489,23 +530,24 @@ and the event that carried this one is destroyed as soon as the handler returns.
           :caps (nreverse caps))))
 
 (defun configure-device (driver device)
-  "Apply the framework's defaults to DEVICE: tap-to-click, and natural scrolling on touchpads.
+  "Apply the framework's defaults to DEVICE: taps, and natural scrolling on touchpads.
 
-Taps are `enabled when the device can', which is libinput's own default for touchpads
-and the only sensible one.  Natural scrolling is the opposite call: libinput defaults it
-off, and the framework turns it on **only for devices that have gestures** -- a touchpad,
-where the finger is on the surface and the content moving with it is what people expect.
+Taps are enabled whenever the device supports them, which is libinput's own default
+for touchpads.  Natural scrolling is the opposite call: libinput defaults it off, and
+this turns it on only for devices that have gestures -- a touchpad, where the finger
+is on the surface and the content moving with the finger is what people expect.
 
 A mouse wheel keeps libinput's default, because natural scrolling inverts a wheel's
-direction too: with this enabled on a mouse, rolling the wheel away from you scrolls the
-wrong way against every other compositor on the machine.  That was a bug report -- Emacs
-scrolling backwards under `cl-tinywl` and forwards under Umbriel -- and the fix is to ask
-which device it is rather than to flip the framework's opinion for everybody (D76).
+direction too: with this enabled on a mouse, rolling the wheel away from you scrolls
+the wrong way against every other compositor on the machine.  The default is therefore
+a per-device question, answered by what the device can do, rather than one opinion
+flipped for everybody.
 
 libinput documents the finger count as the only honest way to know whether a device
-supports tapping at all, and calling a setter on a device that does not is a call with no
-effect rather than an error.  The device pointer is only valid while the DEVICE_ADDED
-event that carried it is alive, which is why this runs from the event loop and not later."
+supports tapping at all, and calling the setter on a device that does not is a call
+with no effect rather than an error.  DEVICE is only valid while the DEVICE_ADDED
+event that carried it is alive, which is why this runs from the event loop and not
+later."
   (incf (input-driver-config-applied-count driver))
   (when (plusp (%device-tap-get-finger-count device))
     (%device-tap-set-enabled device +tap-enabled+))
@@ -519,13 +561,14 @@ event that carried it is alive, which is why this runs from the event loop and n
   plist)
 
 (defun apply-raw-event (driver raw)
-  "Act on one decoded event.
+  "Act on one decoded RAW event.
 
-This is the whole policy of the module, in one COND: a key becomes a keysym name
+This is the whole policy of the module, in one CASE: a key becomes a keysym name
 (the seat speaks keysym names, the device speaks evdev codes), a delta becomes a
 position, a button becomes a name, a scroll value becomes an axis.  Everything it
-calls is either arithmetic or DELIVER, which is why the unit tests can drive it
-with a list and no hardware."
+calls is either arithmetic or DELIVER, which is why the unit tests can drive it with
+a list and no hardware.  Each branch also counts into the driver, and an unlisted
+kind only counts as ignored."
   (incf (input-driver-event-count driver))
   (let ((kind (raw-event-kind raw)))
     (case kind
@@ -537,9 +580,9 @@ with a list and no hardware."
                                         :code (raw-event-key raw)
                                         :state (raw-event-key-state raw)))
              (progn
-               ;; A multimedia key, a keypad key, or a key the phase-3 table does
-               ;; not name.  Dropping it silently would make "nothing happened" and
-               ;; "no such key" the same report (D54's rule about skips).
+               ;; A multimedia key, a keypad key, or a key the keymap does not
+               ;; name.  Dropping it silently would make "nothing happened" and
+               ;; "no such key" the same report, so it is counted and delivered.
                (incf (input-driver-unknown-key-count driver))
                (deliver driver :unknown-key (list :code (raw-event-key raw)))))))
       (:motion
@@ -582,10 +625,16 @@ with a list and no hardware."
 ;;; ---------------------------------------------------------------------------
 ;;; Reading events out of C
 ;;; ---------------------------------------------------------------------------
+;;
+;; A libinput event pointer is valid only between libinput_get_event and
+;; libinput_event_destroy, so every field this module keeps is copied out here and
+;; the pointer is gone by the time policy sees the event.
 
 (defun read-event (driver event type)
-  "Translate one libinput event pointer into a RAW-EVENT, or NIL when the type is
-not one this module decodes."
+  "Translate the libinput event pointer EVENT of TYPE into a RAW-EVENT, or NIL.
+
+NIL means TYPE is not one this module decodes.  The pointer's fields are read here,
+not later: libinput owns the event until it is destroyed."
   (let ((kind (event-kind type)))
     (when kind
       (let ((raw (make-raw-event :type type :kind kind)))
@@ -606,11 +655,10 @@ not one this module decodes."
                  (raw-event-button-state raw)
                  (button-state-keyword (%pointer-get-button-state event))))
           ((:scroll-wheel :scroll-finger :scroll-continuous)
-           ;; A scroll event carries one axis per event, and the axis that has no value
-           ;; must not be read: libinput's header requires HAS_AXIS first, and reading an
-           ;; unset axis is a client bug it logs -- which is how the soak found this
-           ;; (`client bug: value requested for unset axis', thirteen times on one
-           ;; scroll).  Horizontal when it is the only axis set, vertical otherwise.
+           ;; A scroll event carries one axis per event, and the axis with no value
+           ;; must not be read: libinput's header requires HAS_AXIS first, and
+           ;; reading an unset axis is a client bug it logs.  HORIZONTAL when it is
+           ;; the only axis set, vertical otherwise.
            (let ((horizontal-p (plusp (%pointer-has-axis event +axis-horizontal+)))
                  (vertical-p (plusp (%pointer-has-axis event +axis-vertical+))))
              (cond
@@ -629,7 +677,11 @@ not one this module decodes."
         raw))))
 
 (defun handle-event (driver event)
-  "Decode and act on one event pointer."
+  "Decode and act on one libinput event pointer, destroying nothing.
+
+DEVICE_ADDED is the one kind with work of its own: the device's defaults are applied
+while the pointer is alive, then the event goes to APPLY-RAW-EVENT like any other.
+An undecoded type is counted as ignored."
   (let* ((type (%event-get-type event))
          (kind (event-kind type)))
     (cond
@@ -649,11 +701,14 @@ not one this module decodes."
          (unless raw (incf (input-driver-ignored-count driver))))))))
 
 (defun poll-input (driver)
-  "Dispatch once and drain the queue.  Returns the number of events handled.
+  "Dispatch once and drain DRIVER's queue, returning the number of events handled.
 
-Every event returned by libinput_get_event has to be destroyed, including the ones
-this module ignores, so the destroy is in an UNWIND-PROTECT around the handler
-rather than after it."
+Returns 0 without dispatching while the driver is suspended.  Signals INPUT-ERROR
+when libinput_dispatch reports a failure.
+
+Every event libinput_get_event returns has to be destroyed, including the ones this
+module ignores, so the destroy sits in an UNWIND-PROTECT around the handler and not
+after it."
   (when (input-driver-suspended-p driver)
     (return-from poll-input 0))
   (let ((context (input-driver-context driver)))
@@ -671,7 +726,9 @@ rather than after it."
 ;;; ---------------------------------------------------------------------------
 
 (defun make-udev ()
-  "A udev context, loading libudev on first use.  Signals INPUT-ERROR when absent."
+  "A udev context, loading libudev on first use.
+
+Signals INPUT-ERROR when libudev is absent or udev_new fails."
   (handler-case (cffi:use-foreign-library libudev)
     (error (condition)
       (error 'input-error :operation "load-libudev" :detail (princ-to-string condition))))
@@ -681,7 +738,13 @@ rather than after it."
     udev))
 
 (defun make-input-driver (&key compositor sink (width 0) (height 0) session)
-  "An unopened driver.  OPEN-INPUT is what makes a context for it."
+  "An unopened driver; OPEN-INPUT is what gives it a libinput context.
+
+COMPOSITOR is kept for the reactor lookup in CLOSE-INPUT, SINK defaults to a function
+that ignores every event, WIDTH and HEIGHT are the output the pointer is clamped to
+in device pixels, and SESSION is the cf.session:session to open devices through, or
+NIL to open them directly.  Returns the driver, already registered for the interface
+callbacks."
   (let ((driver (make-instance 'input-driver
                                :id (incf *next-driver-id*)
                                :compositor compositor
@@ -694,11 +757,13 @@ rather than after it."
     driver))
 
 (defun open-input (driver &key (seat-name "seat0") (udev t))
-  "Create the context: a udev context assigned to SEAT-NAME, or a path context.
+  "Create DRIVER's context: a udev context assigned to SEAT-NAME, or a path context.
 
-A path context has no hotplug and no seat: devices are added by name with
-ADD-INPUT-DEVICE, which is what the gate's virtual keyboard uses and what a
-compositor on a machine without udev can still run with."
+SEAT-NAME defaults to the string seat0 and is used only when UDEV is true, which is
+its default.  UDEV NIL asks for a path context instead: no hotplug and no seat, with
+devices added by name using ADD-INPUT-DEVICE, which is what a compositor on a machine
+without udev can still run on.  Returns DRIVER; signals INPUT-ERROR when the context
+cannot be created or the seat cannot be assigned."
   (let ((context (if udev
                      (progn
                        (setf (input-driver-udev driver) (make-udev))
@@ -718,28 +783,36 @@ compositor on a machine without udev can still run with."
 (defun input-driver-open-count (driver)
   "How many descriptors libinput currently holds for DRIVER.
 
-A function rather than a slot: the map is the truth, and a counter beside it is
-one more thing that can disagree with it after a failed close."
+A function rather than a slot: the map is the truth, and a counter beside it is one
+more thing that can disagree with it after a failed close."
   (hash-table-count (input-driver-open-fds driver)))
 
 (defun add-input-device (driver path)
-  "Add one device by path (path contexts only).  Returns the device pointer or NIL.
+  "Add the device at PATH to DRIVER and return its pointer, or NIL.
 
-A device that cannot be opened is NIL, not an error: libinput logs the errno and a
-caller enumerating /dev/input must be able to skip a node somebody else has."
+Path contexts only.  A device that cannot be opened is NIL rather than an error:
+libinput logs the errno, and a caller enumerating /dev/input must be able to skip a
+node that somebody else holds."
   (%path-add-device (input-driver-context driver) path))
 
+;; The descriptor to poll for events.  Only valid after OPEN-INPUT, which is when
+;; the context exists.
 (defun input-fd (driver) (%get-fd (input-driver-context driver)))
 
 (defun suspend-input (driver)
-  "Stop reading (a VT switch away).  libinput_resume is required to start again."
+  "Stop reading, as a VT switch away does; RESUME-INPUT is what starts it again.
+
+The flag in the driver is what makes the call idempotent, and POLL-INPUT returns 0
+without dispatching while it is set.  Returns true."
   (unless (input-driver-suspended-p driver)
     (%suspend (input-driver-context driver))
     (setf (input-driver-suspended-p driver) t))
   t)
 
 (defun resume-input (driver)
-  "Start reading again after SUSPEND-INPUT, reopening the devices through the seat."
+  "Start reading again after SUSPEND-INPUT, reopening the devices through the seat.
+
+The flag in the driver is what makes the call idempotent.  Returns true."
   (when (input-driver-suspended-p driver)
     (%resume (input-driver-context driver))
     (setf (input-driver-suspended-p driver) nil))
@@ -748,8 +821,10 @@ caller enumerating /dev/input must be able to skip a node somebody else has."
 (defun close-input (driver)
   "Remove the reactor source, destroy the context, unref udev, forget the driver.
 
-libinput_unref closes every device through close_restricted, so the fd map is
-emptied by that call rather than by a loop here."
+libinput_unref hands back every device it still holds through close_restricted, so
+most entries leave the descriptor map there.  The loop below covers what a seat left
+behind when it was disabled mid-close; close_session_device is idempotent, and the
+map is emptied at the end either way.  Returns true."
   (when (input-driver-source driver)
     (handler-case (reactor:remove-source
                    (srv:display-reactor (cf:compositor-display (input-driver-compositor driver)))
@@ -762,7 +837,7 @@ emptied by that call rather than by a loop here."
   (unless (cffi:null-pointer-p (input-driver-interface driver))
     (cffi:foreign-free (input-driver-interface driver))
     (setf (input-driver-interface driver) (cffi:null-pointer)))
-  ;; libinput closed the descriptors it opened; anything left belongs to a seat
+  ;; libinput handed back the descriptors it opened; anything left belongs to a seat
   ;; that was disabled mid-close, and close_session_device is idempotent.
   (when (input-driver-session driver)
     (maphash (lambda (fd owner) (declare (ignore fd))
@@ -784,10 +859,11 @@ emptied by that call rather than by a loop here."
 (defun compositor-sink (compositor)
   "The sink that feeds COMPOSITOR's seat, which is what a backend's events are for.
 
-The four calls are the same ones the nested backend and the test harnesses use
-(INJECT-KEY and friends), so a key from a real keyboard takes exactly the path a key
-from a test does: through the keybindings, the grabs and the switcher before the
-focused client."
+Returns a function of (kind payload) that answers :KEY, :MOTION, :BUTTON and :AXIS and
+ignores every other kind.  The four calls are the ones the nested backend and the test
+harnesses use (INJECT-KEY and friends), so a key from a real keyboard takes exactly
+the path a key from a test does: through the keybindings, the grabs and the switcher
+before the focused client."
   (lambda (kind payload)
     (macrolet ((field (key) `(getf payload ,key)))
       (case kind
@@ -798,11 +874,13 @@ focused client."
         (t nil)))))
 
 (defun start-input (compositor &key (seat-name "seat0") (udev t) session sink)
-  "Create a driver for COMPOSITOR, open it, and watch its fd in the reactor.
+  "Create a driver for COMPOSITOR, open it, and watch its descriptor in the reactor.
 
-Returns the driver; STOP-INPUT is its undo.  SESSION, when given, is a
-cf.session:session and devices are opened through it; otherwise they are opened
-directly, which needs read access to the device nodes."
+SEAT-NAME defaults to the string seat0 and UDEV to true, and both are passed to
+OPEN-INPUT.  SESSION, when given, is a cf.session:session and devices are opened
+through it; otherwise they are opened directly, which needs read access to the device
+nodes.  SINK defaults to COMPOSITOR-SINK, and the output size is COMPOSITOR's own, in
+device pixels.  Returns the driver; STOP-INPUT is its undo."
   (let* ((reactor (srv:display-reactor (cf:compositor-display compositor)))
          (driver (make-input-driver :compositor compositor
                                     :session session
@@ -820,9 +898,11 @@ directly, which needs read access to the device nodes."
     driver))
 
 (defun stop-input (driver)
-  "The undo of START-INPUT."
+  "The undo of START-INPUT.  Returns true."
   (close-input driver))
 
+;; The sysnames of the devices the driver has been told about, sorted, which is what
+;; a log line or a test wants to read.
 (defun input-driver-device-names (driver)
   (sort (loop for sysname being the hash-keys of (input-driver-devices driver)
               collect sysname)

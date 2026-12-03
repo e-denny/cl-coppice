@@ -1,5 +1,24 @@
 ;;;; SPDX-FileCopyrightText: 2026 Edgar Denny
 ;;;; SPDX-License-Identifier: GPL-3.0-or-later
+;;;;
+;;;; The WAYLAND.SERVER package: what it imports, what it exports, and how a
+;;;; compositor plugs into it.
+;;;;
+;;;; The server sits on the same layers as the client.  The wire codec comes
+;;;; from WAYLAND.WIRE, buffered I/O from WAYLAND.IO, the id namespaces and the
+;;;; object table from WAYLAND.OBJECT, the event loop from WAYLAND.REACTOR, the
+;;;; syscalls from WAYLAND.FFI, and the interface metadata from
+;;;; WAYLAND.PROTOCOL.
+;;;;
+;;;; The request and event generic functions are generated per protocol and
+;;;; arrive from the generated packages (WAYLAND for the core protocol,
+;;;; XDG-SHELL for xdg-shell).  Request methods are specialised on resource
+;;;; classes here and handle incoming messages; event methods are specialised on
+;;;; resources too and send outgoing ones.
+;;;;
+;;;; The import lists are grouped by the layer or the protocol a name comes
+;;;; from, and the export list by the part of the server API its names belong
+;;;; to.
 
 (in-package #:cl-user)
 
@@ -7,19 +26,27 @@
   (:use #:cl)
   (:nicknames #:wl.server)
   (:documentation
-   "Wayland server: the socket, the clients on it, globals, resources and the
-id namespace.
+   "The server side of the Wayland protocol: the socket, the clients on it,
+globals, resources, the id namespaces and the protocol objects a compositor
+serves.
 
-This is a protocol implementation, not a binding: it speaks the wire format that
-cl-wayland-core implements and uses the interface metadata the generated WAYLAND
-package provides (docs/protocol-layer.md §5).  A compositor is built on top of it
-by subclassing RESOURCE and specialising the generated request generic
-functions:
+This is a protocol implementation and not a binding.  It encodes and decodes
+the wire format that WAYLAND.WIRE defines and works from the interface metadata
+in WAYLAND.PROTOCOL, so opcodes, argument types and versions come from the
+schema rather than from hand-written code (docs/protocol-layer.md §4.3, §5).  A
+compositor is built on top of the server by subclassing RESOURCE and
+specialising the generated request generic functions:
 
   (defmethod wl-surface.attach ((surface my-surface) buffer x y) ...)
 
-Phase 1 covers the transport, ids, globals, bind, sync, errors and teardown; the
-protocol content (surfaces, shm, seats) arrives in phase 2.")
+DISPLAY is the listening socket and the reactor that serves it, CLIENT one peer
+on that socket, and RESOURCE the base class of every object a client can name.
+The package owns the id namespaces, global registration and bind, wl_display
+sync and delete_id, the error that disconnects a client, and the teardown that
+releases everything a client held.  It also implements the objects themselves:
+wl_registry, wl_compositor, wl_shm, wl_output, wl_seat with pointer, keyboard
+and touch, the data device, and xdg-shell at version 1, each with the state
+transitions and error replies the protocol requires.")
   (:import-from #:wayland.object
                 #:+first-client-id+
                 #:+client-id-max+
@@ -114,9 +141,10 @@ protocol content (surfaces, shm, seats) arrives in phase 2.")
                 #:source-fd
                 #:source-interest)
   ;; The generated generic functions this package implements the server side of
-  ;; (docs/protocol-layer.md §4.3).  Requests are specialised on resources;
-  ;; events are specialised to *emit*, because on this side a call on an event
-  ;; generic function means "send it".
+  ;; (docs/protocol-layer.md §4.3).  A request method is specialised on the
+  ;; resource the message arrived for and handles it; an event method is
+  ;; specialised on the resource the event goes out on and sends it, so on this
+  ;; side a call on an event generic function means "send it" (EVENTS.LISP).
   (:import-from #:wayland
                 #:wl-display.sync
                 #:wl-display.get-registry
@@ -158,7 +186,7 @@ protocol content (surfaces, shm, seats) arrives in phase 2.")
                 #:wl-surface.damage-buffer
                 #:wl-surface.enter
                 #:wl-surface.leave
-                ;; wl_seat, wl_pointer, wl_keyboard, wl_touch (version 4)
+                ;; wl_seat, wl_pointer, wl_keyboard and wl_touch at version 4.
                 #:wl-seat.get-pointer
                 #:wl-seat.get-keyboard
                 #:wl-seat.get-touch
@@ -184,7 +212,7 @@ protocol content (surfaces, shm, seats) arrives in phase 2.")
                 #:wl-touch.up
                 #:wl-touch.motion
                 #:wl-touch.cancel
-                ;; the data device (D64)
+                ;; The data device: manager, source, device and offer.
                 #:wl-data-device-manager.create-data-source
                 #:wl-data-device-manager.get-data-device
                 #:wl-data-source.offer
@@ -213,7 +241,8 @@ protocol content (surfaces, shm, seats) arrives in phase 2.")
                 #:wl-data-offer.offer
                 #:wl-data-offer.source-actions
                 #:wl-data-offer.action
-                ;; opcodes of the events the server sends in phase 1
+                ;; The opcodes of the events the server sends for the core
+                ;; protocol objects.
                 #:+wl-display-error+
                 #:+wl-display-delete-id+
                 #:+wl-registry-global+
@@ -248,7 +277,7 @@ protocol content (surfaces, shm, seats) arrives in phase 2.")
                 #:+wl-touch-up+
                 #:+wl-touch-motion+
                 #:+wl-touch-cancel+
-                ;; data-device opcodes
+                ;; The opcodes of the data-device events the server sends.
                 #:+wl-data-source-target+
                 #:+wl-data-source-send+
                 #:+wl-data-source-cancelled+
@@ -264,7 +293,8 @@ protocol content (surfaces, shm, seats) arrives in phase 2.")
                 #:+wl-data-offer-offer+
                 #:+wl-data-offer-source-actions+
                 #:+wl-data-offer-action+
-                ;; data-device enums
+                ;; The data-device enums: drag-and-drop actions and the error
+                ;; codes of the four objects.
                 #:+wl-data-device-manager-dnd-action-none+
                 #:+wl-data-device-manager-dnd-action-copy+
                 #:+wl-data-device-manager-dnd-action-move+
@@ -277,7 +307,8 @@ protocol content (surfaces, shm, seats) arrives in phase 2.")
                 #:+wl-data-offer-error-invalid-action-mask+
                 #:+wl-data-offer-error-invalid-action+
                 #:+wl-data-offer-error-invalid-offer+
-                ;; capability / state enums
+                ;; The seat capability, pointer button and axis, and keyboard
+                ;; keymap and key-state enums.
                 #:+wl-seat-capability-pointer+
                 #:+wl-seat-capability-keyboard+
                 #:+wl-seat-capability-touch+
@@ -291,14 +322,15 @@ protocol content (surfaces, shm, seats) arrives in phase 2.")
                 #:+wl-keyboard-key-state-pressed+
                 #:+wl-keyboard-key-state-released+
                 #:+wl-keyboard-key-state-repeated+
-                ;; wl_shm / wl_shm_pool error codes
+                ;; The wl_shm and wl_shm_pool error codes.
                 #:+wl-shm-error-invalid-format+
                 #:+wl-shm-error-invalid-stride+
                 #:+wl-shm-error-invalid-fd+
                 #:+wl-shm-pool-error-invalid-format+
                 #:+wl-shm-pool-error-invalid-stride+)
-  ;; xdg-shell is a separate generated package (it is a separate protocol), and
-  ;; this server implements the v1 subset of it: see XDG-SHELL.LISP.
+  ;; xdg-shell has its own protocol XML, so its requests live in a generated
+  ;; package of their own.  This server implements version 1 of it; see
+  ;; XDG-SHELL.LISP for the state machine and the objects.
   (:import-from #:xdg-shell
                 #:xdg-wm-base.destroy
                 #:xdg-wm-base.get-xdg-surface
@@ -327,7 +359,8 @@ protocol content (surfaces, shm, seats) arrives in phase 2.")
                 #:xdg-toplevel.set-minimized
                 #:xdg-toplevel.configure
                 #:xdg-toplevel.close
-                ;; popups and positioners (v1: one configure, no reposition)
+                ;; Popups and positioners.  At version 1 a popup gets one
+                ;; configure and is never repositioned.
                 #:xdg-positioner.destroy
                 #:xdg-positioner.set-size
                 #:xdg-positioner.set-anchor-rect
@@ -339,33 +372,34 @@ protocol content (surfaces, shm, seats) arrives in phase 2.")
                 #:xdg-popup.grab
                 #:xdg-popup.configure
                 #:xdg-popup.popup-done
-                ;; opcodes of the events the server sends
+                ;; The opcodes of the xdg-shell events the server sends.
                 #:+xdg-wm-base-ping+
                 #:+xdg-surface-configure+
                 #:+xdg-toplevel-configure+
                 #:+xdg-toplevel-close+
                 #:+xdg-popup-configure+
                 #:+xdg-popup-popup-done+
-                ;; xdg_wm_base.error
+                ;; The xdg_wm_base.error codes.
                 #:+xdg-wm-base-error-role+
                 #:+xdg-wm-base-error-defunct-surfaces+
                 #:+xdg-wm-base-error-not-the-topmost-popup+
                 #:+xdg-wm-base-error-invalid-popup-parent+
                 #:+xdg-wm-base-error-invalid-positioner+
-                ;; xdg_surface.error
+                ;; The xdg_surface.error codes.
                 #:+xdg-surface-error-not-constructed+
                 #:+xdg-surface-error-already-constructed+
                 #:+xdg-surface-error-unconfigured-buffer+
                 #:+xdg-surface-error-invalid-serial+
                 #:+xdg-surface-error-invalid-size+
                 #:+xdg-surface-error-defunct-role-object+
-                ;; xdg_toplevel.error
+                ;; The xdg_toplevel.error codes.
                 #:+xdg-toplevel-error-invalid-resize-edge+
                 #:+xdg-toplevel-error-invalid-parent+
                 #:+xdg-toplevel-error-invalid-size+
-                ;; xdg_popup.error
+                ;; The xdg_popup.error codes.
                 #:+xdg-popup-error-invalid-grab+
-                ;; xdg_positioner.error, .anchor, .gravity and .constraint_adjustment
+                ;; The xdg_positioner.error code, and its anchor, gravity and
+                ;; constraint-adjustment enums.
                 #:+xdg-positioner-error-invalid-input+
                 #:+xdg-positioner-anchor-none+
                 #:+xdg-positioner-anchor-top+
@@ -391,12 +425,13 @@ protocol content (surfaces, shm, seats) arrives in phase 2.")
                 #:+xdg-positioner-constraint-adjustment-flip-y+
                 #:+xdg-positioner-constraint-adjustment-resize-x+
                 #:+xdg-positioner-constraint-adjustment-resize-y+
-                ;; xdg_toplevel.state
+                ;; The xdg_toplevel.state enum.
                 #:+xdg-toplevel-state-maximized+
                 #:+xdg-toplevel-state-fullscreen+
                 #:+xdg-toplevel-state-activated+)
   (:export
-   ;; conditions
+   ;; Conditions.  SERVER-ERROR is the root, and every other condition here
+   ;; descends from it.
    #:server-error
    #:server-error-detail
    #:socket-condition
@@ -409,17 +444,19 @@ protocol content (surfaces, shm, seats) arrives in phase 2.")
    #:wl-protocol-error-code
    #:wl-protocol-error-message
    #:internal-error
-   ;; error codes (wl_display.error)
+   ;; The wl_display.error codes.
    #:+error-invalid-object+
    #:+error-invalid-method+
    #:+error-no-memory+
    #:+error-implementation+
-   ;; limits
+   ;; The id range, shared with the client side through WAYLAND.OBJECT.
    #:+first-client-id+
    #:+client-id-max+
    #:+first-server-id+
    #:+max-id+
-   ;; the display
+   ;; The display: one listening socket, one reactor, the clients connected to
+   ;; it, the globals it offers, and the serial counter that every enter, leave,
+   ;; button, key, configure and ping takes its serial from.
    #:display
    #:make-display
    #:close-display
@@ -437,7 +474,8 @@ protocol content (surfaces, shm, seats) arrives in phase 2.")
    #:display-valid-serial-p
    #:display-recent-serials
    #:flush-all
-   ;; clients
+   ;; A client: its socket and peer credentials, its object table, its input
+   ;; and output buffers, and the resources it owns.
    #:client
    #:client-id
    #:client-fd
@@ -455,7 +493,8 @@ protocol content (surfaces, shm, seats) arrives in phase 2.")
    #:teardown-client
    #:disconnect-client
    #:flush-client
-   ;; resources
+   ;; Resources: the server side of an object a client named, and the new_id
+   ;; the request being dispatched is about to claim.
    #:resource
    #:resource-id
    #:resource-client
@@ -467,7 +506,8 @@ protocol content (surfaces, shm, seats) arrives in phase 2.")
    #:destroy-resource
    #:pending-new-id
    #:take-new-id
-   ;; protocol objects this phase speaks
+   ;; The core protocol objects: wl_registry, wl_compositor, wl_shm, wl_output,
+   ;; and the surfaces, regions and buffers a compositor draws with.
    #:display-resource
    #:registry
    #:callback
@@ -545,7 +585,8 @@ protocol content (surfaces, shm, seats) arrives in phase 2.")
    #:+wl-shm-pool-error-invalid-format+
    #:+wl-shm-pool-error-invalid-stride+
    #:resource-destroy-function
-   ;; xdg-shell (v1): the objects, their state, and the policy hooks
+   ;; xdg-shell at version 1: the objects, their state, and the policy hooks a
+   ;; compositor overrides.
    #:xdg-wm-base
    #:xdg-surface
    #:xdg-toplevel
@@ -589,7 +630,7 @@ protocol content (surfaces, shm, seats) arrives in phase 2.")
    #:xdg-toplevel-mapped-p
    #:xdg-toplevel-closed-p
    #:xdg-toplevel-popups
-   ;; popups and positioners
+   ;; Popups and positioners: where a popup goes, and when it is dismissed.
    #:xdg-positioner
    #:xdg-popup
    #:xdg-positioner-size
@@ -642,7 +683,8 @@ protocol content (surfaces, shm, seats) arrives in phase 2.")
    #:grab-request-acceptable-p
    #:valid-serial-p
    #:+xdg-toplevel-state-activated+
-   ;; seats and input (version 4)
+   ;; Seats and input at version 4: the seat, its pointer, keyboard and touch,
+   ;; and the focus state that routes events to one surface.
    #:+seat-version+
    #:seat
    #:make-seat
@@ -695,7 +737,7 @@ protocol content (surfaces, shm, seats) arrives in phase 2.")
    #:send-keymap
    #:keymap-memfd
    #:seat-time
-   ;; the wl_seat / input enums a compositor or backend needs
+   ;; The wl_seat and input enums a compositor or a backend needs.
    #:+wl-seat-capability-pointer+
    #:+wl-seat-capability-keyboard+
    #:+wl-seat-capability-touch+
@@ -707,7 +749,8 @@ protocol content (surfaces, shm, seats) arrives in phase 2.")
    #:+wl-keyboard-keymap-format-xkb-v1+
    #:+wl-keyboard-key-state-pressed+
    #:+wl-keyboard-key-state-released+
-   ;; the data device (D64)
+   ;; The data device: clipboard and drag-and-drop, with the source, offer and
+   ;; drag state a compositor drives in both directions.
    #:+data-device-manager-version+
    #:data-device-manager
    #:data-device
@@ -759,7 +802,7 @@ protocol content (surfaces, shm, seats) arrives in phase 2.")
    #:+wl-data-offer-error-invalid-action-mask+
    #:+wl-data-offer-error-invalid-action+
    #:+wl-data-offer-error-invalid-offer+
-   ;; globals
+   ;; Globals: what the compositor offers, and the bind that hands it out.
    #:global
    #:global-name
    #:global-interface
@@ -769,12 +812,14 @@ protocol content (surfaces, shm, seats) arrives in phase 2.")
    #:add-global
    #:remove-global
    #:find-global
-   ;; events a compositor sends
+   ;; Sending events: the one entry point a compositor needs.
    #:send-event
-   ;; limits and policy knobs
+   ;; Limits and policy knobs: the per-client output buffer high-water mark
+   ;; above which a client counts as congested, and logging.
    #:+output-high-water-mark+
    #:*log-level*
    #:*log-stream*
    #:log-message
-   ;; the demo
+   ;; A ready-made display with wl_compositor and wl_output, enough for
+   ;; wayland-info to talk to.
    #:make-demo-display))

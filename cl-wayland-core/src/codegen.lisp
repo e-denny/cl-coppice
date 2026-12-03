@@ -1,34 +1,41 @@
 ;;;; SPDX-FileCopyrightText: 2026 Edgar Denny
 ;;;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;;;
-;;;; Schema -> Lisp source.
+;;;; Schema to Lisp source: write a WL-PROTOCOL out as a Lisp file.
 ;;;;
-;;;; Given a WL-PROTOCOL (usually parsed from XML, but the generators do not
-;;;; care where it came from), write a file of DEFINE-* forms that reproduces
-;;;; exactly the same schema when loaded, plus the names code wants to mention:
-;;;; one package per protocol, a version constant, an opcode constant and a
-;;;; generic function per message, a constant per enum entry.
+;;;; The protocol usually arrives parsed from XML, but the emitter never looks
+;;;; at XML.  It walks the schema objects and prints one DEFINE-INTERFACE,
+;;;; DEFINE-ENUM, DEFINE-REQUEST or DEFINE-EVENT form per node, plus the names
+;;;; code wants to mention: a package per protocol, a version constant, an
+;;;; opcode constant and a generic function per message, and a constant per
+;;;; enum entry.
 ;;;;
-;;;; Two properties are load-bearing and tested:
+;;;; Two properties are load-bearing:
 ;;;;
-;;;;   1. The generated file, loaded, produces metadata identical to the XML's.
-;;;;      So codegen is a pure re-spelling of the schema, not a second opinion.
-;;;;   2. The generated text is a function of the schema only -- no timestamps,
-;;;;      no paths in the body -- so a rebuild is reproducible.
+;;;;   1. Loading the generated file yields metadata identical to the schema it
+;;;;      came from, so generation is a re-spelling of the schema and never a
+;;;;      second opinion about its meaning.
+;;;;   2. The generated text is a function of the schema and the arguments alone
+;;;;      -- no timestamps, no paths in the body -- so a rebuild is
+;;;;      reproducible and a diff means a schema change.
 ;;;;
-;;;; docs/protocol-layer.md §4.
+;;;; docs/protocol-layer.md §4 has the schema-to-code picture.
 
 (in-package #:wayland.codegen)
 
 (defparameter *generated-by* "cl-wayland-asdf"
-  "Named in the header of every generated file.")
+  "The generator name written into the header comment of every generated file.")
 
 ;;; ---------------------------------------------------------------------------
 ;;; Naming
 ;;; ---------------------------------------------------------------------------
 
 (defun protocol-package-name (protocol)
-  "The package a protocol's symbols live in: wayland, xdg_shell -> XDG-SHELL."
+  "Return the name of the package that PROTOCOL's symbols live in.
+
+PROTOCOL is a WL-PROTOCOL.  The name is the protocol's Lisp name upcased, so
+\"wayland\" gives \"WAYLAND\" and \"xdg_shell\" gives \"XDG-SHELL\".  The name
+comes back as a string."
   (string-upcase (lisp-name-of (protocol-name protocol))))
 
 (defun interface-lisp-name (interface)
@@ -38,7 +45,7 @@
   (lisp-name-of (message-name message)))
 
 (defun message-symbol-name (interface message)
-  "wl-surface.attach"
+  "Return the name of MESSAGE's generic function, e.g. \"wl-surface.attach\"."
   (format nil "~A.~A" (interface-lisp-name interface) (message-lisp-name message)))
 
 (defun enum-symbol-name (interface enum)
@@ -49,18 +56,21 @@
 ;;; ---------------------------------------------------------------------------
 
 (defun write-lisp-string (string stream)
-  "A Lisp string literal, escapes and all.  Descriptions contain newlines and
-quotes; the printer knows how to spell them."
+  "Write STRING to STREAM as a Lisp string literal, escapes and all.
+
+Descriptions and summaries in the protocol XML contain newlines and quotes; the
+printer spells them out so the generated file reads back as the same text."
   (write string :stream stream :escape t :readably t))
 
 (defparameter +plain-token-characters+
   "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.+=*/<>!?%&@$")
 
 (defun plain-token-p (name)
-  "True when NAME can be written as a bare symbol token and read back as one.
+  "Return true when NAME can be written as a bare symbol token and read back as
+one.
 
-Enum entries named \"90\" are the reason this exists: an unescaped 90 reads as
-the number ninety, and the generated file then fails in a confusing place."
+Enum entries named \"90\" are why this exists: an unescaped 90 reads back as the
+number ninety, and the generated file then fails in a confusing place."
   (and (plusp (length name))
        (not (member name '("." "..") :test #'string=))
        (not (digit-char-p (char name 0)))
@@ -72,7 +82,10 @@ the number ninety, and the generated file then fails in a confusing place."
        (not (find #\\ name))))
 
 (defun write-symbol-name (name stream)
-  "Write NAME as a symbol token, bar-quoting it when it would not read back."
+  "Write NAME to STREAM as a symbol token, bar-quoting it when it must be.
+
+A name that PLAIN-TOKEN-P rejects goes inside vertical bars, so the reader
+recovers one symbol instead of a number, a dot form or two tokens."
   (if (plain-token-p name)
       (write-string name stream)
       (progn
@@ -81,13 +94,19 @@ the number ninety, and the generated file then fails in a confusing place."
         (write-string "|" stream))))
 
 (defun write-keyword (keyword stream)
-  "~A prints a keyword without its colon; the generated file needs the colon."
+  "Write KEYWORD to STREAM as a keyword literal, colon included.
+
+~A prints a keyword by its name alone, and the generated file needs the colon."
   (write-string ":" stream)
   (write-string (string-downcase (symbol-name keyword)) stream))
 
 (defun write-argument-spec (argument stream)
-  "A single argument in the define-request spelling:
-\(buffer :object :interface \"wl_buffer\" :allow-null t)."
+  "Write ARGUMENT to STREAM in the DEFINE-REQUEST argument spelling.
+
+An object argument comes out as
+(buffer :object :interface \"wl_buffer\" :allow-null t).  The :interface,
+:allow-null, :enum and :summary options appear only when ARGUMENT carries them,
+so the generated form stays as short as the schema allows."
   (write-string "(" stream)
   (write-symbol-name (lisp-name-of (arg-name argument)) stream)
   (write-string " " stream)
@@ -170,7 +189,13 @@ the number ninety, and the generated file then fails in a confusing place."
 ;;; ---------------------------------------------------------------------------
 
 (defun protocol-export-names (protocol)
-  "Every symbol the generated package exports, in definition order."
+  "Return the names that PROTOCOL's generated package exports, as strings.
+
+PROTOCOL is a WL-PROTOCOL.  For every interface the list holds the interface
+symbol, its version constant, one constant per enum entry, and for every
+request and event the message symbol with its opcode constant, in the order the
+generated file defines them.  Constant names come back lowercase, the way
+EMIT-PACKAGE writes them in the DEFPACKAGE :export clause."
   (let ((names '()))
     (dolist (interface (protocol-interfaces protocol))
       (push (interface-lisp-name interface) names)
@@ -220,7 +245,17 @@ the number ninety, and the generated file then fails in a confusing place."
   (format stream ")~%~%"))
 
 (defun generate-protocol-text (protocol &key (export t) (package nil))
-  "The Lisp source for PROTOCOL, as a string."
+  "Return the Lisp source text for PROTOCOL as a string.
+
+The text is a complete file: a header comment, a DEFPACKAGE form, then the
+DEFINE-* forms for every interface, enum, request and event of PROTOCOL, in
+schema order.  PROTOCOL is a WL-PROTOCOL.  When EXPORT is true the package form
+carries an :export clause listing every name the file defines.  PACKAGE names
+the package the file is read in; when it is NIL the name comes from
+PROTOCOL-PACKAGE-NAME.
+
+The result depends on PROTOCOL and these arguments alone, so identical input
+gives identical text."
   (let ((package (or package (protocol-package-name protocol))))
     (with-output-to-string (stream)
       (emit-header protocol stream)
@@ -235,7 +270,14 @@ the number ninety, and the generated file then fails in a confusing place."
           (emit-message interface event stream))))))
 
 (defun generate-protocol-file (protocol path &key (export t) (package nil))
-  "Write PROTOCOL's Lisp source to PATH.  Returns PATH."
+  "Write the Lisp source for PROTOCOL to PATH and return PATH.
+
+Creates any missing directories above PATH and replaces an existing file, whose
+contents are the text GENERATE-PROTOCOL-TEXT builds.  PROTOCOL is a
+WL-PROTOCOL and PATH a pathname designator; the file is written as UTF-8.
+EXPORT and PACKAGE are passed straight through and mean what they mean there.
+
+Returns PATH.  Signals an error if the file cannot be created or opened."
   (ensure-directories-exist path)
   (with-open-file (stream path :direction :output :if-exists :supersede
                                :external-format :utf-8)

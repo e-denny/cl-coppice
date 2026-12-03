@@ -1,16 +1,18 @@
 ;;;; SPDX-FileCopyrightText: 2026 Edgar Denny
 ;;;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;;;
-;;;; The syscall edge: sockets, sendmsg/recvmsg with SCM_RIGHTS, errno.
+;;;; The syscall edge: Unix sockets, sendmsg/recvmsg with SCM_RIGHTS, errno,
+;;;; descriptors, clocks, poll, and the eventfd/timerfd/signalfd trio.
 ;;;;
-;;;; This is libc, not libwayland (decision D1).  Every constant here is a
-;;;; Linux value, and the struct layouts are asserted at load time: a wrong
-;;;; MSG_CMSG_CLOEXEC or a mismatched msghdr is a silent descriptor leak, and
-;;;; that is exactly the class of bug nobody notices until a compositor has
-;;;; been up for three days.
+;;;; Everything here calls libc directly; libwayland never appears.  Every
+;;;; constant is a Linux value, and the C struct layouts are asserted at load
+;;;; time: a wrong MSG_CMSG_CLOEXEC or a mismatched msghdr is a silent
+;;;; descriptor leak, the class of bug that surfaces only after a compositor has
+;;;; run for days.
 ;;;;
-;;;; The 64-bit assumption is deliberate and checked.  A 32-bit build would
-;;;; need different struct layouts; we would rather fail loudly at load time.
+;;;; The 64-bit assumption is deliberate and checked.  A 32-bit build needs
+;;;; different struct layouts, and failing loudly at load time is better than
+;;;; corrupting a msghdr at run time.
 
 (in-package #:wayland.ffi)
 
@@ -41,7 +43,7 @@
 (defconstant +mfd-cloexec+ 1)
 
 (defconstant +unix-path-max+ 108
-  "sizeof(sun_path) in struct sockaddr_un on Linux, NUL included.")
+  "sizeof(sun_path) in struct sockaddr_un on Linux, including the NUL.")
 
 (defconstant +eintr+ 4)
 (defconstant +ebadf+ 9)
@@ -62,45 +64,47 @@
 (defconstant +eaddrinuse+ 98)
 (defconstant +econnaborted+ 103)
 (defconstant +enotsup+ 95)
-;; ENOSYS is what libseat's no-op backend answers when no provider took the seat,
-;; which is how "this session belongs to another compositor" reaches a caller (D56).
+;; libseat's no-op backend answers ENOSYS when no provider took the seat, which
+;; is how "this session belongs to another compositor" reaches a caller.
 (defconstant +enosys+ 38)
 ;; EBUSY is how a card says somebody else is driving it, which is a different
 ;; answer from "not allowed" and from "not there".
 (defconstant +ebusy+ 16)
-;; ENOSPC is what an atomic commit answers when the driver had no VRAM or IOMMU space to
-;; pin the framebuffer for the flip -- the DRM documentation names it as the refinement of
-;; ENOMEM for exactly that.  It is a fact about the card's memory at that moment, not
-;; about the buffer's layout (D134's third card run).
+;; ENOSPC is what an atomic commit answers when the driver had no VRAM or IOMMU
+;; space to pin the framebuffer for the flip.  The DRM documentation names it as
+;; the refinement of ENOMEM for exactly that case.  It is a fact about the
+;; card's memory at that moment, not about the buffer's layout.
 (defconstant +enospc+ 28)
 
-;; poll(2) events.  POLLIN and POLLOUT are the two a caller asks for; the rest
-;; only ever appear in REVENTS.
+;; poll(2) events.  A caller asks for POLLIN or POLLOUT; the rest only ever
+;; appear in REVENTS.
 (defconstant +poll-in+ #x1)
 (defconstant +poll-out+ #x4)
 (defconstant +poll-err+ #x8)
 (defconstant +poll-hup+ #x10)
 (defconstant +poll-nval+ #x20)
 
-;; open(2) and fcntl(2) values a server needs: a lock file it keeps open for the
-;; lifetime of the socket, and the listening socket itself -- plus the read-only
-;; and write-only directions OPEN-PATH offers, because a device node is opened
-;; for a direction rather than for a lock.
+;; open(2) and fcntl(2) values a server needs: a lock file kept open for the
+;; lifetime of the socket, and the listening socket itself.  The read-only,
+;; write-only and read-write directions are for OPEN-PATH, because a device
+;; node is opened for a direction rather than for a lock.
 (defconstant +o-rdonly+ 0)
 (defconstant +o-wronly+ 1)
 (defconstant +o-rdwr+ 2)
 (defconstant +o-creat+ #x40)
 (defconstant +o-cloexec+ #x80000)
-;; flock(2): LOCK_EX | LOCK_NB.  Advisory, per open file description, which is
-;; what makes two servers in one image (a nested compositor, a test harness)
-;; conflict correctly -- POSIX record locks are per process and would not.
+;; flock(2): LOCK_EX | LOCK_NB.  The lock is advisory and belongs to the open
+;; file description, so two servers in one image (a nested compositor, a test
+;; harness) conflict correctly; POSIX record locks belong to the process and
+;; would not.
 (defconstant +lock-ex+ 2)
 (defconstant +lock-nb+ 4)
 
 ;; getsockopt(SO_PEERCRED): who owns the other end of the connection.
 (defconstant +so-peercred+ 17)
 
-;; mmap(2).  A wl_shm pool is read-only shared memory: the client writes, we read.
+;; mmap(2).  A wl_shm pool is read-only shared memory: the client writes, the
+;; compositor reads.
 (defconstant +prot-read+ 1)
 (defconstant +prot-write+ 2)
 (defconstant +map-shared+ 1)
@@ -115,7 +119,7 @@
   (length :size))
 
 ;; struct msghdr, linux/socket.h.  CFFI inserts the same padding the C compiler
-;; does; the load-time check below catches a field list that drifted.
+;; does, and the load-time check below catches a field list that has drifted.
 (cffi:defcstruct (msghdr :conc-name msghdr-)
   (name :pointer)
   (namelen :unsigned-int)
@@ -136,8 +140,8 @@
   (family :unsigned-short)
   (path (:array :char 108)))
 
-;; struct sigaction, as libc lays it out on 64-bit Linux: handler, mask, flags,
-;; restorer (152 octets, with the padding the compiler inserts).
+;; struct sigaction, as libc lays it out on 64-bit Linux: handler, mask, flags
+;; and restorer, 152 octets including the padding the compiler inserts.
 (cffi:defcstruct (sigaction :conc-name sigaction-)
   (handler :pointer)
   (mask (:array :unsigned-long 16))
@@ -164,9 +168,11 @@
   (+ +cmsghdr-size+ (cmsg-align length)))
 
 (defun check-abi ()
-  "Fail loudly at load time if the C layouts are not the ones this file assumes.
+  "Fail loudly at load time when C layouts differ from the ones assumed here.
+
 SBCL constant-folds the comparisons and deletes the ERROR branch when they hold,
-which is the proof we want; other implementations simply run the check."
+which is the proof this file wants; other implementations simply run the check.
+Returns no useful value."
   (unless (and (= 8 (cffi:foreign-type-size :pointer))
                (= 8 (cffi:foreign-type-size :size))
                (= 16 (cffi:foreign-type-size '(:struct cmsghdr)))
@@ -240,9 +246,10 @@ which is the proof we want; other implementations simply run the check."
 (cffi:defcfun ("ftruncate" %ftruncate) :int
   (fd :int) (length :long))
 
-;; statx(2) rather than stat(3): the struct is the kernel's own, the same layout on every
-;; architecture (linux/stat.h), so the fields this project needs do not depend on a libc's
-;; struct stat.  ONLY the two at a fixed offset are read; see DEVICE-NUMBER.
+;; statx(2) rather than stat(3): the struct is the kernel's own, with the same
+;; layout on every architecture (linux/stat.h), so the fields this project needs
+;; do not depend on a libc's struct stat.  DEVICE-NUMBER reads only the two
+;; fields at a fixed offset.
 (cffi:defcfun ("statx" %statx) :int
   (dirfd :int) (path :string) (flags :int) (mask :unsigned-int) (buffer :pointer))
 
@@ -275,7 +282,7 @@ which is the proof we want; other implementations simply run the check."
   (string :pointer))
 
 (defun errno ()
-  "The calling thread's errno (glibc's __errno_location)."
+  "The calling thread's errno, read through glibc's __errno_location."
   (cffi:mem-ref (%errno-location) :int))
 
 (defun strerror (error-number)
@@ -302,7 +309,11 @@ which is the proof we want; other implementations simply run the check."
                      (strerror (io-error-errno condition))))))
 
 (defun syscall-failed (operation error-number)
-  "Signal the right condition for a failed syscall."
+  "Signal the condition for a failed syscall.
+
+OPERATION names the failed call in the report and ERROR-NUMBER is the errno.
+EPIPE and ECONNRESET mean the peer is gone, so they signal CONNECTION-CLOSED;
+every other errno signals IO-ERROR."
   (error (if (member error-number (list +epipe+ +econnreset+))
              'connection-closed
              'io-error)
@@ -319,8 +330,11 @@ which is the proof we want; other implementations simply run the check."
 ;;; ---------------------------------------------------------------------------
 
 (defun make-socket-pair (&key (nonblocking t) (cloexec t))
-  "A connected AF_UNIX stream pair.  Both ends are non-blocking and close-on-exec
-by default: those flags are set atomically at creation, never raced."
+  "Return the two ends of a connected AF_UNIX stream socket pair.
+
+NONBLOCKING and CLOEXEC both default to true and are passed to socketpair(2)
+itself, so the flags are set at creation and never raced.  Returns the two
+descriptors as two values."
   (let ((type (logior +sock-stream+
                       (if nonblocking +sock-nonblock+ 0)
                       (if cloexec +sock-cloexec+ 0))))
@@ -333,8 +347,10 @@ by default: those flags are set atomically at creation, never raced."
               (cffi:mem-aref pair :int 1)))))
 
 (defun close-fd (fd)
-  "Close FD, ignoring EBADF.  Closing twice is a bug, but not one worth a
-debugger entry in a teardown path."
+  "Close FD and return NIL.
+
+A NIL FD is a no-op, and errors from close(2) are ignored: closing twice is a
+bug, but not one worth a debugger entry in a teardown path."
   (when fd
     (%retry-on-eintr (lambda () (%close fd))))
   nil)
@@ -344,7 +360,7 @@ debugger entry in a teardown path."
        (>= (%fcntl fd +f-getfd+ 0) 0)))
 
 (defun fd-cloexec-p (fd)
-  "True when FD carries FD_CLOEXEC, i.e. it will not leak into a child."
+  "True when FD carries FD_CLOEXEC, so it does not leak into a child."
   (let ((flags (%fcntl fd +f-getfd+ 0)))
     (and (>= flags 0) (logtest flags +fd-cloexec+))))
 
@@ -357,8 +373,11 @@ debugger entry in a teardown path."
   fd)
 
 (defun memfd-create (name &key (cloexec t))
-  "A sealed-capable anonymous file, as wl_shm pools want.  MFD_CLOEXEC by
-default so a pool can never leak into xwayland or a spawned client."
+  "Create an anonymous file for a wl_shm pool and return its descriptor.
+
+NAME is only a label, visible in /proc/self/fd and in debugging output.
+CLOEXEC defaults to true and passes MFD_CLOEXEC, so a pool can never leak into
+Xwayland or a spawned client."
   (let ((fd (%retry-on-eintr
              (lambda () (%memfd-create name (if cloexec +mfd-cloexec+ 0))))))
     (when (minusp fd)
@@ -370,7 +389,11 @@ default so a pool can never leak into xwayland or a spawned client."
 ;;; ---------------------------------------------------------------------------
 
 (defun fill-sockaddr-un (address path operation)
-  "Write PATH into ADDRESS as an AF_UNIX address; return its length."
+  "Write PATH into ADDRESS as an AF_UNIX address and return the address length.
+
+ADDRESS points at a struct sockaddr_un.  OPERATION names the caller in the
+condition report.  Signals IO-ERROR with ENAMETOOLONG when PATH does not fit
+in sun_path."
   (let ((path-field (cffi:foreign-slot-pointer address '(:struct sockaddr-un) 'path)))
     (setf (cffi:foreign-slot-value address '(:struct sockaddr-un) 'family) +af-unix+)
     (cffi:with-foreign-string (octets path)
@@ -378,19 +401,22 @@ default so a pool can never leak into xwayland or a spawned client."
         (when (>= octets-length +unix-path-max+)
           (error 'io-error :operation operation :errno +enametoolong+))
         ;; A byte loop rather than memcpy: at most 108 octets, and the NUL
-        ;; must be copied too, because WITH-FOREIGN-OBJECT does not zero.
+        ;; must be copied too, because WITH-FOREIGN-OBJECT does not zero the
+        ;; path array.
         (loop for index from 0 to octets-length
               do (setf (cffi:mem-aref path-field :char index)
                        (cffi:mem-aref octets :char index))))))
   (cffi:foreign-type-size '(:struct sockaddr-un)))
 
 (defun connect-unix-socket (path &key (nonblocking t))
-  "Connect to the AF_UNIX stream socket at PATH; return a close-on-exec descriptor.
+  "Connect to the AF_UNIX stream socket at PATH; return a close-on-exec
+descriptor.
 
-The connect itself is blocking, which is what a client wants: a Unix stream
+The connect itself blocks, which is what a client wants: a Unix stream
 connection either succeeds immediately or fails with a reason worth reporting.
-Non-blocking mode is applied afterwards, so a client never has to distinguish
-EINPROGRESS from a broken socket."
+NONBLOCKING (default true) is applied afterwards with fcntl(2), so the client
+never has to distinguish EINPROGRESS from a broken socket.  Signals IO-ERROR on
+failure; a PATH too long for sun_path is ENAMETOOLONG."
   (when (>= (length path) +unix-path-max+)
     (error 'io-error :operation 'connect :errno +enametoolong+))
   (let ((fd (%retry-on-eintr
@@ -412,12 +438,12 @@ EINPROGRESS from a broken socket."
 ;;; ---------------------------------------------------------------------------
 
 (defun chmod-path (path mode)
-  "chmod(2) PATH; signal IO-ERROR on failure.
+  "Set the permission bits of PATH to MODE with chmod(2) and return PATH.
 
-UIOP has no chmod, and the socket-file permission is part of the protocol's
-security story (docs/protocol-layer.md §5), so it stays at the syscall edge.
-Deleting files is a different matter: call sites use UIOP:DELETE-FILE-IF-EXISTS,
-which already treats a missing file as success."
+Signals IO-ERROR on failure.  UIOP has no chmod, and the socket-file permission
+is part of the protocol's security story (docs/protocol-layer.md §5), so it
+stays at the syscall edge.  Deleting files is a different matter: call sites
+use UIOP:DELETE-FILE-IF-EXISTS, which already treats a missing file as success."
   (when (minusp (%chmod path mode))
     (syscall-failed 'chmod (errno)))
   path)
@@ -425,11 +451,12 @@ which already treats a missing file as success."
 (defun listen-unix-socket (path &key (backlog 32) (mode #o700))
   "Create a listening AF_UNIX stream socket at PATH and return its descriptor.
 
-The descriptor is non-blocking and close-on-exec from the moment it exists, so
-neither accept nor exec can leak it.  MODE is applied to the socket *file* with
-chmod(2), as libwayland does: fchmod does not work on sockets, and the runtime
-directory is a per-user 0700 directory, which is what makes the by-path call
-safe."
+BACKLOG (default 32) is passed to listen(2).  The descriptor is non-blocking
+and close-on-exec from the moment it exists, so neither accept nor exec can leak
+it.  MODE (default #o700) is applied to the socket file with chmod(2), as
+libwayland does: fchmod does not work on sockets, and the runtime directory is a
+per-user 0700 directory, which is what makes the by-path call safe.  On any
+failure the descriptor is closed before the condition is signalled."
   (let ((fd (%retry-on-eintr
              (lambda () (%socket +af-unix+
                                  (logior +sock-stream+ +sock-cloexec+ +sock-nonblock+)
@@ -451,13 +478,17 @@ safe."
         (error condition)))))
 
 (defun accept-unix-socket (listening-fd)
-  "Accept one connection; return (values fd pid uid gid), or NIL when there is
-none waiting (EAGAIN).
+  "Accept one connection on LISTENING-FD and return it with its peer
+credentials.
+
+Returns four values: the descriptor, the peer's pid, uid and gid.  Returns NIL
+when no connection is waiting (EAGAIN) or when a connection died before accept
+(ECONNABORTED).
 
 The accepted descriptor is non-blocking and close-on-exec by construction
-(accept4), and the peer's credentials are read immediately: they are needed for
-the log line and for the policy check, and after this call nothing else can ask
-for them."
+(accept4).  The peer's credentials are read immediately, because they are
+needed for the log line and the policy check and nothing can ask for them
+later."
   (let ((fd (%retry-on-eintr
              (lambda () (%accept4 listening-fd (cffi:null-pointer) (cffi:null-pointer)
                                  (logior +sock-cloexec+ +sock-nonblock+))))))
@@ -465,13 +496,16 @@ for them."
       ((>= fd 0)
        (multiple-value-bind (pid uid gid) (unix-socket-peer-credentials fd)
          (values fd pid uid gid)))
-      ;; A connection that died before we got to it is not our problem, and
+      ;; A connection that died before accept is not worth reporting, and
       ;; neither is an interrupted accept.
       ((member (errno) (list +eagain+ +econnaborted+)) nil)
       (t (syscall-failed 'accept (errno))))))
 
 (defun unix-socket-peer-credentials (fd)
-  "The pid, uid and gid of the process at the other end of FD (SO_PEERCRED)."
+  "Return the pid, uid and gid of the process at the other end of FD.
+
+Reads them with getsockopt(2) SO_PEERCRED and returns three values.  Signals
+IO-ERROR on failure."
   (cffi:with-foreign-object (credential '(:struct ucred))
     (cffi:with-foreign-object (length :unsigned-int)
       (setf (cffi:mem-ref length :unsigned-int)
@@ -483,17 +517,19 @@ for them."
               (ucred-gid credential)))))
 
 (defun effective-uid ()
-  "The real uid of this process, for the SO_PEERCRED policy check."
+  "This process's effective uid, for the SO_PEERCRED policy check."
   (%geteuid))
 
 (defun dup-fd (fd)
-  "A duplicate of FD, close-on-exec.  Pools duplicate the descriptor the client
-sent so that closing the received one cannot pull the mapping out from under them."
+  "Return a close-on-exec duplicate of FD.
+
+Pools duplicate the descriptor the client sent, so that closing the received
+one cannot pull the mapping out from under them."
   (let ((copy (%retry-on-eintr (lambda () (%dup fd)))))
     (when (minusp copy)
       (syscall-failed 'dup (errno)))
-    ;; F_DUPFD_CLOEXEC would set it atomically; F_SETFD is the portable pair and
-    ;; this is not a hot path.
+    ;; F_DUPFD_CLOEXEC would set the flag atomically; F_SETFD is the portable
+    ;; pair and this is not a hot path.
     (when (minusp (%fcntl copy +f-setfd+ +fd-cloexec+))
       (let ((error-number (errno)))
         (close-fd copy)
@@ -501,10 +537,12 @@ sent so that closing the received one cannot pull the mapping out from under the
     copy))
 
 (defun map-file (fd length &key (offset 0) (protection +prot-read+) (private nil))
-  "mmap LENGTH octets of FD; return a SAP.  Signals IO-ERROR on failure.
+  "Map LENGTH octets of FD and return the foreign pointer.
 
-PRIVATE selects MAP_PRIVATE (a copy), otherwise MAP_SHARED: a wl_shm pool must be
-shared, because the client keeps writing into it."
+OFFSET (default 0) is the file offset, PROTECTION (default +PROT-READ+) the
+protection bits, and PRIVATE selects MAP_PRIVATE (a copy) instead of
+MAP_SHARED.  A wl_shm pool must be shared, because the client keeps writing
+into it.  Signals IO-ERROR on failure."
   (let ((pointer (%mmap (cffi:null-pointer) length protection
                         (if private +map-private+ +map-shared+)
                         fd offset)))
@@ -519,18 +557,21 @@ shared, because the client keeps writing into it."
   nil)
 
 (defun pointer+ (pointer offset)
-  "POINTER advanced by OFFSET octets.  A subrange of a pool is one of these."
+  "Return POINTER advanced by OFFSET octets.
+
+A subrange of a pool is one of these."
   (cffi:inc-pointer pointer offset))
 
 (defconstant +seek-set+ 0)
 (defconstant +seek-end+ 2)
 
 (defun file-size (fd)
-  "The file's size in octets, measured with LSEEK(SEEK_END).
+  "Return the size of the file behind FD in octets, measured with lseek(2).
 
-Used for exactly one thing so far: checking a wl_shm pool's file before mapping a
-new, larger range.  mmap succeeds past the end of a file and the failure arrives
-later as SIGBUS, so asking first turns a crash into a protocol error."
+The file offset is left at the start.  Its one use is checking a wl_shm pool's
+file before mapping a new, larger range: mmap succeeds past the end of a file
+and the failure arrives later as SIGBUS, so asking first turns a crash into a
+protocol error."
   (let ((size (%lseek fd 0 +seek-end+)))
     (when (minusp size)
       (syscall-failed 'lseek (errno)))
@@ -539,7 +580,9 @@ later as SIGBUS, so asking first turns a crash into a protocol error."
     size))
 
 (defun set-file-size (fd size)
-  "ftruncate(2): give a memfd a size before it is mapped."
+  "Set the file behind FD to SIZE octets with ftruncate(2) and return FD.
+
+A memfd needs a size before it is mapped."
   (when (minusp (%ftruncate fd size))
     (syscall-failed 'ftruncate (errno)))
   fd)
@@ -552,21 +595,24 @@ later as SIGBUS, so asking first turns a crash into a protocol error."
 (defconstant +statx-basic-stats+ #x7ff
   "STATX_BASIC_STATS: the fields stat(2) always fills, rdev among them.")
 
-;; struct statx is fixed by linux/stat.h for every architecture, and these are the
-;; offsets it names: stx_rdev_major at 128, stx_rdev_minor at 132.  The buffer is read
-;; only there, so nothing else about the layout has to be right -- and a wrong struct
-;; stat (which differs between libcs and architectures) cannot enter into it.
+;; struct statx is fixed by linux/stat.h for every architecture, and these are
+;; the offsets it names: stx_rdev_major at 128, stx_rdev_minor at 132.  The
+;; buffer is read only there, so nothing else about the layout has to be right,
+;; and a wrong struct stat (which differs between libcs and architectures)
+;; cannot enter into it.
 (defconstant +statx-rdev-major-offset+ 128)
 (defconstant +statx-rdev-minor-offset+ 132)
 (defconstant +statx-size+ 256)
 
 (defun device-number (path)
-  "The dev_t of the device node at PATH, or NIL when PATH is not a device.
+  "Return the dev_t of the device node at PATH, or NIL.
 
-A Wayland compositor needs this for one thing: linux-dmabuf's feedback objects carry a
-`dev_t' so a client can match the device the compositor samples on and the device its
-plane scans against the DRM nodes it can open (D134).  statx(2)'s buffer is the kernel's
-constant layout, so this answers without assuming anything about struct stat."
+NIL means PATH is not a device node or statx(2) could not stat it.  A Wayland
+compositor needs the number for one thing: linux-dmabuf's feedback objects
+carry a dev_t so a client can match the device the compositor samples on and
+the device its plane scans against the DRM nodes it can open.  statx(2)'s
+buffer has the kernel's constant layout, so this answers without assuming
+anything about struct stat."
   (cffi:with-foreign-object (buffer :unsigned-char +statx-size+)
     (dotimes (index +statx-size+)
       (setf (cffi:mem-aref buffer :unsigned-char index) 0))
@@ -578,11 +624,12 @@ constant layout, so this answers without assuming anything about struct stat."
         (make-dev-t major minor)))))
 
 (defun make-dev-t (major minor)
-  "glibc's gnu_dev_makedev: the 64-bit value a client compares against st_rdev.
+  "Return glibc's gnu_dev_makedev encoding of MAJOR and MINOR.
 
-libwayland hands the array's bytes to a client that memcpy's them into a `dev_t', so the
-number has to be spelled the way a C program spells it -- the kernel's own encoding, not a
-number that merely round-trips inside this image."
+This is the 64-bit value a client compares against st_rdev.  libwayland hands
+the array's bytes to a client that memcpy's them into a dev_t, so the number
+has to be spelled the way a C program spells it: the kernel's own encoding, not
+a number that merely round-trips inside this image."
   (let ((major (logand major #xFFFFFFFF))
         (minor (logand minor #xFFFFFFFF)))
     (logior (ash (logand major #xFFF) 8)
@@ -591,38 +638,42 @@ number that merely round-trips inside this image."
             (ash (logand minor (lognot #xFF)) 12))))
 
 (defun dev-t-major (device)
-  "The major number of a glibc dev_t (the inverse of MAKE-DEV-T)."
+  "Return the major number encoded in DEVICE, the inverse of MAKE-DEV-T."
   (logior (logand (ash device -8) #xFFF)
           (logand (ash device -32) (lognot #xFFF))))
 
 (defun dev-t-minor (device)
-  "The minor number of a glibc dev_t (the inverse of MAKE-DEV-T)."
+  "Return the minor number encoded in DEVICE, the inverse of MAKE-DEV-T."
   (logior (logand device #xFF)
           (logand (ash device -12) (lognot #xFF))))
 
 (defun write-mapped-octets (pointer offset octets)
-  "Copy OCTETS into a mapping at OFFSET.  For tests and for filling our own
-shm targets, never for the render path."
+  "Copy OCTETS to POINTER plus OFFSET and return OCTETS.
+
+For tests and for filling the compositor's own shm targets, never for the
+render path."
   (dotimes (index (length octets) octets)
     (setf (cffi:mem-aref pointer :unsigned-char (+ offset index))
           (aref octets index))))
 
 (defun mapped-octets (pointer offset count)
-  "A fresh vector holding COUNT octets from a mapping.  For tests and readback,
-not for the render path, which hands pixman the pointer."
+  "Return a fresh vector of COUNT octets copied from POINTER plus OFFSET.
+
+For tests and readback, not for the render path, which hands pixman the
+pointer."
   (let ((octets (make-array count :element-type '(unsigned-byte 8))))
     (dotimes (index count octets)
       (setf (aref octets index) (cffi:mem-aref pointer :unsigned-char (+ offset index))))))
 
 (defun process-id ()
-  "This process's pid.  Servers write it into the socket lock file."
+  "Return this process's pid.  Servers write it into the socket lock file."
   (%getpid))
 
 (defun signal-disposition (signal)
-  "The handler currently installed for SIGNAL, as a foreign pointer.
+  "Return the handler currently installed for SIGNAL, as a foreign pointer.
 
-SIG_DFL is a null pointer and SIG_IGN is 1, so anything else is a handler.  Used
-to check that a handler we asked for is really installed: a silently ignored
+SIG_DFL is a null pointer and SIG_IGN is 1, so anything else is a handler.
+Used to check that a requested handler is really installed: a silently ignored
 SIGTERM is otherwise indistinguishable from a handler that never fires until
 someone tries to stop the process."
   (cffi:with-foreign-object (old '(:struct sigaction))
@@ -639,16 +690,17 @@ someone tries to stop the process."
 (defun open-path (path &key (direction :io) nonblock)
   "Open PATH and return the descriptor, close-on-exec.
 
-DIRECTION is :input, :output or :io.  NONBLOCK adds O_NONBLOCK, which a device a
-library reads asynchronously needs (libinput's interface asks for it and dispatch
-is edge-triggered by the caller's poll).  Close-on-exec is set atomically at open
-rather than afterwards: a descriptor a forked child inherits is a leak with a
-delay fuse, and a compositor forks clients.
+DIRECTION is :input, :output or :io (the default).  NONBLOCK, when true, adds
+O_NONBLOCK, which a device a library reads asynchronously needs: libinput's
+interface asks for it, and dispatch is edge-triggered by the caller's poll.
+Close-on-exec is set atomically at open rather than afterwards, because a
+descriptor a forked child inherits is a leak with a delay fuse, and a
+compositor forks clients.
 
-Failure is IO-ERROR with the errno, because the errno is the answer.  EACCES on
-a device node is the difference between `this machine has no card' and `this
-user's session was not given this card', and a caller printing either one is
-lying about what happened."
+Failure is IO-ERROR carrying the errno, because the errno is the answer.
+EACCES on a device node separates a machine with no card from a session that
+was not given this card, and a caller that prints either one without the errno
+is lying about what happened."
   (let* ((flags (ecase direction
                   (:input +o-rdonly+)
                   (:output +o-wronly+)
@@ -661,11 +713,11 @@ lying about what happened."
     fd))
 
 (defun open-lock-file (path &key (mode #o600))
-  "Create and exclusively lock PATH, truncate it, and write our pid into it.
+  "Create and exclusively lock PATH, truncate it, and write this process's pid.
 
-Returns the descriptor that *holds* the lock: closing it releases the lock, so
-the caller keeps it for as long as the socket exists.  A lock already held is an
-IO-ERROR with errno EAGAIN.
+MODE (default #o600) is the file permission.  Returns the descriptor that holds
+the lock: closing it releases the lock, so the caller keeps it open for as long
+as the socket exists.  A lock already held is an IO-ERROR with errno EAGAIN.
 
 flock(2) rather than POSIX record locks: a record lock belongs to the process,
 so two servers in the same image would both think they owned the name.  flock
@@ -700,15 +752,15 @@ gets the same answer a second process would."
 ;;; ---------------------------------------------------------------------------
 
 (defun send-with-ancillary (fd octets start end fds &key (flags +msg-nosignal+))
-  "sendmsg(2) OCTETS[START:END], attaching FDS as SCM_RIGHTS.
+  "Send OCTETS[START:END] on FD with FDS attached as SCM_RIGHTS.
 
-Returns the number of octets written.  0 means EAGAIN: nothing was written and
-the descriptors are still the caller's.  EINTR is retried.  A short write is
-normal and not an error: the descriptors travel with the octets that did go
-out, which is exactly where the peer expects them.
-
-MSG_NOSIGNAL by default, so a dead peer is an EPIPE we handle rather than a
-SIGPIPE that kills the image."
+FLAGS (default +MSG-NOSIGNAL+) go to sendmsg(2), so a dead peer is an EPIPE the
+caller handles rather than a SIGPIPE that kills the image.  Returns the number
+of octets written.  An empty range writes nothing and returns zero.  EAGAIN
+also returns zero: nothing was written and the descriptors are still the
+caller's.  EINTR is retried, and a short write is normal: the descriptors
+travel with the octets that did go out, which is exactly where the peer expects
+them.  Signals IO-ERROR on any other failure."
   (when (= start end)
     (return-from send-with-ancillary 0))
   (let* ((count (length fds))
@@ -750,15 +802,17 @@ SIGPIPE that kills the image."
 
 (defun receive-with-ancillary (fd octets start end
                                &key (fds-max 28) (flags +msg-cmsg-cloexec+))
-  "recvmsg(2) into OCTETS[START:END].
+  "Receive into OCTETS[START:END] on FD and collect any SCM_RIGHTS descriptors.
 
-Returns (values octets-received received-fds truncated-p eof-p).
+FDS-MAX (default 28) bounds how many descriptors one message can carry, and
+FLAGS (default +MSG-CMSG-CLOEXEC+) go to recvmsg(2), so received descriptors
+never leak into a child.  Returns four values: the octet count, the descriptor
+list, TRUNCATED-P and EOF-P.
 
 TRUNCATED-P means the kernel had to drop descriptors: the ones returned are
 still valid and the caller must close them, but the dropped ones are gone
-forever, so the connection has to die.  EOF-P means the peer closed and no
-octets arrived.  MSG_CMSG_CLOEXEC is requested, so received descriptors never
-leak into a child."
+forever, so the connection has to die.  EOF-P means no octets arrived, which
+on a stream is the peer's close."
   (let ((control (cffi:foreign-alloc :char :count (cmsg-space (* 4 fds-max)))))
     (unwind-protect
          (cffi:with-foreign-object (iov '(:struct iovec))
@@ -788,7 +842,14 @@ leak into a child."
       (cffi:foreign-free control))))
 
 (defun parse-control (control controllen msg-flags octets-read)
-  "Walk the control messages and collect SCM_RIGHTS descriptors."
+  "Collect the SCM_RIGHTS descriptors from CONTROL and return the recvmsg
+results.
+
+CONTROL is the control buffer and CONTROLLEN the length recvmsg(2) reported;
+MSG-FLAGS is its msghdr flags, whose MSG_CTRUNC bit becomes TRUNCATED-P.
+OCTETS-READ is passed through unchanged.  Returns four values: OCTETS-READ,
+the descriptors in arrival order, TRUNCATED-P, and EOF-P (true when no octet
+arrived)."
   (let ((fds '())
         (offset 0)
         (truncated (logtest msg-flags +msg-ctrunc+)))
@@ -828,10 +889,13 @@ leak into a child."
 
 (defconstant +clock-monotonic+ 1)
 (defconstant +clock-boottime+ 7
-  "CLOCK_BOOTTIME: the monotonic clock, plus the time the machine spent suspended.")
+  "CLOCK_BOOTTIME: the monotonic clock, plus the time the machine spent
+suspended.")
 
 (defun monotonic-seconds ()
-  "CLOCK_MONOTONIC as seconds, for deadlines that must not jump when the wall
+  "Return CLOCK_MONOTONIC as seconds.
+
+The clock is monotonic, so a deadline built on it does not jump when the wall
 clock is adjusted."
   (cffi:with-foreign-object (time '(:struct timespec))
     (when (minusp (%clock-gettime +clock-monotonic+ time))
@@ -840,13 +904,14 @@ clock is adjusted."
        (/ (timespec-nanoseconds time) 1d9))))
 
 (defun boottime-seconds ()
-  "CLOCK_BOOTTIME as seconds: monotonic, and it keeps counting while suspended.
+  "Return CLOCK_BOOTTIME as seconds: monotonic, and it keeps counting while the
+machine is suspended.
 
-The difference between this and MONOTONIC-SECONDS is the only thing a program with
-no D-Bus client can ask about a suspend: it does not move for an NTP step (neither
-clock does), and it moves by exactly the time the machine was asleep.  A compositor
-compares it with the previous iteration of its own loop and calls a jump a resume
-(D63)."
+The difference between this and MONOTONIC-SECONDS is the only thing a program
+with no D-Bus client can ask about a suspend: it does not move for an NTP step
+(neither clock does), and it moves by exactly the time the machine was asleep.
+A compositor compares it with the previous iteration of its own loop and treats
+a jump as a resume."
   (cffi:with-foreign-object (time '(:struct timespec))
     (when (minusp (%clock-gettime +clock-boottime+ time))
       (syscall-failed 'clock-gettime (errno)))
@@ -860,10 +925,11 @@ compares it with the previous iteration of its own loop and calls a jump a resum
   (fd :int) (buffer :pointer) (count :size))
 
 (defun read-into-pointer (fd pointer length)
-  "read(2) into foreign memory.
+  "Read up to LENGTH octets from FD into foreign memory at POINTER.
 
-Returns (values octets-read eof-p).  EAGAIN returns zero and no EOF; a zero
-return with LENGTH above zero is end of stream.  EINTR is retried."
+Returns two values: the octet count and EOF-P.  EAGAIN returns zero and no
+EOF; a zero return with LENGTH above zero is end of stream.  EINTR is retried
+and any other failure signals IO-ERROR."
   (loop
     (let ((result (%read fd pointer length)))
       (cond ((>= result 0)
@@ -873,12 +939,16 @@ return with LENGTH above zero is end of stream.  EINTR is retried."
             (t (syscall-failed 'read (errno)))))))
 
 (defun read-into (fd octets start end)
-  "read(2) into OCTETS[START:END].  Returns (values octets-read eof-p)."
+  "Read into OCTETS[START:END] from FD.
+
+Returns two values: the octet count and EOF-P, as READ-INTO-POINTER does."
   (cffi:with-pointer-to-vector-data (data octets)
     (read-into-pointer fd (cffi:inc-pointer data start) (- end start))))
 
 (defun write-from-pointer (fd pointer length)
-  "write(2); returns the octets written, zero on EAGAIN.  EINTR is retried."
+  "Write LENGTH octets from POINTER to FD and return the octets written.
+
+Zero means EAGAIN.  EINTR is retried; any other failure signals IO-ERROR."
   (loop
     (let ((result (%write fd pointer length)))
       (cond ((>= result 0) (return result))
@@ -891,10 +961,10 @@ return with LENGTH above zero is end of stream.  EINTR is retried."
 ;;; ---------------------------------------------------------------------------
 ;;
 ;; One descriptor, one timeout, one answer.  The reactor is the right tool for a
-;; compositor's event loop and this is the right tool for "is the kernel's answer
-;; there yet": a page-flip completion, a device that has begun to say something.
-;; Keeping it here means a caller that needs a bounded wait does not have to own
-;; an epoll instance to get one.
+;; compositor's event loop; this is the right tool for the narrower question of
+;; whether the kernel's answer is there yet: a page-flip completion, a device
+;; that has begun to say something.  Keeping it here means a caller that needs a
+;; bounded wait does not have to own an epoll instance to get one.
 
 (cffi:defcstruct (pollfd :conc-name pollfd-)
   (fd :int)
@@ -905,14 +975,15 @@ return with LENGTH above zero is end of stream.  EINTR is retried."
   (fds :pointer) (count :unsigned-long) (timeout :int))
 
 (defun poll-fd (fd &key (events :read) (timeout-ms -1))
-  "poll(2) one descriptor for EVENTS, at most TIMEOUT-MS milliseconds (-1 waits
-forever, 0 does not wait at all).
+  "Wait on FD for EVENTS and return one keyword describing the outcome.
 
-Returns :READ, :WRITE, :TIMEOUT, :ERROR, :HUNG-UP or :INVALID -- one keyword,
-because a caller that has to ask two questions about one descriptor is a caller
-that will forget the second one.  EINTR restarts the wait with the full timeout,
-which is what a signal arriving before the deadline means: the deadline has not
-passed."
+EVENTS is :READ (the default), :WRITE or :READ-WRITE; any other value is an
+error.  TIMEOUT-MS is the bound in milliseconds: -1 (the default) waits forever
+and 0 does not wait at all.  Returns :READ, :WRITE, :TIMEOUT, :ERROR, :HUNG-UP
+or :INVALID, exactly one keyword, because a caller that has to ask two
+questions about one descriptor will forget the second one.  EINTR restarts the
+wait with the full timeout: the signal arrived before the deadline, so the
+deadline has not passed."
   (unless (member events '(:read :write :read-write))
     (error "poll-fd does not poll ~S" events))
   (cffi:with-foreign-object (descriptor '(:struct pollfd))
@@ -942,8 +1013,8 @@ passed."
 ;;; ---------------------------------------------------------------------------
 ;;;
 ;;; These three exist to feed epoll, which is why they live at the syscall edge
-;;; and not in the reactor: the reactor decides *when* to arm a timer, this file
-;;; only knows how.
+;;; and not in the reactor: the reactor decides *when* to arm a timer, and this
+;;; file only knows how.
 
 (defconstant +efd-nonblock+ #x800)
 (defconstant +efd-cloexec+ #x80000)
@@ -996,18 +1067,19 @@ passed."
   fd)
 
 (defun make-event-fd ()
-  "A non-blocking, close-on-exec eventfd counter, for waking the loop."
+  "Create a non-blocking, close-on-exec eventfd counter for waking the loop."
   (check-fd (%eventfd 0 (logior +efd-nonblock+ +efd-cloexec+)) 'eventfd))
 
 (defun read-event-fd (fd)
-  "Read and reset the counter.  Zero when nothing is pending (EAGAIN)."
+  "Read and reset the eventfd counter on FD, returning zero on EAGAIN."
   (cffi:with-foreign-object (value :uint64)
     (multiple-value-bind (count) (read-into-pointer fd value 8)
       (if (plusp count) (cffi:mem-ref value :uint64) 0))))
 
 (defun signal-event-fd (fd)
-  "Increment the counter.  EAGAIN means it is already saturated, which is a
-wakeup either way."
+  "Increment the eventfd counter on FD.
+
+EAGAIN means it is already saturated, which is a wakeup either way."
   (cffi:with-foreign-object (value :uint64)
     (setf (cffi:mem-ref value :uint64) 1)
     (write-from-pointer fd value 8)))
@@ -1018,9 +1090,11 @@ wakeup either way."
             'timerfd-create))
 
 (defun set-timer-absolute (fd seconds)
-  "Arm the timerfd for the absolute CLOCK_MONOTONIC time SECONDS, or disarm it
-when SECONDS is NIL.  A time in the past fires immediately, which is what a
-deadline that slipped during dispatch should do."
+  "Arm the timerfd FD for the absolute CLOCK_MONOTONIC time SECONDS.
+
+SECONDS is a real number of seconds, or NIL to disarm the timer.  A time in
+the past fires immediately, which is what a deadline that slipped during
+dispatch should do."
   (declare (type (or null real) seconds))
   (cffi:with-foreign-object (spec :char +itimerspec-size+)
     (dotimes (index 4)
@@ -1038,7 +1112,9 @@ deadline that slipped during dispatch should do."
       (syscall-failed 'timerfd-settime (errno)))))
 
 (defun read-timer-fd (fd)
-  "Expirations since the last read; zero on EAGAIN."
+  "Return the expirations recorded by the timerfd FD since the last read.
+
+Returns zero on EAGAIN."
   (cffi:with-foreign-object (value :uint64)
     (multiple-value-bind (count) (read-into-pointer fd value 8)
       (if (plusp count) (cffi:mem-ref value :uint64) 0))))
@@ -1046,9 +1122,9 @@ deadline that slipped during dispatch should do."
 (defun make-signal-fd (&rest signal-numbers)
   "Block SIGNAL-NUMBERS in the calling thread and return a signalfd for them.
 
-Blocking is the point: a signal that is blocked stays pending, so this thread
-can read it from the descriptor instead of having a handler preempt a dispatch.
-SIGCHLD for children and SIGTERM/SIGUSR1 for shutdown go here, not in handlers."
+Blocking is the point: a blocked signal stays pending, so the thread can read
+it from the descriptor instead of letting a handler preempt a dispatch.  SIGCHLD
+for children and SIGTERM/SIGUSR1 for shutdown go here, not into handlers."
   (cffi:with-foreign-object (mask :char +sigmask-size+)
     (%sigemptyset mask)
     (dolist (signal signal-numbers)
@@ -1067,7 +1143,9 @@ SIGCHLD for children and SIGTERM/SIGUSR1 for shutdown go here, not in handlers."
       (syscall-failed 'pthread-sigmask (errno)))))
 
 (defun read-signal (fd)
-  "The next pending signal number, or NIL when none is queued."
+  "Return the next pending signal number from the signal fd FD, or NIL.
+
+NIL means no signal is queued."
   (cffi:with-foreign-object (info :char +signalfd-siginfo-size+)
     (multiple-value-bind (count) (read-into-pointer fd info +signalfd-siginfo-size+)
       (if (plusp count)

@@ -1,30 +1,27 @@
 ;;;; SPDX-FileCopyrightText: 2026 Edgar Denny
 ;;;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;;;
-;;;; The renderer seam: what a frame is drawn *with* (D69).
+;;;; The renderer seam: the interface between a scene and whatever draws it.
 ;;;;
-;;;; A compositor draws a scene into a target, and this package is the interface
-;;;; between the two.  A renderer owns whatever it takes to draw -- nothing at all
-;;;; for the reference pixman renderer, a device and a GL context for a GPU one.
-;;;; A target is one drawable surface: a renderer behind it, a size and a stride in
-;;;; device pixels, and whatever the renderer keeps to write into it.
+;;;; A compositor draws a scene into a target.  This package defines both sides of
+;;;; that call: a renderer owns what it takes to draw (a device and a GL context
+;;;; for the GPU renderer, nothing for the reference pixman one), and a target is
+;;;; one drawable surface with a renderer behind it, a size and a stride in device
+;;;; pixels, and whatever the renderer keeps to write into it.
 ;;;;
-;;;; The seam exists because there are two implementations and there will be two
-;;;; consumers.  The pixman renderer came first and is the definition of correct
-;;;; (docs/memory-and-rendering.md §6-§7); the GLES2 renderer draws the same
-;;;; scene through textures and framebuffers.  Anything both must agree about --
-;;;; the geometry of a scaled or rotated buffer, the meaning of a clip, the colour
-;;;; of a fill -- is decided here, once, so that "the GPU drew it wrong" can only
-;;;; ever be one of two things: a bug in the renderer, or a disagreement that this
-;;;; file should have prevented.
+;;;; Two renderers implement the seam.  The pixman renderer is the reference and
+;;;; defines correct output for the test suite; the GLES2 renderer draws the same
+;;;; scene through textures and framebuffers.  Everything the two must agree about
+;;;; is decided here, once: the geometry of a scaled or rotated buffer, the meaning
+;;;; of a clip, the colour of a fill, and which buffer kinds can be drawn.  A
+;;;; drawing bug is then either a renderer's own bug or a disagreement this file
+;;;; failed to prevent.
 ;;;;
-;;;; Regions live here rather than in the pixman renderer.  A region is pixman's
-;;;; set algebra over rectangles, and it is the currency of *where* to draw: the
-;;;; damage a frame owes, the clip an item is drawn through, the area an opaque
-;;;; surface hides.  Both renderers consume those rectangles, and a GL renderer
-;;;; scissors with them exactly as pixman clips with them, so putting them behind
-;;;; the interface keeps one implementation of one answer.  libpixman is therefore
-;;;; this package's dependency, and its one: the seam draws nothing.
+;;;; Regions live here as well.  A region is a set of rectangles, and it is the
+;;;; currency of where to draw: the damage a frame owes, the clip an item is drawn
+;;;; through, and the area an opaque surface hides.  Both renderers consume those
+;;;; rectangles, so the set algebra has one implementation and libpixman is this
+;;;; package's only dependency.
 
 (in-package #:cl-user)
 
@@ -34,8 +31,8 @@
 ;;; The library
 ;;; ---------------------------------------------------------------------------
 ;;
-;; libpixman is loaded here and nowhere else (D4).  The renderer below uses it to
-;; draw; the seam uses it only for regions, but one load is one load.
+;; libpixman is loaded here and nowhere else.  The reference renderer uses it to
+;; draw and the seam uses it for regions, so one load serves both.
 
 (cffi:define-foreign-library libpixman
   (:unix (:or "libpixman-1.so.0" "libpixman-1.so")))
@@ -46,14 +43,14 @@
 ;;; Regions: damage and clip
 ;;; ---------------------------------------------------------------------------
 ;;
-;; A pixman region is a set of rectangles kept normalised by pixman (unioned,
-;; sorted, merged, emptied), and it is the currency of everything that decides *where*
+;; A pixman region is a set of rectangles that pixman keeps normalised (unioned,
+;; sorted, merged, emptied), and it is the currency of everything that decides where
 ;; to draw: the damage a frame has to repaint, the clip an item is drawn through, and
-;; the area an opaque surface hides from the surfaces under it (docs/memory-and-rendering.md §7).
+;; the area an opaque surface hides from the surfaces under it.
 ;;
 ;; pixman_region32_t is a box (four int32s) and a pointer to its rectangle array, so
-;; the Lisp side holds one address and pixman owns everything behind it.  The struct is
-;; never read field by field: the accessors below are the whole interface.
+;; the Lisp side holds one address and pixman owns everything behind it.  The
+;; accessors below are the whole interface; the struct is never read field by field.
 
 (cffi:defcstruct pixman-region32
   (x1 :int32) (y1 :int32) (x2 :int32) (y2 :int32)
@@ -113,10 +110,12 @@
   (pointer (cffi:null-pointer) :type cffi:foreign-pointer))
 
 (defun make-region (&key (x 0) (y 0) (width 0) (height 0))
-  "An empty region, or the single WIDTH x HEIGHT rectangle at X, Y.
+  "Make a region: the empty region, or the single WIDTH x HEIGHT rectangle at X, Y.
 
-INIT-RECT initialises as well as sets, so calling INIT first would allocate a
-rectangle block that is then leaked."
+X and Y default to 0, and a zero WIDTH or HEIGHT produces the empty region.  The
+rectangle is set with INIT-RECT, which initialises the region as well as setting it;
+calling INIT first would allocate a rectangle block that INIT-RECT replaces and
+leaks.  Returns the new region."
   (let* ((pointer (cffi:foreign-alloc '(:struct pixman-region32)))
          (region (%make-region pointer)))
     (if (and (plusp width) (plusp height))
@@ -125,7 +124,9 @@ rectangle block that is then leaked."
     region))
 
 (defun destroy-region (region)
-  "Free REGION's rectangles and the region itself; a second call is a no-op."
+  "Free REGION's rectangles and the region structure, and return NIL.
+
+A second call is a no-op, so releasing a region twice is safe."
   (let ((pointer (region-pointer region)))
     (unless (cffi:null-pointer-p pointer)
       (%region-fini pointer)
@@ -138,12 +139,12 @@ rectangle block that is then leaked."
   (and region (region-pointer region)))
 
 (defun region-clear (region)
-  "Empty REGION; returns it."
+  "Remove every rectangle from REGION and return it."
   (%region-clear-foreign (region-pointer region))
   region)
 
 (defun region-empty-p (region)
-  "True when REGION covers no pixels."
+  "True when REGION is NIL or covers no pixels."
   (or (null region)
       (zerop (%region-not-empty (region-pointer region)))))
 
@@ -153,13 +154,14 @@ rectangle block that is then leaked."
 (defconstant +region-int-min+ (- (expt 2 31)))
 
 (defun region-add (region x y width height)
-  "Add a WIDTH x HEIGHT rectangle at X, Y to REGION; returns REGION.
+  "Add a WIDTH x HEIGHT rectangle at X, Y to REGION and return REGION.
 
-A degenerate rectangle adds nothing -- a client is allowed to damage zero pixels, and
-pixman would rather not be asked.  A rectangle pixman cannot *represent* adds nothing
-either: its boxes are 32-bit signed, and `x1 > x2' is what it logs as `Invalid
-rectangle passed'.  Callers clip to their surface or target first (D79); this is the
-one place that guarantees a bad rectangle never reaches pixman, whatever the caller."
+A rectangle with zero width or height adds nothing, which is the right answer for a
+client that damages no pixels.  A rectangle outside pixman's signed 32-bit range adds
+nothing either: a pixman box is two 32-bit signed corners, and a reversed or wrapped
+box is what pixman logs as `Invalid rectangle passed'.  Callers clip to their surface
+or target first; this is the one place that guarantees every rectangle reaching pixman
+can be represented."
   (when (and (plusp width) (plusp height)
              (<= +region-int-min+ x +region-int-max+)
              (<= +region-int-min+ y +region-int-max+)
@@ -170,34 +172,35 @@ one place that guarantees a bad rectangle never reaches pixman, whatever the cal
   region)
 
 (defun region-add-box (region box)
-  "Add a (X Y WIDTH HEIGHT) rectangle to REGION."
+  "Add BOX, a (X Y WIDTH HEIGHT) list, to REGION and return REGION."
   (region-add region (first box) (second box) (third box) (fourth box)))
 
 (defun region-union (into a b)
-  "INTO := A union B.  Returns INTO; INTO may be A or B."
+  "Set INTO to the union of A and B and return INTO.  INTO may be A or B."
   (%region-union-foreign (region-pointer into) (region-pointer a) (region-pointer b))
   into)
 
 (defun region-intersect (into a b)
-  "INTO := A intersected with B.  Returns INTO; INTO may be A or B."
+  "Set INTO to A intersected with B and return INTO.  INTO may be A or B."
   (%region-intersect-foreign (region-pointer into) (region-pointer a) (region-pointer b))
   into)
 
 (defun region-subtract (into a b)
-  "INTO := A minus B.  Returns INTO; INTO may be A or B (pixman handles the alias)."
+  "Set INTO to A minus B and return INTO.  INTO may be A or B; pixman handles the alias."
   (%region-subtract-foreign (region-pointer into) (region-pointer a) (region-pointer b))
   into)
 
 (defun region-copy (into from)
-  "INTO := FROM.  Returns INTO."
+  "Set INTO to a copy of FROM and return INTO."
   (%region-copy-foreign (region-pointer into) (region-pointer from))
   into)
 
 (defun region-intersect-rect (into from x y width height)
-  "INTO := FROM intersected with a WIDTH x HEIGHT rectangle at X, Y.
+  "Set INTO to FROM intersected with the WIDTH x HEIGHT rectangle at X, Y, and return
+INTO.
 
-The same representability rule as REGION-ADD: a rectangle pixman cannot hold clears
-the result rather than reaching it (D79)."
+The same representability rule as REGION-ADD applies: a rectangle pixman cannot hold
+leaves INTO empty."
   (if (and (plusp width) (plusp height)
            (<= +region-int-min+ x +region-int-max+)
            (<= +region-int-min+ y +region-int-max+)
@@ -209,20 +212,21 @@ the result rather than reaching it (D79)."
   into)
 
 (defun region-set-rect (region x y width height)
-  "REGION := the single WIDTH x HEIGHT rectangle at X, Y; returns REGION."
+  "Set REGION to the single WIDTH x HEIGHT rectangle at X, Y and return REGION."
   (region-clear region)
   (region-add region x y width height))
 
 (defun region-translate (region dx dy)
-  "Move every rectangle of REGION by (DX, DY); returns it."
+  "Move every rectangle of REGION by DX, DY and return it."
   (%region-translate-foreign (region-pointer region) dx dy)
   region)
 
 (defun region-rectangles (region)
-  "REGION as a list of (X Y WIDTH HEIGHT) rectangles.
+  "REGION as a list of (X Y WIDTH HEIGHT) rectangles, or NIL when it is empty.
 
-Read straight off pixman's array -- four int32 per box -- so this does not need the
-box struct to have been declared yet and cannot disagree with it about layout."
+The rectangles are read straight out of pixman's array, four int32 per box, so no box
+structure has to be declared: each box holds x1, y1, x2 and y2, and the rectangle's
+width and height are derived from those corners."
   (if (region-empty-p region)
       '()
       (cffi:with-foreign-object (count :int)
@@ -238,12 +242,12 @@ box struct to have been declared yet and cannot disagree with it about layout."
                                  (cffi:mem-aref pointer :int32 (+ base 1)))))))))
 
 (defun region-area (region)
-  "The pixel area REGION covers and the number of rectangles it is made of.
+  "The pixel area REGION covers, and the number of rectangles it is made of.
 
-BOUNDS are not AREA: the bounds of \"the top-left corner and the bottom-right corner\"
-are the whole output, and a frame log that reports bounds cannot tell a background
-repaint from two cursors.  This is the honest number, and it is what the frame line
-prints."
+Returns two values.  The area is the sum of the rectangles, which distinguishes a
+whole-output repaint from a small update; REGION-BOUNDS answers a different question,
+the smallest single rectangle that contains the region.  The frame log prints the
+area for that reason."
   (let ((area 0) (count 0))
     (dolist (rect (region-rectangles region))
       (destructuring-bind (x y width height) rect
@@ -253,7 +257,8 @@ prints."
     (values area count)))
 
 (defun region-bounds (region)
-  "The smallest rectangle containing REGION, as (X Y WIDTH HEIGHT); NIL when empty."
+  "The smallest rectangle containing REGION, as (X Y WIDTH HEIGHT), or NIL when the
+region is empty."
   (unless (region-empty-p region)
     (let ((extents (%region-extents-foreign (region-pointer region))))
       (let ((x1 (cffi:mem-aref extents :int32 0))
@@ -268,33 +273,40 @@ prints."
 ;;
 ;; A surface's buffer is drawn into a rectangle whose size the scene decides: a
 ;; client that drew at buffer scale 2 supplies twice the pixels of its surface, and
-;; an output at scale 2 wants twice the pixels of the layout coordinate.  The ratio
-;; between the two is what a renderer has to apply, and how it applies it is its own
-;; business: pixman calls it a transform and maps *destination* to *source*, so the
-;; matrices below read backwards at first glance (docs/memory-and-rendering.md §7);
-;; a GL renderer calls the same numbers a scale and a texture-coordinate flip.
+;; an output at scale 2 wants twice the pixels of a layout coordinate.  The ratio
+;; between the two is what a renderer has to apply; how it applies it is its own
+;; business.  Pixman calls the result a transform and maps *destination* to *source*,
+;; so the matrices below read backwards at first glance; a GL renderer calls the same
+;; numbers a scale and a texture-coordinate flip.
 ;;
-;; The eight wl_output.transform values are the protocol's: 90/180/270 are
+;; The eight wl_output.transform values are the protocol's: 90, 180 and 270 are
 ;; counter-clockwise rotations of the buffer contents, and the `flipped' family is a
-;; flip around a vertical axis followed by the rotation (protocols/wayland/wayland.xml,
-;; wl_output.transform).  Each matrix was checked against rendered pixels -- the
-;; scene suite draws a 3x2 source through all eight and asserts the result -- so the
-;; table is evidence, not an interpretation, and it is evidence for both renderers.
+;; flip around a vertical axis followed by the rotation
+;; (protocols/wayland/wayland.xml, wl_output.transform).  The unit suite asserts all
+;; eight matrices against the protocol's words, and the render gate checks them again
+;; against rendered pixels on a real client's buffer, so the table is checked against
+;; both the specification and the screen and serves both renderers.
 
 (defun buffer-display-size (buffer-width buffer-height transform)
-  "The size a BUFFER-WIDTH x BUFFER-HEIGHT buffer occupies, after TRANSFORM.
+  "The size a BUFFER-WIDTH x BUFFER-HEIGHT buffer occupies once TRANSFORM is applied.
 
-A quarter turn swaps the axes; everything else keeps them."
+Returns width and height as two values.  A quarter turn (an odd TRANSFORM) swaps the
+axes; every other transform keeps them."
   (if (oddp transform)
       (values buffer-height buffer-width)
       (values buffer-width buffer-height)))
 
 (defun transform-matrix (buffer-width buffer-height display-width display-height transform)
-  "Nine 16.16 values, row-major, mapping a destination point to a source point.
+  "Nine numbers, row-major, mapping a destination point to a source point.
 
-W/H are the buffer's pixels and DW/DH the rectangle it is drawn into.  For the
-rotated transforms the two disagree by a swap, which is why they are passed
-separately rather than derived here."
+BUFFER-WIDTH and BUFFER-HEIGHT are the buffer's pixels, DISPLAY-WIDTH and
+DISPLAY-HEIGHT the rectangle the buffer is drawn into, and TRANSFORM one of the eight
+wl_output.transform values.  Returns the matrix as a list of nine numbers: the first
+six satisfy sx = a*dx + b*dy + tx and sy = c*dx + d*dy + ty, and the last three
+complete the third row so that pixman can take the list unchanged.
+
+For a rotated transform the buffer and the display rectangle disagree by a swap,
+which is why both sizes are arguments rather than one being derived from the other."
   (let ((w buffer-width) (h buffer-height)
         (dw (max 1 display-width)) (dh (max 1 display-height)))
     (multiple-value-bind (a b tx c d ty)
@@ -314,17 +326,16 @@ separately rather than derived here."
 ;;; Client buffers: the facts both renderers must agree about
 ;;; ---------------------------------------------------------------------------
 ;;
-;; A client can hand us its pixels two ways: as bytes in a wl_shm pool, which the
-;; renderer reads in place or uploads, or as a dma-buf, which the GPU imports as an
-;; EGLImage (D72).  Everything above the renderer -- the scene's placement, the
-;; opaque optimisation, the damage arithmetic -- needs the same three facts from
-;; either: how big it is, whether it has alpha, and whether it can be drawn right
-;; now.  They are generics because the answer is a property of the buffer's kind,
-;; and the alternative is a `typecase' in the scene that would have to learn about
-;; every future one.
+;; A client hands us its pixels in one of two forms: bytes in a wl_shm pool, which the
+;; renderer reads in place or uploads, or a dma-buf, which the GPU imports as an
+;; EGLImage.  Everything above the renderer -- the scene's placement, the opaque
+;; optimisation, the damage arithmetic -- needs the same three facts from either form:
+;; how big it is, whether it has alpha, and whether it can be drawn right now.  Those
+;; questions are generics because the answer is a property of the buffer's kind; a
+;; `typecase' in the scene would have to learn every future kind.
 
 (defgeneric buffer-pixel-width (buffer)
-  (:documentation "BUFFER's width in its own pixels, not in layout coordinates."))
+  (:documentation "BUFFER's width in its own pixels, as opposed to layout coordinates."))
 
 (defgeneric buffer-pixel-height (buffer)
   (:documentation "BUFFER's height in its own pixels."))
@@ -333,19 +344,19 @@ separately rather than derived here."
   (:documentation
    "True when BUFFER has no alpha channel whose values mean anything.
 
-An XRGB buffer's fourth byte is undefined, so it must be drawn with blending off --
-both because its pixels hide whatever is beneath them and because blending an
-alpha the client never wrote is a colour nobody asked for (D48)."))
+An XRGB buffer's fourth byte is undefined, so it is drawn with blending off: its
+pixels hide whatever is beneath them, and blending an alpha the client never wrote
+would produce a colour nobody asked for."))
 
 (defgeneric buffer-drawable-p (buffer)
   (:documentation
-   "Can BUFFER be read as pixels right now?
+   "True when BUFFER's pixels can be read right now.
 
 A buffer is drawable when it has not been destroyed, has a positive size, and its
-pixels are still addressable -- a pool still mapped for wl_shm, a successful import
-for a dma-buf.  The protocol's state machine refuses everything else, but a buffer
-can outlive the mapping that gave it a pointer for a moment, and a snapshot must not
-be the thing that follows it there."))
+pixels are still addressable: a pool still mapped for wl_shm, a successful import for
+a dma-buf.  The protocol's state machine refuses every other state, but a buffer can
+outlive the mapping that gave it a pointer for a moment, and a snapshot must not be
+the thing that follows it there."))
 
 (defmethod buffer-pixel-width ((buffer wayland.server:shm-buffer))
   (wayland.server:shm-buffer-width buffer))
@@ -354,7 +365,8 @@ be the thing that follows it there."))
   (wayland.server:shm-buffer-height buffer))
 
 (defmethod buffer-opaque-p ((buffer wayland.server:shm-buffer))
-  "XRGB8888 has an undefined fourth byte; ARGB8888 is premultiplied and not opaque."
+  "True for XRGB8888, whose fourth byte is undefined.  ARGB8888 is premultiplied and
+so has alpha."
   (= (wayland.server:shm-buffer-format buffer) 1))
 
 (defmethod buffer-drawable-p ((buffer wayland.server:shm-buffer))
@@ -369,11 +381,11 @@ be the thing that follows it there."))
 ;;; A client's dma-buf
 ;;; ---------------------------------------------------------------------------
 ;;
-;; The buffer type linux-dmabuf creates (D72).  It is a wl_buffer like a shm buffer --
-;; the same release, the same lifetime rules -- and what is new is that its pixels
-;; live in somebody else's GPU memory and have to be imported *once* per renderer.
-;; The import is the renderer's business (only a GPU can make one), so it is stored
-;; here as an opaque object and created through a generic the renderer implements.
+;; The buffer type linux-dmabuf creates.  It is a wl_buffer like a shm buffer, with
+;; the same release and lifetime rules; its pixels live in GPU memory that belongs to
+;; somebody else and have to be imported once per renderer.  Only a GPU can make that
+;; import, so the renderer owns it; this file stores it as an opaque object and
+;; creates it through a generic the renderer implements.
 
 (defstruct (dmabuf-plane (:constructor make-dmabuf-plane (fd offset stride modifier)))
   (fd -1 :type fixnum)
@@ -388,26 +400,27 @@ be the thing that follows it there."))
    (modifier :initarg :modifier :initform 0 :accessor dmabuf-buffer-modifier)
    (flags :initarg :flags :initform 0 :accessor dmabuf-buffer-flags)
    ;; One per plane, in plane order.  This stack supports the single-plane 32-bit
-   ;; formats only (D72), so the list has one entry; the protocol's multi-plane and
-   ;; YUV formats wait for a conversion shader and are not advertised.
+   ;; formats, so the list has one entry; multi-plane and YUV formats wait for a
+   ;; conversion shader and are not advertised.
    (planes :initarg :planes :initform nil :accessor dmabuf-buffer-planes)
    (opaque-p :initarg :opaque-p :initform nil :accessor dmabuf-buffer-opaque-p)
    ;; (RENDERER . IMPORT), one entry per renderer that has imported the buffer.  A
-   ;; buffer is imported once and drawn many times, and a compositor that swapped
-   ;; renderers would need one per renderer; the alist is the general shape.
+   ;; buffer is imported once and drawn many times, and the alist shape allows a
+   ;; compositor that swaps renderers.
    (imports :initform nil :accessor dmabuf-buffer-imports)
-   ;; Set by a create_immed whose import failed: the client has a wl_buffer that
-   ;; cannot be drawn, which the protocol allows the server to hand back with a
-   ;; `failed' event rather than disconnecting a client that merely guessed wrong.
+   ;; Set by a create_immed whose import failed: the client then holds a wl_buffer
+   ;; that cannot be drawn, which the protocol allows the server to hand back with a
+   ;; `failed' event instead of disconnecting a client that merely guessed wrong.
    (failed-p :initform nil :accessor dmabuf-buffer-failed-p)
    (in-use-p :initform nil :accessor dmabuf-buffer-in-use-p)
    (released-p :initform t :accessor dmabuf-buffer-released-p))
   (:documentation
    "A wl_buffer whose pixels are dma-buf planes rather than shared memory.
 
-WIDTH, HEIGHT, FOURCC and MODIFIER describe the pixels; PLANES is where they are.
-OPAQUE-P is the format's answer (an XRGB-style format has no usable alpha), and
-IMPORTS is the renderer's opaque import object, made once and reused."))
+WIDTH, HEIGHT, FOURCC and MODIFIER describe the pixels, and PLANES says where they
+are.  OPAQUE-P is the format's answer: an XRGB-style format has no usable alpha.
+IMPORTS is where each renderer stores its own opaque import object, made once and
+reused."))
 
 (defmethod buffer-pixel-width ((buffer dmabuf-buffer))
   (dmabuf-buffer-width buffer))
@@ -430,26 +443,27 @@ IMPORTS is the renderer's opaque import object, made once and reused."))
 ;;; The other direction: a surface rectangle in the buffer's own pixels
 ;;; ---------------------------------------------------------------------------
 ;;
-;; TRANSFORM-MATRIX above maps a point of the rectangle a buffer is drawn into back
-;; onto the buffer's pixels, which is what both renderers need to *draw*.  A client's
-;; damage runs the other way: it is stated in surface-local coordinates, and the
-;; renderer that keeps a copy of the pixels needs to know which of them changed.  It
-;; is the same table, read in the same direction -- a surface point is a display
-;; point -- so the two answers cannot disagree, which is the whole reason damage may
-;; be used to update a copy (D81).
+;; TRANSFORM-MATRIX maps a point of the rectangle a buffer is drawn into back onto the
+;; buffer's pixels, which is what both renderers need in order to draw.  A client's
+;; damage is stated in surface-local coordinates, which are layout coordinates, so the
+;; same table also answers which buffer rectangle a damaged surface rectangle covers.
+;; One table gives both answers, which is what lets damage update a renderer's copy of
+;; the pixels without the two disagreeing.
 
 (defun surface-rect-to-buffer-rect (rect layout-width layout-height
                                     buffer-width buffer-height transform)
-  "(X Y WIDTH HEIGHT) surface-local as a rectangle in BUFFER's pixels.
+  "RECT, in surface-local coordinates, as a rectangle in the buffer's pixels.
 
-LAYOUT-WIDTH/HEIGHT are the surface's size in layout coordinates (its buffer's size
-with the transform applied and the buffer scale divided out), which is the space a
-client's damage is stated in.  The result is clipped to the buffer and may be empty
-(zero width) for a rectangle that falls outside it entirely.
+RECT is (X Y WIDTH HEIGHT).  LAYOUT-WIDTH and LAYOUT-HEIGHT are the surface's size in
+layout coordinates (its buffer's size after the transform, divided by the buffer
+scale), which is the space a client's damage is stated in.  BUFFER-WIDTH and
+BUFFER-HEIGHT are the buffer's own pixels, and TRANSFORM is one of the eight
+wl_output.transform values.  Returns (X Y WIDTH HEIGHT) clipped to the buffer; the
+width is 0 for a rectangle that falls entirely outside it.
 
-A quarter turn maps a rectangle to a rectangle, so two corners are enough.  They are
-rounded *outwards*: covering a pixel too many costs a texel of upload, and missing one
-leaves a stale pixel on screen for as long as the buffer lives."
+A quarter turn maps a rectangle to a rectangle, so mapping two corners is enough.
+They are rounded *outwards*: covering a pixel too many costs a texel of upload, while
+missing one leaves a stale pixel on screen for as long as the buffer lives."
   (destructuring-bind (x y width height) rect
     (let ((matrix (transform-matrix buffer-width buffer-height
                                     layout-width layout-height transform)))
@@ -469,13 +483,13 @@ leaves a stale pixel on screen for as long as the buffer lives."
 
 (defgeneric note-buffer-damage (buffer surface damage)
   (:documentation
-   "BUFFER's pixels that DAMAGE (surface-local rectangles) says have changed.
+   "Tell BUFFER that DAMAGE, a list of surface-local rectangles, has changed.
 
-A compositor calls this when a surface commits: the damage a client reports is the
-only statement anyone makes about its pixels between two draws, and a renderer that
-has copied them somewhere it trusts has no other way to learn what to re-read.  The
-default does nothing, which is honest for a buffer kind or a renderer that keeps no
-copy -- the reference renderer reads the mapping every frame.")
+A compositor calls this when a surface commits.  The damage a client reports is the
+only statement anyone makes about its pixels between two draws, so a renderer that has
+copied those pixels somewhere else has no other way to learn what to re-read.  The
+default method does nothing, which is correct for a renderer that reads the client's
+mapping fresh every frame.")
   (:method (buffer surface damage)
     (declare (ignore buffer surface damage))
     nil))
@@ -484,10 +498,10 @@ copy -- the reference renderer reads the mapping every frame.")
 ;;; Renderers
 ;;; ---------------------------------------------------------------------------
 ;;
-;; The object a target is made from, and the one class both implementations agree on.
-;; It is a class rather than a symbol because a renderer is a resource: the
-;; reference renderer owns nothing and a GPU renderer owns a device and a context
-;; that have to be given back, and a caller that has the object can ask it to die.
+;; A renderer is the object a target is made from, and a class rather than a symbol
+;; because it is a resource: the reference renderer owns nothing, while a GPU renderer
+;; owns a device and a context that have to be given back.  A caller that holds the
+;; object can ask it to release them.
 
 (defclass renderer ()
   ((name :initarg :name :initform "renderer" :reader renderer-name)
@@ -495,62 +509,64 @@ copy -- the reference renderer reads the mapping every frame.")
   (:documentation
    "Something that turns a target and a scene into pixels.
 
-NAME is a short string for logs and tests (`pixman', `gles2'); DESCRIPTION is one
-sentence for a person.  A renderer that holds device resources owns their
-teardown; the reference renderer holds none."))
+NAME is a short string for logs and tests (`pixman', `gles2').  DESCRIPTION is one
+sentence for a person.  A renderer that holds device resources owns their teardown;
+the reference renderer holds none."))
 
 (defvar *reference-renderer* nil
   "The renderer a caller means when it does not name one.
 
-Installed by the reference renderer when it loads, because this package cannot
-instantiate a renderer it does not know about.  Everything in a phase-4 session
-draws through it; a session with a GPU renderer passes that renderer explicitly.")
+The reference renderer installs itself here when it loads, because this package cannot
+instantiate a renderer it does not know about.  A session with a GPU renderer passes
+that renderer explicitly; every other session draws through this one.")
 
 (defun reference-renderer ()
-  "The reference renderer, or an error explaining that it is not loaded."
+  "Return the reference renderer.
+
+Signals an error when no reference renderer has been loaded."
   (or *reference-renderer*
       (error "no reference renderer is loaded (load cf.render.pixman)")))
 
 (defgeneric dmabuf-buffer-import (renderer buffer)
   (:documentation
-   "RENDERER's import of BUFFER, created on first use, or NIL when it cannot.
+   "RENDERER's import of BUFFER, created on first use, or NIL when there is none.
 
 An import is the renderer's own object: an EGLImage and a texture for the GPU
-renderer, nothing for a renderer that cannot sample a dma-buf.  The default answer
-is NIL, which is exactly the truth -- a renderer with no import path cannot draw a
-dma-buf -- and it is why ADVERTISE-DMABUF-P has to ask the renderer rather than the
-protocol.")
+renderer, nothing for a renderer that cannot sample a dma-buf.  The default method
+returns NIL, and ADVERTISE-DMABUF-P asks the same question before offering the
+global.")
   (:method ((renderer renderer) (buffer dmabuf-buffer))
     (declare (ignore renderer buffer))
     nil))
 
 (defgeneric release-dmabuf-buffer-import (renderer buffer)
   (:documentation
-   "Free RENDERER's import of BUFFER.  A second call, or a renderer that never
-imported it, is a no-op.")
+   "Free RENDERER's import of BUFFER.
+
+The default method does nothing, so a second call, or a renderer that never imported
+the buffer, is a no-op.")
   (:method ((renderer renderer) (buffer dmabuf-buffer))
     (declare (ignore renderer buffer))
     nil))
 
 (defgeneric release-buffer-texture (renderer buffer)
   (:documentation
-   "Free RENDERER's copy of BUFFER's pixels, if it keeps one; a no-op otherwise.
+   "Free RENDERER's copy of BUFFER's pixels, if it keeps one.
 
-The reference renderer keeps none -- it composites straight out of the client's
-mapping -- and a GPU renderer keeps a texture per buffer.  This is the one operation
-the renderer's side of the cache has to expose, because the buffer's side of the list
-is walked by RELEASE-BUFFER-CACHES, which lives out here.")
+A GPU renderer keeps a texture per buffer; the reference renderer composites straight
+out of the client's mapping and keeps none.  RELEASE-BUFFER-CACHES walks the buffer's
+list of renderer entries and calls this for each of them.")
   (:method ((renderer renderer) buffer)
     (declare (ignore renderer buffer))
     nil))
 
 (defgeneric release-buffer-caches (buffer)
   (:documentation
-   "Free every renderer's copy of BUFFER's pixels: what its destroy function does.
+   "Free every renderer's copy of BUFFER's pixels.
 
-An import for a dma-buf (one EGLImage and one texture per renderer), a texture for a
-shared-memory buffer.  Two kinds of copy, one lifetime, and the destroy function is
-the only moment at which either can be given back.")
+For a dma-buf that is one EGLImage and one texture per renderer; for a shared-memory
+buffer it is a texture.  Two kinds of copy share one lifetime, and this is the only
+moment at which either can be given back.")
   (:method ((buffer dmabuf-buffer))
     (dolist (entry (copy-list (dmabuf-buffer-imports buffer)))
       (release-dmabuf-buffer-import (car entry) buffer))
@@ -569,19 +585,19 @@ the only moment at which either can be given back.")
   (:documentation
    "True when RENDERER can import a client's dma-buf and draw it.
 
-This is the question ADVERTISE-DMABUF-P asks before offering the global: a
-compositor that offered zwp_linux_dmabuf_v1 from a pixman session would promise an
-import it cannot perform (D72).")
+ADVERTISE-DMABUF-P asks this before offering zwp_linux_dmabuf_v1: a pixman session
+that offered the global would promise an import it cannot perform.")
   (:method ((renderer renderer)) nil))
 
 (defgeneric renderer-dmabuf-formats (renderer)
   (:documentation
    "The (FOURCC . MODIFIERS) pairs RENDERER can import, as the driver answered.
 
-A format with no importable modifier is a pair whose MODIFIERS is empty; that is a
-different statement from not offering the format, and linux-dmabuf's feedback says so
-with DRM_FORMAT_MOD_INVALID (D72).  A renderer with no import path answers NIL, which
-is why the protocol half cannot advertise a format the renderer would refuse.")
+A format with no importable modifier is a pair whose MODIFIERS is empty, which
+linux-dmabuf's feedback reports with DRM_FORMAT_MOD_INVALID; that is a different
+statement from not offering the format at all.  A renderer with no import path
+returns NIL, so the protocol layer cannot advertise a format the renderer would
+refuse.")
   (:method ((renderer renderer)) nil))
 
 
@@ -590,10 +606,10 @@ is why the protocol half cannot advertise a format the renderer would refuse.")
 ;;; ---------------------------------------------------------------------------
 ;;
 ;; A target is a rectangle of device pixels plus the renderer's own way of writing
-;; into it.  The size and stride are the seam's because damage arithmetic, cursor
-;; placement and readback all need them and must not depend on which renderer made
-;; the target; the pixels are emphatically not, because a pixman target is memory
-;; and a GL target is a framebuffer object.
+;; into it.  The size and stride belong to the seam because damage arithmetic, cursor
+;; placement and readback all need them and must not depend on which renderer made the
+;; target.  The pixels belong to the renderer: a pixman target is memory, and a GL
+;; target is a framebuffer object.
 
 (defclass render-target ()
   ((renderer :initarg :renderer :reader target-renderer)
@@ -603,108 +619,115 @@ is why the protocol half cannot advertise a format the renderer would refuse.")
   (:documentation
    "A drawable rectangle: WIDTH x HEIGHT device pixels, STRIDE bytes per row.
 
-The renderer that made it is part of it, because every drawing call dispatches on
-the target: there is exactly one way to draw into a target, and it is the way its
-own renderer knows."))
+The renderer that made it is part of it, because every drawing call dispatches on the
+target.  There is one way to draw into a target, and it is the way its own renderer
+knows."))
 
 (defgeneric make-render-target (renderer width height)
   (:documentation
    "A cleared WIDTH x HEIGHT target whose pixels RENDERER owns and will free.
 
-This is the primitive; MAKE-TARGET is the convenience that names the reference
-renderer for you."))
+Returns the new target.  This is the primitive; MAKE-TARGET is the convenience that
+names the reference renderer for you."))
 
 (defgeneric make-render-target-over-mapping (renderer pointer width height &key stride)
   (:documentation
    "A target over memory somebody else owns and keeps alive.
 
-The pixels are not copied and not freed: DESTROY-TARGET releases only the
-renderer's view of them.  POINTER is a foreign pointer to STRIDE x HEIGHT bytes,
-and the caller keeps both valid for as long as the target is drawn into."))
+POINTER is a foreign pointer to STRIDE x HEIGHT bytes, WIDTH and HEIGHT are the
+target's size in device pixels, and RENDERER draws into it.  The pixels are neither
+copied nor freed: DESTROY-TARGET releases only the renderer's view of them, and the
+caller keeps POINTER valid for as long as the target is drawn into."))
 
 (defun make-target (width height &key (renderer (reference-renderer)))
-  "A cleared WIDTH x HEIGHT target, in the reference renderer unless one is named."
+  "A cleared WIDTH x HEIGHT target, drawn by RENDERER, which defaults to the reference
+renderer.  Returns the new target."
   (make-render-target renderer width height))
 
 (defun make-target-over-pointer (pointer width height &key (stride (* width 4))
                                                         (renderer (reference-renderer)))
-  "A target over POINTER, in the reference renderer unless one is named."
+  "A target over POINTER, WIDTH x HEIGHT device pixels, with STRIDE bytes per row
+(4 x WIDTH by default).
+
+RENDERER draws into it and defaults to the reference renderer.  Returns the new
+target."
   (make-render-target-over-mapping renderer pointer width height :stride stride))
 
 (defgeneric flush-target (target)
   (:documentation
    "Make everything drawn into TARGET visible to whatever reads it next.
 
-For a pixman target this is nothing: the pixels are memory and a fill wrote them.  For
-a GPU target it is a fence, because a driver may still be executing the frame when the
-call returns -- and a scanout buffer is read by the *CRTC*, not by us, so a frame that
-has not finished reaching the memory is a torn or stale screen.  A frame that is only
-read back through the renderer needs no flush; a frame that is flipped does."))
+For a pixman target this is nothing, because the pixels are memory and a fill wrote
+them.  For a GPU target it is a fence: the driver may still be executing the frame
+when the call returns, and a scanout buffer is read by the *CRTC*, so a frame that has
+not reached memory is a torn or stale screen.  A frame that is only read back through
+the renderer needs no flush; a frame that is flipped does."))
 
 ;;; ---------------------------------------------------------------------------
 ;;; What a frame cost the *card*
 ;;; ---------------------------------------------------------------------------
 ;;
-;; A frame has two costs and they are measured by different clocks.  The compositor's
-;; own is CPU time -- what DRAW-MS counts, and what a frame log's DRAW= reports (D113).
-;; The other is the GPU's: the microseconds between the first and the last command the
-;; card executes for that frame, which no number on this side of the driver can infer.
-;; It is asked for with a timer query when the driver has one (GL_EXT_disjoint_timer_query
-;; is the GLES2 spelling), and the answer arrives one or two frames late -- a query
-;; cannot be waited for without stalling the very pipeline it is measuring, so a frame
-;; line reports the most recent *completed* measurement.  A renderer that cannot ask
-;; answers NIL and nothing is printed: a made-up GPU time is worse than none (D136).
+;; A frame has two costs, measured by different clocks.  The compositor's own is CPU
+;; time, which DRAW-MS counts and a frame log's DRAW= reports.  The other is the GPU's:
+;; the microseconds between the first and the last command the card executes for that
+;; frame, which no number on this side of the driver can infer.  The renderer asks for
+;; it with a timer query when the driver has one (GL_EXT_disjoint_timer_query in
+;; GLES2), and the answer arrives one or two frames late, because waiting for a query
+;; would stall the pipeline it is measuring.  A frame line therefore reports the most
+;; recent *completed* measurement.  A renderer that cannot ask returns NIL and nothing
+;; is printed: a measured absence is honest, while a made-up GPU time is worse than
+;; none.
 
 (defgeneric begin-gpu-timing (renderer)
   (:documentation
-   "Start measuring the GPU time of the frame about to be drawn, if this renderer can.
+   "Start measuring the GPU time of the frame about to be drawn.
 
-Called by a frame before its first draw and paired with END-GPU-TIMING.  A renderer that
-has no timer query does nothing, and every call is a no-op that costs nothing.")
+A frame calls this before its first draw and END-GPU-TIMING afterwards.  The default
+method does nothing, which is correct for a renderer whose driver has no timer query.")
   (:method ((renderer renderer)) nil))
 
 (defgeneric end-gpu-timing (renderer)
   (:documentation
-   "Stop measuring this frame's GPU time; harvest any result older queries now hold.
+   "Stop measuring this frame's GPU time and harvest any completed older query.
 
-Answers the number of seconds of the most recently completed measurement, or NIL when
-there is none yet -- the caller of a fresh measurement gets the previous frame's.")
+Returns the number of seconds of the most recently completed measurement, or NIL when
+none has completed yet; the caller of a fresh measurement therefore gets the previous
+frame's number.")
   (:method ((renderer renderer)) nil))
 
 (defgeneric gpu-frame-seconds (renderer)
   (:documentation
-   "The most recent completed GPU measurement, in seconds, or NIL if there is none.
+   "The most recent completed GPU measurement, in seconds, or NIL when there is none.
 
-The one-frame lag is the price of not stalling the pipeline (see BEGIN-GPU-TIMING).")
+The one-frame lag is the price of BEGIN-GPU-TIMING not stalling the pipeline.")
   (:method ((renderer renderer)) nil))
 
 (defgeneric gpu-timing-available-p (renderer)
   (:documentation
-   "Can this renderer measure the card's time, or only the CPU's?
+   "True when RENDERER can measure the card's time, as opposed to only the CPU's.
 
-The diagnostic a startup line needs: a run whose frame log has no `gpu=' must be able to
-say whether that is because the driver has no timer query or because the compositor never
-asked it.")
+A startup line uses this to explain a frame log with no `gpu=': either the driver has
+no timer query or the compositor never asked it, and the two are different diagnoses.")
   (:method ((renderer renderer)) nil))
 
 (defgeneric destroy-target (target)
-  (:documentation "Give TARGET's resources back.  A second call is a no-op."))
+  (:documentation "Give TARGET's resources back and return NIL.  A second call is a no-op."))
 
 (defgeneric target-octets-copy (target)
   (:documentation
    "TARGET's pixels as a Lisp octet vector.
 
-For screenshots, thumbnails and tests -- never for the render path, which draws
-into the target's own memory."))
+Screenshots, thumbnails and tests use this; the render path draws into the target's
+own memory instead."))
 
 (defgeneric target-pixel (target x y)
   (:documentation
    "The premultiplied 0xAARRGGBB pixel at X, Y of TARGET, and its SETF.
 
-A debugging and test accessor, not a render path: pixman reads the word out of memory
-and a GPU target answers with a one-pixel readback, which costs what a readback of one
-pixel costs.  It exists because a frame's correctness is judged in pixels, and
-`ask the target' is the same question of either renderer."))
+A debugging and test accessor rather than a render path: pixman reads the word out of
+memory, and a GPU target answers with a one-pixel readback at that cost.  It exists
+because a frame's correctness is judged in pixels, and `ask the target' is the same
+question of either renderer."))
 
 (defgeneric (setf target-pixel) (argb target x y)
   (:documentation "Set one pixel of TARGET; see TARGET-PIXEL."))
@@ -713,76 +736,77 @@ pixel costs.  It exists because a frame's correctness is judged in pixels, and
   (:documentation
    "Draw only inside REGION until the clip is cleared; NIL means everywhere.
 
-The renderer copies the region, so the caller may reuse it as soon as this
-returns.  That is what the scene's per-item clips rely on, and a renderer that
-kept the pointer would be a use-after-free waiting for a frame boundary."))
+The renderer copies the region, so the caller may reuse its own as soon as this
+returns.  The scene's per-item clips rely on that copy; a renderer that kept the
+pointer would be a use-after-free waiting for a frame boundary."))
 
 (defgeneric target-clear-clip (target)
-  (:documentation "Remove TARGET's clip: draw everywhere again."))
+  (:documentation "Remove TARGET's clip so that drawing covers the whole target again."))
 
 (defgeneric copy-target-region (source target region)
   (:documentation
    "Copy REGION of SOURCE into the same place in TARGET, pixel for pixel.
 
-This is the primitive a two-buffer backend needs to repair the frames one buffer
-missed: the other buffer holds exactly that frame, and holds pixels that were
-committed when whoever painted them said so (D74).  It is a copy, not a composite --
-nothing is read out of a client's buffer, which is the whole point, because a client
-that paints in place (Emacs uses one shm buffer for thousands of frames) is otherwise
-read at a moment it did not choose, and a sample taken mid-paint is a one-refresh
-flash of that window.
+This is the primitive a two-buffer backend uses to repair the frames one buffer
+missed: the other buffer holds exactly that frame, with pixels that were committed
+when whoever painted them said so.  It is a copy and not a composite: nothing is read
+out of a client's buffer, which is the point, because a client that paints in place
+(Emacs uses one shm buffer for thousands of frames) would otherwise be read at a
+moment it did not choose, and a sample taken mid-paint is a one-refresh flash of that
+window.
 
-REGION is the source and destination rectangle at once, so the two targets must be
-the same size and agree about which row is first; a renderer whose pair disagrees
-answers NIL rather than draw the frame upside down.  The copy ignores TARGET's clip
-and takes REGION as its own, because its caller is repairing a region, not drawing an
-item."))
+SOURCE and TARGET must be the same size and must agree about which row is first,
+because REGION is the source and destination rectangle at once; a renderer whose pair
+disagrees returns NIL instead of drawing the frame upside down.  The copy ignores
+TARGET's clip and takes REGION as its own, because its caller repairs a region rather
+than drawing an item."))
 
 (defgeneric fill-target (target argb)
   (:documentation
    "Fill TARGET with a premultiplied 0xAARRGGBB colour, through its clip.
 
-An opaque colour is written exactly, not blended: a partial repaint sets the clip
-to its damage and calls this, and only the damaged rectangles may change."))
+An opaque colour is written exactly rather than blended.  A partial repaint sets the
+clip to its damage and calls this, so only the damaged rectangles change."))
 
 (defgeneric fill-rect (target x y width height argb)
   (:documentation
-   "Fill one rectangle of TARGET with a premultiplied 0xAARRGGBB colour.
+   "Fill the WIDTH x HEIGHT rectangle at X, Y of TARGET with a premultiplied 0xAARRGGBB
+colour.
 
-A rectangle hanging off the edge is drawn as much as fits and a degenerate one
-draws nothing, both of which are the seam's contract rather than a detail of one
-renderer: a window dragged past the edge goes through exactly this call."))
+A rectangle hanging off the edge is drawn as much as fits, and a degenerate one draws
+nothing.  Both are the seam's contract rather than one renderer's detail: a window
+dragged past the edge goes through exactly this call."))
 
 (defgeneric composite-buffer (target buffer &key x y width height transform filter)
   (:documentation
    "Draw a client's wl_shm BUFFER into the WIDTH x HEIGHT rectangle at X, Y.
 
-WIDTH and HEIGHT default to the buffer's own size (the 1:1 case), so the ratio
-between them and the buffer is the client's buffer scale.  TRANSFORM is a
-wl_output.transform value and FILTER is :NEAREST or :BILINEAR.  Returns true when
-it drew, NIL for a buffer format the renderer cannot draw."))
+X and Y default to 0.  WIDTH and HEIGHT default to the buffer's own size, the 1:1
+case, so the ratio between them and the buffer is the client's buffer scale.
+TRANSFORM is a wl_output.transform value and FILTER is :NEAREST or :BILINEAR.
+Returns true when it drew, and NIL for a buffer format the renderer cannot draw."))
 
 (defgeneric composite-bitmap (target octets width height &key x y dest-width dest-height)
   (:documentation
    "Draw premultiplied ARGB8888 OCTETS over TARGET at X, Y.
 
-OVER, not SRC: a bitmap has transparent pixels and what is underneath must survive
-them, which is what a cursor needs.  DEST-WIDTH and DEST-HEIGHT scale it."))
+The bitmap is composited OVER rather than copied with SRC, because it has transparent
+pixels and what lies underneath must survive them; that is what a cursor needs.
+WIDTH and HEIGHT are the bitmap's own size, and DEST-WIDTH and DEST-HEIGHT scale it.
+Returns true when it drew."))
 
 (defgeneric renderer-begin-pass (renderer)
   (:documentation
    "Tell RENDERER that a pass of drawing is about to start on one of its targets.
 
-This is the seam's one statement about *when*: a renderer is told that the drawing
-it is about to do belongs to a new pass, and the scene calls it exactly once per
+This is the seam's one statement about *when*: the scene calls it exactly once per
 call to SCENE-RENDER-ITEMS, so no backend can forget it.  A renderer that keeps
-something between draws -- a texture of a client's pixels, for one -- ages it here:
-nothing the pass that is starting will draw can be older than the pass itself, which
-is the whole safety property a policy that evicts what a renderer does not need has
-to have (D82).
+something between draws, such as a texture of a client's pixels, ages it here:
+nothing the new pass draws can be older than the pass itself, which is the safety
+property an eviction policy needs.
 
-The default does nothing, which is the truth for a renderer that keeps nothing.
-Nothing a caller does depends on the answer, so a renderer that ignores this is
+The default method does nothing, which is the truth for a renderer that keeps
+nothing.  A caller never depends on the answer, so a renderer that ignores this is
 correct, just unbounded.")
   (:method ((renderer renderer))
     (declare (ignore renderer))

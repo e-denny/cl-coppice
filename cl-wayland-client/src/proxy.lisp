@@ -2,23 +2,20 @@
 ;;;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;;;
 ;;;; Proxies: the client's objects, its id range, and the wire codec for
-;;;; requests.
+;;;; requests and events.
 ;;;;
 ;;;; A proxy is the client-side handle for an object that lives on the server.
-;;;; The client chooses the id, so the id is the client's to allocate and to
-;;;; reuse: ids start at 2 (1 is wl_display), run to +CLIENT-ID-MAX+, and come
-;;;; back into circulation when the server says wl_display.delete_id
-;;;; (docs/protocol-layer.md §3).
+;;;; Most ids are the client's to choose, allocate and reuse: they start at 2
+;;;; (1 is wl_display), run to +CLIENT-ID-MAX+, and come back into circulation
+;;;; when the server sends wl_display.delete_id (docs/protocol-layer.md §3).
+;;;; An object the server creates without a client-supplied new_id carries a
+;;;; server-chosen id, and DECODE-ARGUMENT registers it when the event arrives.
 ;;;;
-;;;; Everything here is per message and per argument: the schema says what the
-;;;; bytes are, this file turns Lisp values into them and back.
+;;;; The schema says what the bytes are; ENCODE-ARGUMENT turns Lisp values into
+;;;; them and DECODE-ARGUMENT turns them back, checking the promises the wire
+;;;; itself cannot enforce.
 
 (in-package #:wayland.client)
-
-;;; ---------------------------------------------------------------------------
-;;; The client id range
-;;; ---------------------------------------------------------------------------
-
 
 ;;; ---------------------------------------------------------------------------
 ;;; Conditions
@@ -91,21 +88,32 @@
 ;;; Which Lisp class speaks for an interface
 ;;; ---------------------------------------------------------------------------
 ;;
-;; A bound global is a PROXY unless some client module says otherwise: wl_surface
-;; has state and methods, wl_shm does not.  The table is keyed by wire name, and a
-;; module registers itself at load time (there is no per-interface DEFCLASS the
-;; schema could generate, because a class is behaviour, not schema).
+;; A bound global is a PROXY unless some client module says otherwise:
+;; wl_surface has state and methods, wl_shm does not.  The table is keyed by
+;; wire name, and a module registers itself at load time.  The schema cannot
+;; generate the class per interface, because a class is behaviour and the
+;; schema is only data.
 
 (defvar *proxy-classes* (make-hash-table :test #'equal)
-  "wire interface name -> the class REGISTER-PROXY instantiates for it.")
+  "Maps a wire interface name to the class REGISTER-PROXY instantiates.
+
+An interface with no entry here gets PROXY.  REGISTER-PROXY-CLASS normalises a
+name or a WL-INTERFACE into the key this table expects.")
 
 (defun register-proxy-class (interface class)
-  "Make instances of INTERFACE (a name or a WL-INTERFACE) be of CLASS."
+  "Make proxies for INTERFACE be instances of CLASS.
+
+INTERFACE is an interface name, a symbol or a WL-INTERFACE, and CLASS is the
+class REGISTER-PROXY instantiates for it from now on; proxies already built keep
+their own class.  Returns CLASS."
   (setf (gethash (interface-name (ensure-interface interface)) *proxy-classes*) class)
   class)
 
 (defun proxy-class-for (interface)
-  "The class a proxy for INTERFACE is made of: PROXY unless registered."
+  "The class a proxy for INTERFACE is built from.
+
+INTERFACE is a name, a symbol or a WL-INTERFACE.  Returns the class registered
+by REGISTER-PROXY-CLASS, or PROXY when nothing is registered."
   (gethash (interface-name (ensure-interface interface)) *proxy-classes* 'proxy))
 
 ;;; ---------------------------------------------------------------------------
@@ -121,19 +129,32 @@
    (hooks :initarg :hooks :initform nil :accessor proxy-hooks)
    (destroyed-p :initform nil :accessor proxy-destroyed-p))
   (:documentation
-   "A client-side object.  Subclass it to give an interface behaviour; the
-schema still owns the wire, so a subclass only adds state."))
+   "A client-side object, the Lisp stand-in for something on the server.
+
+ID is the object's id and INTERFACE its WL-INTERFACE; both are fixed at
+creation, and ID is what goes on the wire.  DISPLAY is the connection that owns
+the object.  VERSION is the interface version the proxy speaks, set when the
+proxy is created.  HOOKS is the list of event handlers called as
+(HOOK EVENT-KEYWORD &rest ARGS); push onto it.  DESTROYED-P is set when the
+server has deleted the object, after which CHECK-LIVE refuses to use it.
+
+Subclass it to give an interface behaviour and register the class with
+REGISTER-PROXY-CLASS.  The schema still owns the wire, so a subclass adds state
+and methods, not message layout."))
 
 (defun object-for-id (display id)
-  "The proxy for ID, or NIL."
+  "The proxy registered under ID on DISPLAY, or NIL.
+
+NIL means no such object: id 0 is the wire's null object and is never a key."
   (object-table-ref (display-objects display) id))
 
 (defun clamp-version (interface version)
-  "The version to speak: between 1 and the interface's own maximum.
+  "The version to speak: VERSION forced into 1 .. the interface's maximum.
 
-libwayland keeps the version a client asked for and refuses anything above the
-interface's; clamping is friendlier and is what wayflan does, so a client written
-against a newer XML keeps working against an older compositor."
+libwayland keeps whatever the client asked for and refuses anything above the
+interface's own maximum; clamping instead lets a client written against newer
+XML run against an older compositor.  INTERFACE is a name, a symbol or a
+WL-INTERFACE.  Signals CLIENT-ERROR when VERSION is not a positive integer."
   (unless (and (integerp version) (plusp version))
     (error 'client-error
            :detail (format nil "interface version must be a positive integer, got ~S"
@@ -141,18 +162,25 @@ against a newer XML keeps working against an older compositor."
   (min version (interface-version interface)))
 
 (defun ensure-interface (designator)
-  "A WL-INTERFACE from a name, a symbol or an interface already resolved."
+  "The WL-INTERFACE named by DESIGNATOR, which may already be one.
+
+A WL-INTERFACE is returned as is; a name or a symbol is resolved against the
+protocol schema."
   (if (typep designator 'wl-interface)
       designator
       (resolve-interface designator)))
 
 (defun register-proxy (display id interface &key (version 1) class)
-  "Install a proxy for ID, whatever chose it.
+  "Install a proxy on DISPLAY for ID and return it.
 
-An id the *server* introduced (wl_data_device.data_offer) carries no negotiated
-version anywhere on the wire; DECODE-ARGUMENT passes the interface's own maximum,
-which the server cannot exceed either.  CLASS defaults to what the interface
-registered, so a server-chosen wl_pointer becomes a POINTER and not a bare proxy."
+INTERFACE is a name, a symbol or a WL-INTERFACE, and CLASS the class to
+instantiate, defaulting to PROXY-CLASS-FOR of that interface so a server-chosen
+wl_pointer becomes a POINTER.  VERSION defaults to 1.
+
+An id the server introduced (wl_data_device.data_offer, for example) carries no
+negotiated version anywhere on the wire; DECODE-ARGUMENT passes the interface's
+own maximum, which the server cannot exceed either.  The proxy is recorded in
+the display's object table, so OBJECT-FOR-ID finds it."
   (let* ((interface (ensure-interface interface))
          (class (or class (proxy-class-for interface)))
          (object (make-instance class
@@ -164,14 +192,17 @@ registered, so a server-chosen wl_pointer becomes a POINTER and not a bare proxy
     object))
 
 (defun allocate-id (display)
-  "The lowest free client id: a returned one first, then the counter."
+  "The lowest free client id on DISPLAY: a released one first, else the counter.
+
+Signals ID-EXHAUSTED when the client range is used up, which means the server
+stopped sending delete_id."
   (handler-case
       (allocate-client-id (display-objects display))
     (wayland.object:id-space-exhausted ()
       (error 'id-exhausted))))
 
 (defun check-live (object)
-  "Signal DESTROYED-PROXY unless OBJECT is still usable.
+  "Signal DESTROYED-PROXY unless OBJECT is still usable, and return OBJECT.
 
 Request methods call this before allocating an id, so a call on a dead proxy
 cannot leave a proxy behind in the table for an id the server has already
@@ -181,17 +212,26 @@ reused."
   object)
 
 (defun allocate-proxy (display interface &key (version 1) class)
-  "Create a proxy for INTERFACE with a freshly allocated id."
+  "Create a proxy for INTERFACE on DISPLAY under a freshly allocated client id.
+
+INTERFACE is a name, a symbol or a WL-INTERFACE; VERSION is clamped by
+CLAMP-VERSION to the interface's range; CLASS defaults to PROXY-CLASS-FOR of the
+interface.  Returns the new proxy, which is also in the display's object table.
+Signals ID-EXHAUSTED when no client id is free."
   (let* ((interface (ensure-interface interface))
          (version (clamp-version interface version))
          (id (allocate-id display)))
     (register-proxy display id interface :version version :class class)))
 
 (defun release-object (display id)
-  "Forget the proxy for ID and offer the id for reuse.
+  "Forget the proxy for ID on DISPLAY and offer the id for reuse.
+
+Returns the forgotten proxy, or NIL when no object had that id.  The proxy is
+marked destroyed, so later requests through it signal DESTROYED-PROXY.
 
 Called on wl_display.delete_id, which the server sends after it has destroyed
-an object the client created; after that event nothing may arrive for it again."
+an object the client created; after that event nothing may arrive for the id
+again."
   (let ((object (object-table-remove (display-objects display) id)))
     (when object
       (setf (proxy-destroyed-p object) t)
@@ -201,8 +241,13 @@ an object the client created; after that event nothing may arrive for it again."
       object)))
 
 ;;; ---------------------------------------------------------------------------
-;;; The schema has the opcodes; these two read them safely
+;;; Looking up request and event specifications
 ;;; ---------------------------------------------------------------------------
+;;
+;; The schema holds each interface's requests and events as lists in opcode
+;; order, so an opcode is an index.  Both lookups check the bound and signal
+;; UNKNOWN-MESSAGE for an opcode the schema does not define, so a message from a
+;; peer that speaks a newer protocol version cannot index past the end.
 
 (defun interface-request (interface opcode)
   (let* ((interface (ensure-interface interface))
@@ -227,10 +272,14 @@ an object the client created; after that event nothing may arrive for it again."
 (defun encode-argument (buffer argument value)
   "Write VALUE for ARGUMENT into BUFFER, checking what the XML promised.
 
-The checks are the ones the wire cannot make for us: a null object or string
-where the protocol says non-null, a proxy where an id belongs, an array that is
-not octets.  A wrong type here is a client bug, and finding it at the call site
-beats decoding our own message from the compositor's error event."
+ARGUMENT is a schema argument description and VALUE the Lisp value the caller
+passed.  The checks are the ones the wire cannot make: a null object or string
+where the protocol says non-null, and a list that cannot be an octet vector.
+Objects are turned into ids by OBJECT-ID-OF, so a proxy, a client buffer and a
+raw id all work.
+
+A wrong type here is a client bug, and finding it at the call site beats
+diagnosing it from the compositor's error event."
   (let ((type (arg-type argument)))
     (ecase type
       (:int (put-int buffer value))
@@ -261,11 +310,13 @@ beats decoding our own message from the compositor's error event."
 
 (defgeneric object-id-of (value)
   (:documentation
-   "A proxy, a client-side buffer, or a raw id, as the u32 the wire wants.
+   "The u32 the wire wants, for a proxy or an object standing in for one.
 
-A generic function rather than an ETYPECASE so that a module can teach the
-encoder about the object it owns: a CLIENT-BUFFER is not a proxy, but attaching it
-has to put its wl_buffer id on the wire, and the caller should not have to say so.")
+VALUE is a PROXY, a client-side buffer, a raw integer id or NIL; the result is
+NIL for NIL and the id otherwise.  A generic function rather than an ETYPECASE,
+so a module can teach the encoder about an object it owns: a CLIENT-BUFFER is no
+proxy, but attaching it has to put its wl_buffer id on the wire, and the caller
+should not have to say so.")
   (:method ((value null)) nil)
   (:method ((value proxy)) (proxy-id value))
   (:method ((value integer)) value))
@@ -284,8 +335,14 @@ has to put its wl_buffer id on the wire, and the caller should not have to say s
 (defun send-request (object request &rest arguments)
   "Encode REQUEST on OBJECT with wire ARGUMENTS, including any new_id.
 
-Callers are the generated request methods (registry.lisp); they allocate ids
-before calling, so the wire argument list is complete here."
+OBJECT is any live proxy, REQUEST a schema message description, and ARGUMENTS
+the values for its arguments in order.  The ids for new_id arguments are already
+allocated by the caller: the generated request methods in registry.lisp do
+that, so the argument list is complete here.
+
+The message is appended to the display's output buffer; FLUSH or ROUNDTRIP sends
+it.  Returns REQUEST.  Signals DESTROYED-PROXY when OBJECT is dead and
+CLIENT-ERROR when the number of ARGUMENTS does not match the schema."
   (check-live object)
   (let* ((display (proxy-display object))
          (buffer (display-output display))
@@ -308,12 +365,16 @@ before calling, so the wire argument list is complete here."
 ;;; ---------------------------------------------------------------------------
 
 (defun decode-argument (argument display reader)
-  "Read one event argument.
+  "Read one event argument of ARGUMENT from READER.
+
+ARGUMENT is a schema argument description, DISPLAY the connection the event
+arrived on, and READER the message reader positioned at the argument.
 
 Object ids become proxies; an id this client does not know (the server may still
-reference an object we have forgotten) is passed through as an integer, which a
-hook can inspect and a method can compare with NIL-means-null.  A new_id becomes
-a proxy registered under the id the server chose."
+reference an object the client has forgotten) is passed through as an integer,
+which a hook can inspect.  A new_id becomes a proxy registered under the id the
+server chose, at the interface's maximum version, since no version is negotiated
+on the wire.  Signals PROTOCOL-ERROR when a new_id argument names no interface."
   (ecase (arg-type argument)
     (:int (read-int reader))
     (:uint (read-uint reader))

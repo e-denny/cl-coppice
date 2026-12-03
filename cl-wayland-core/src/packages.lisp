@@ -2,6 +2,17 @@
 ;;;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;;;
 ;;;; Package definitions for cl-wayland-core.
+;;;;
+;;;; There is one package per layer of the stack.  The layers sit on each other
+;;;; in this order: WAYLAND.WIRE is the octet format, WAYLAND.FFI the syscall
+;;;; edge, WAYLAND.IO the socket transport, WAYLAND.OBJECT the id namespaces and
+;;;; object tables, WAYLAND.REACTOR the event loop, WAYLAND.PROTOCOL the XML
+;;;; schema as CLOS objects, and WAYLAND.CODEGEN the emitter that turns that
+;;;; schema back into Lisp source.
+;;;;
+;;;; Each export list is a package's public surface, grouped by the part of the
+;;;; layer its names belong to.  This file defines no code and loads before
+;;;; every other file in the system, because all of them read these packages.
 
 (in-package #:cl-user)
 
@@ -11,9 +22,9 @@
    "Wayland wire format: message framing, argument encoding and decoding, and
 file-descriptor bookkeeping.
 
-This package deliberately knows nothing about sockets, object tables or
-interfaces: it turns Lisp values into octets and back.  See
-docs/protocol-layer.md §1 for the format it implements.")
+No socket, object table or interface code lives here; the package turns Lisp
+values into octets and back.  See docs/protocol-layer.md §1 for the format it
+implements.")
   (:export
    ;; framing constants
    #:+header-size+
@@ -80,8 +91,10 @@ docs/protocol-layer.md §1 for the format it implements.")
    "The syscall edge: descriptors, socket pairs, sendmsg/recvmsg with
 SCM_RIGHTS, errno and FD_CLOEXEC.  Everything here is libc, not libwayland.
 
-Linux/x86-64 values are asserted at load time rather than guessed: a wrong
-MSG_CMSG_CLOEXEC is a silent descriptor leak.")
+The 64-bit word size and the C struct layouts are checked at load time instead
+of being guessed, and a mismatch signals an error.  The alternative is the
+quiet failure mode this layer is prone to: a wrong MSG_CMSG_CLOEXEC or a
+mis-sized msghdr leaks descriptors without any call reporting it.")
   (:export
    ;; conditions
    #:io-error
@@ -179,10 +192,13 @@ MSG_CMSG_CLOEXEC is a silent descriptor leak.")
 (defpackage #:wayland.io
   (:use #:cl #:wayland.wire)
   (:documentation
-   "Transport for Wayland connections: flushing a message buffer with its
+   "Transport for a Wayland connection: flushing a message buffer with its
 descriptors, receiving into an input buffer, and turning a byte stream back
-into whole messages.  WAYLAND.WIRE stays pure format; this package is the
-only place that touches a socket.")
+into whole messages.
+
+WAYLAND.WIRE stays pure format, and WAYLAND.FFI holds the raw syscalls.  This
+package is the layer that drives them, so it is the one place where octets,
+descriptors and socket errors meet.")
   (:export
    #:flush-buffer
    #:socket-path
@@ -204,11 +220,12 @@ only place that touches a socket.")
    "Object tables and the two id namespaces, shared by both directions of the
 protocol (docs/protocol-layer.md §3).
 
-A table maps ids to objects and allocates the lowest free id; the client half is
-2..0xFEFFFFFF, the server half 0xFF000000.. Nothing here knows whether the
-objects are proxies or resources, and nothing here sends messages: destruction
-and wl_display.delete_id belong to the dispatch layer, which differs between the
-two ends.")
+A table maps ids to objects and allocates the lowest free id.  The client
+allocates ids 2..0xFEFFFFFF, the server allocates 0xFF000000.., and id 1 is
+wl_display at both ends.  Nothing here knows whether the objects are proxies or
+resources, and nothing here sends messages: destruction and
+wl_display.delete_id belong to the dispatch layer, which differs between the two
+ends.")
   (:export
    #:+first-client-id+
    #:+client-id-max+
@@ -242,13 +259,14 @@ two ends.")
                 #:read-signal
                 #:ignore-sigpipe)
   (:documentation
-   "The event loop: epoll, level-triggered; timerfd for the nearest deadline;
-eventfd for wakeups from other threads; signalfd for termination and children;
-idle callbacks that run once per cycle.
+   "The event loop: epoll, level-triggered, with a timerfd for the nearest
+deadline, an eventfd for wakeups from other threads, a signalfd for termination
+and children, and idle callbacks that run once per cycle.
 
 One cycle is: run queued commands, wait, dispatch ready sources, fire due
-timers, run idles.  See docs/protocol-layer.md §7.  Nothing here knows what a
-Wayland client is.")
+timers, run idles.  That order is the contract, because a command posted before
+a cycle has to run before anything the cycle waits for.  See
+docs/protocol-layer.md §7.  Nothing here knows what a Wayland client is.")
   (:export
    ;; reactor
    #:reactor
@@ -282,8 +300,10 @@ Wayland client is.")
    #:add-signal-handler
    #:ignore-sigpipe
    #:read-signal
+   ;; timer accessors
    #:timer-interval
    #:timer-function
+   ;; signal numbers
    #:+sighup+
    #:+sigint+
    #:+sigterm+
@@ -376,7 +396,6 @@ not open sockets.")
    #:find-interface
    #:registered-interfaces
    #:clear-protocol-registry
-   ;; conditions
    ;; define-* forms and their helpers
    #:define-interface
    #:define-enum
@@ -397,10 +416,13 @@ not open sockets.")
 (defpackage #:wayland.codegen
   (:use #:cl #:wayland.protocol)
   (:documentation
-   "Schema -> Lisp source: the DEFINE-* forms the ASDF component writes.
+   "Schema to Lisp source: the DEFINE-* forms that the :WAYLAND-PROTOCOL ASDF
+component writes for each protocol.
 
-Generation is a re-spelling of the schema, never a second opinion: loading what
-this produces must yield exactly the metadata the XML produced.")
+Generation is a re-spelling of the schema, never a second opinion on it.  What
+this produces must load into exactly the metadata the XML produced, and the text
+must depend on the schema alone, so that a rebuild is reproducible and a diff
+means a schema change.")
   (:export
    #:generate-protocol-text
    #:generate-protocol-file

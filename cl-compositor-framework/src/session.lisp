@@ -1,38 +1,36 @@
 ;;;; SPDX-FileCopyrightText: 2026 Edgar Denny
 ;;;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;;;
-;;;; cf.session: the seat, through libseat (docs/framework.md §2, PLAN.md phase 4).
+;;;; cf.session: the seat, through libseat (docs/framework.md §2).
 ;;;;
 ;;;; A compositor on a real display does not own its own devices.  The seat
-;;;; provider (logind here, seatd on a machine that runs it) hands them out, takes
-;;;; them back when the VT is switched away from, and gives them back when it
-;;;; returns.  libseat is the small library that speaks that protocol, and this
-;;;; module is the only place in the tree that calls it (D56).
+;;;; provider -- logind here, seatd on a machine that runs it -- hands them out,
+;;;; takes them back when the VT is switched away from, and gives them back when
+;;;; it returns.  libseat speaks that protocol, and this module is the only place
+;;;; in the tree that calls it.
 ;;;;
-;;;; Three facts shape everything below.
+;;;; Three properties of the protocol shape everything below.
 ;;;;
-;;;;   1. The seat is not available when you open it.  It becomes available in a
-;;;;      CALLBACK -- enable_seat -- and unavailable in another one.  Between the
-;;;;      two, every device fd the provider gave you may be revoked.  So opening a
-;;;;      seat is not `open a file', it is `subscribe to availability', and the
-;;;;      state machine is the module's real content.
+;;;;   1. A seat is a subscription to availability, not an open file.  It becomes
+;;;;      usable in a CALLBACK -- enable_seat -- and unusable in another one, and
+;;;;      between the two every device fd the provider handed out may be revoked;
+;;;;      the state machine is therefore the real content of this module.
 ;;;;
 ;;;;   2. A disable has to be acknowledged.  The provider expects
-;;;;      libseat_disable_seat() shortly after disable_seat fires, or it revokes
-;;;;      the devices itself.  The order is: close our devices, then acknowledge,
-;;;;      then tell the compositor.  Doing it the other way round means the
-;;;;      compositor's own state says "closed" while the kernel still holds them.
+;;;;      libseat_disable_seat() shortly after disable_seat fires, and otherwise
+;;;;      revokes the devices itself.  The order is close our devices, then
+;;;;      acknowledge, then call the compositor's hooks, so the compositor's state
+;;;;      and the kernel's agree at every point in between.
 ;;;;
-;;;;   3. The fd is for the connection, not for a device.  libseat_dispatch() on
-;;;;      the connection fd is what runs the callbacks; a compositor that never
-;;;;      dispatches never learns it has a seat.  That is why the gate dispatches
-;;;;      once after opening, and why a real compositor puts this fd in its
-;;;;      reactor like any other source.
+;;;;   3. The fd belongs to the connection, not to a device, and
+;;;;      libseat_dispatch() on it is what runs the callbacks.  Open-session
+;;;;      dispatches once before it returns for that reason; a real compositor
+;;;;      puts the fd in its reactor like any other source.
 ;;;;
-;;;; What is pure here is the state machine: availability in, availability out,
-;;;; devices opened and closed in between.  What needs a seat is the eight
-;;;; generics at the bottom of the file, and a test can stand a recording session
-;;;; in their place -- the same seam cf.backend.drm uses for a recording card.
+;;;; The state machine is pure: availability in, availability out, devices opened
+;;;; and closed in between.  The eight generics at the bottom of the file are the
+;;;; calls that need a real seat; a test stands a recording session in their
+;;;; place, the same seam cf.backend.drm uses for a recording card.
 
 (in-package #:cl-user)
 
@@ -42,11 +40,11 @@
 ;;; The library
 ;;; ---------------------------------------------------------------------------
 ;;
-;; Loaded here and nowhere else (D4: CFFI for kernel and driver APIs).  libseat
-;; is a leaf: it takes a listener struct of two function pointers, and everything
-;; else is opaque, so there is no ABI to transcribe beyond those two slots -- which
-;; are asserted at load time anyway, because a listener struct of the wrong size
-;; is a callback into the wrong address rather than a link error.
+;; Loaded here and nowhere else: CFFI is how this tree reaches kernel and driver
+;; APIs.  libseat is a leaf -- a listener struct of two function pointers and an
+;; opaque seat pointer -- so there is no ABI to transcribe beyond those two slots.
+;; Their layout is the whole contract: a listener struct laid out differently is a
+;; callback into the wrong address rather than a link error.
 
 (cffi:define-foreign-library libseat
   (:unix (:or "libseat.so.1" "libseat.so")))
@@ -60,6 +58,12 @@
 ;;; ---------------------------------------------------------------------------
 ;;; The calls
 ;;; ---------------------------------------------------------------------------
+;;
+;; Foreign functions, one per libseat entry point, in a `%name-raw' form so the
+;; `%name' generics can wrap them.  libseat signals failure with a negative return
+;; and the errno of the backend it last tried; SESSION-ERROR carries both.  The
+;; device id is libseat's own handle for an open device and is not the descriptor:
+;; %OPEN-DEVICE-RAW writes the descriptor through its third argument.
 
 (cffi:defcfun ("libseat_open_seat" %open-seat-raw) :pointer
   (listener :pointer) (userdata :pointer))
@@ -108,10 +112,10 @@
   (:documentation
    "A device was asked for while the seat was disabled.
 
-The provider revokes device access on a VT switch, so this is not a bug in the
-caller: it is the answer to a question asked at the wrong time.  A compositor
-opens its devices in its on-enabled hook, which is the only moment the seat
-promises they will stay open.")
+The provider revokes device access on a VT switch, so this answers a question
+asked at the wrong time rather than reporting a caller bug.  A compositor opens
+its devices in its on-enabled hook, which is the only moment the seat promises
+they will stay open.")
   (:default-initargs :operation "open-device"))
 
 ;;; ---------------------------------------------------------------------------
@@ -120,8 +124,8 @@ promises they will stay open.")
 ;;
 ;; STATE is the machine, and it only ever moves :opening -> :enabled <-> :disabled
 ;; -> :closed.  Nothing else changes it, and every callback is a transition rather
-;; than a pile of flags: a nested enable without a disable still counts, because
-;; the count is evidence and the state is the truth.
+;; than a pile of flags: a second enable without an intervening disable still
+;; counts, because the counts are evidence and the state is the truth.
 
 (defclass session ()
   ((id :initarg :id :reader session-id)
@@ -129,15 +133,15 @@ promises they will stay open.")
    (seat :initform (cffi:null-pointer) :accessor session-seat-pointer)
    (fd :initform -1 :accessor session-fd)
    (state :initform :opening :accessor session-state)
-   ;; device id -> path.  The path is kept because a compositor reopening its
+   ;; Device id -> path.  The path is kept because a compositor reopening its
    ;; devices after a VT switch needs the names, not just the fds: the ids and the
    ;; fds from before the switch are gone.
    (devices :initform (make-hash-table) :reader session-devices)
-   ;; device id -> descriptor.  The descriptor is the seat's *and* ours: libseat's
-   ;; close_device drops the provider's bookkeeping and does not close(2) anything,
-   ;; so a session that only called it leaked every descriptor it ever opened --
-   ;; 19 a VT switch on this machine (D86).  It is kept here so closing a device is
-   ;; one call that closes the file.
+   ;; Device id -> descriptor.  The descriptor is the seat's and ours: libseat's
+   ;; close_device drops the provider's bookkeeping and does not close(2)
+   ;; anything, so a session that called only that leaked every descriptor it
+   ;; ever opened.  Keeping the number here makes closing a device one call that
+   ;; also closes the file.
    (device-fds :initform (make-hash-table) :reader session-device-fds)
    (on-enabled :initarg :on-enabled :initform '() :accessor session-on-enabled)
    (on-disabled :initarg :on-disabled :initform '() :accessor session-on-disabled)
@@ -147,7 +151,14 @@ promises they will stay open.")
    (failed-closes :initform 0 :accessor session-failed-closes)
    (callback-errors :initform '() :accessor session-callback-errors))
   (:documentation
-   "One open seat.  Slots are the state machine; the generics below are the calls.
+   "One open seat.  The slots are the state machine; the generics below are the
+calls that reach the provider.
+
+The machine moves :opening -> :enabled <-> :disabled -> :closed, and the callback
+hooks run at the transitions.  SESSION-STATE is the truth; SESSION-ENABLE-COUNT,
+SESSION-DISABLE-COUNT and SESSION-DISPATCH-COUNT count events rather than describe
+state, and SESSION-CALLBACK-ERRORS and SESSION-FAILED-CLOSES record what went
+wrong where an error could not be signaled.
 
 A SESSION is not reusable: once CLOSE-SESSION has run, its seat pointer is freed
 and the object only remembers what happened."))
@@ -155,8 +166,8 @@ and the object only remembers what happened."))
 (defvar *sessions* (make-hash-table)
   "Session id -> session, for the C callbacks.
 
-The callbacks cannot carry a Lisp object through C, so user_data is an integer
-id and this table is the way back.  Registered before the seat is opened: logind
+A Lisp object cannot travel through C, so user_data is an integer id and this
+table is the way back.  A session is registered before its seat is opened: logind
 calls enable_seat from inside libseat_open_seat, and a registry filled afterwards
 would miss the first -- and for an already-active session, only -- enable.")
 
@@ -165,8 +176,8 @@ would miss the first -- and for an already-active session, only -- enable.")
 (defvar *seat-listener* (cffi:null-pointer)
   "The one listener struct, allocated on first use and never freed.
 
-It has no per-seat state: the two callbacks find the session through *SESSIONS*,
-so a second seat needs a second id, not a second listener.")
+It holds no per-seat state: the two callbacks find their session through
+*SESSIONS*, so a second seat needs a second id, not a second listener.")
 
 (defun session-for-id (id)
   (gethash id *sessions*))
@@ -182,9 +193,9 @@ so a second seat needs a second id, not a second listener.")
 ;;; ---------------------------------------------------------------------------
 ;;
 ;; These run inside libseat's dispatch, so an error escaping them would unwind
-;; through C.  They therefore record rather than signal: a session that could not
-;; close a device during a disable is a session whose state machine still worked
-;; and whose accounting says so (SESSION-FAILED-CLOSES).
+;; through C.  They record rather than signal: a session that could not close a
+;; device during a disable is a session whose state machine still worked and whose
+;; accounting says so (SESSION-FAILED-CLOSES).
 
 (cffi:defcallback %enable-seat-callback :void ((seat :pointer) (userdata :pointer))
   (declare (ignore seat))
@@ -231,8 +242,9 @@ so a second seat needs a second id, not a second listener.")
 (defun session-device-paths (session)
   "The paths of the devices the seat has open, in no particular order.
 
-A list rather than the table, because a caller reopening devices after a VT
-switch walks it and the table's internal order is nobody's business."
+Returns a fresh list rather than the table itself, because a caller reopening
+devices after a VT switch walks it and the table's internal order is nobody's
+business."
   (loop for path being the hash-values of (session-devices session) collect path))
 
 (defun session-state-string (session)
@@ -243,66 +255,74 @@ switch walks it and the table's internal order is nobody's business."
     (:closed "closed")))
 
 (defun %call-hook (hook session)
-  "Call a user hook, recording rather than propagating its error.
+  "Call a user hook on SESSION, recording its error rather than propagating it.
 
 A hook is where a compositor reopens its devices.  If it fails, the seat is still
-enabled and the session is still ours; turning that into a C-unwinding error
-would lose both facts."
+enabled and the session is still ours; turning that into an error that unwinds
+through C would lose both facts."
   (when hook
     (handler-case (funcall hook session)
       (error (condition) (push condition (session-callback-errors session))))))
 
 (defun %call-hooks (hooks session)
-  "Call every hook in HOOKS, in the order they were added, recording failures.
+  "Call every function in HOOKS on SESSION, in the order they were added.
 
 One hook that fails does not stop the next: a compositor whose output cannot come
-back should still get its input back, and the failures are all in
+back should still get its input back, and the failures all end up in
 SESSION-CALLBACK-ERRORS where they can be read after the switch."
   (dolist (hook hooks)
     (%call-hook hook session)))
 
 (defun add-session-enable-hook (session function)
-  "Add FUNCTION as an on-enabled hook; it runs after the ones already added.
+  "Add FUNCTION as an on-enabled hook of SESSION, after the existing ones.
 
-There is more than one thing that has to happen when a seat comes back -- a
+Returns SESSION.  More than one thing has to happen when a seat comes back -- a
 compositor's card is reprogrammed and its input devices are reopened -- and they
-are different modules' business, so the hook is a list rather than a slot.  A hook
-added while the seat is already enabled is not called here: the caller that adds it
-checks SESSION-ENABLED-P and does the work itself, because it is the caller that
-knows whether the work has been done."
+are different modules' business, so the hooks are a list rather than a slot.  A
+hook added while the seat is already enabled is not called here: the caller that
+adds it checks SESSION-ENABLED-P and does the work itself, because it is the
+caller that knows whether the work has been done."
   (check-type function function)
   (setf (session-on-enabled session)
         (append (session-on-enabled session) (list function)))
   session)
 
 (defun add-session-disable-hook (session function)
-  "Add FUNCTION as an on-disabled hook; it runs after the ones already added."
+  "Add FUNCTION as an on-disabled hook of SESSION, after the existing ones.
+
+Returns SESSION.  The hook runs after the devices are closed and the disable is
+acknowledged."
   (check-type function function)
   (setf (session-on-disabled session)
         (append (session-on-disabled session) (list function)))
   session)
 
 (defun remove-session-enable-hook (session function)
-  "Remove FUNCTION from the on-enabled hooks; returns T when it was there.
+  "Remove FUNCTION from SESSION's on-enabled hooks; T when it was there.
 
-Only the module that added a hook removes it.  The reason to have this at all is
-that the module's destructor cannot be the compositor's: the compositor keeps the
-session and throws away the output."
+Returns NIL when FUNCTION was not among them.  Only the module that added a hook
+removes it.  The reason to have this at all is that a module's destructor cannot
+be the compositor's: the compositor keeps the session and throws away the output."
   (let ((hooks (session-on-enabled session)))
     (setf (session-on-enabled session) (remove function hooks))
     (not (eq hooks (session-on-enabled session)))))
 
 (defun remove-session-disable-hook (session function)
-  "Remove FUNCTION from the on-disabled hooks; returns T when it was there."
+  "Remove FUNCTION from SESSION's on-disabled hooks; T when it was there.
+
+Returns NIL when FUNCTION was not among them."
   (let ((hooks (session-on-disabled session)))
     (setf (session-on-disabled session) (remove function hooks))
     (not (eq hooks (session-on-disabled session)))))
 
 (defun note-seat-enabled (session)
-  "The seat became usable: state :enabled, then the hook (which opens devices).
+  "Record that the seat became usable and run SESSION's on-enabled hooks.
 
-State first, deliberately: a hook that opens a device has to find the seat
-enabled, or OPEN-SESSION-DEVICE would refuse it."
+Sets the state to :enabled, bumps SESSION-ENABLE-COUNT, then calls the hooks,
+which is where a compositor opens its devices.  The state goes first
+deliberately: a hook that opens a device has to find the seat enabled, or
+OPEN-SESSION-DEVICE would refuse it.  Returns T, or NIL when SESSION is already
+closed."
   (when (session-closed-p session)
     (return-from note-seat-enabled nil))
   (incf (session-enable-count session))
@@ -311,11 +331,15 @@ enabled, or OPEN-SESSION-DEVICE would refuse it."
   t)
 
 (defun note-seat-disabled (session)
-  "The seat is going away: close devices, acknowledge, then the hook.
+  "Record that the seat is going away: close devices, acknowledge, then run hooks.
 
-The order matters and libseat's header says why: a disable not acknowledged
-promptly is a disable the provider enforces by revoking the fds, and a device we
-close after the provider revoked it is a close that reports EBADF."
+Sets the state to :disabled, closes every device the seat holds, acknowledges the
+disable to the provider, and only then calls SESSION's on-disabled hooks.  The
+order matters and libseat's header says why: a disable not acknowledged promptly
+is a disable the provider enforces by revoking the fds, and a device closed after
+the provider revoked it reports EBADF.  A failed acknowledgement is recorded in
+SESSION-CALLBACK-ERRORS rather than signaled.  Returns T, or NIL when SESSION is
+already closed."
   (when (session-closed-p session)
     (return-from note-seat-disabled nil))
   (incf (session-disable-count session))
@@ -329,11 +353,11 @@ close after the provider revoked it is a close that reports EBADF."
 (defun close-all-session-devices (session)
   "Close every device the seat holds, descriptor included, and return their ids.
 
-Idempotent, and safe to call on a disabled seat: it is the first thing a disable
-does and the first thing a close does.  This is the call that has to be right: a VT
-switch runs it before the compositor's hooks, and every descriptor it misses is a
-descriptor no later close will find, because the bookkeeping is about to be cleared
-(D86)."
+Returns the list of device ids it closed.  Idempotent, and safe on a disabled
+seat: it is the first thing a disable does and the first thing a close does.  This
+is the call that has to be right, because a VT switch runs it before the
+compositor's hooks and the bookkeeping is cleared right after it, so every
+descriptor it misses is a descriptor no later close will find."
   (let ((ids '()))
     (maphash (lambda (id path) (declare (ignore path)) (push id ids))
              (session-devices session))
@@ -346,27 +370,37 @@ descriptor no later close will find, because the bookkeeping is about to be clea
 ;;; ---------------------------------------------------------------------------
 ;;; The contract
 ;;; ---------------------------------------------------------------------------
+;;
+;; What a compositor calls: open a seat, register hooks for its transitions,
+;; dispatch its fd, open and close devices through it, and close it at the end.
+;; Every function in this section is exported from CF.SESSION.
 
 (defun open-session (&key (name "seat0") (dispatch-timeout 0)
                           on-enabled on-disabled (class 'session) (initargs nil))
   "Open the seat called NAME and return the session.
 
-ON-ENABLED is called whenever the seat becomes usable -- during this call for an
-already-active session, and again after every VT switch back -- and ON-DISABLED
-when it goes away.  Both take the session and both are called with the state
-already updated, so a hook can ask SESSION-ENABLED-P and get the truth.  Further
-hooks are added with ADD-SESSION-ENABLE-HOOK and ADD-SESSION-DISABLE-HOOK; a module
-that owns devices the seat hands out registers its own rather than wrapping this
-one, and the last-registered hook runs last.
+NAME is the seat to open; the default is seat0.  ON-ENABLED is called whenever the
+seat becomes usable -- during this call for an already-active session, and again
+after every VT switch back -- and ON-DISABLED when it goes away.  Both take the
+session and both run with the state already updated, so a hook can ask
+SESSION-ENABLED-P and get the truth.  Further hooks are added with
+ADD-SESSION-ENABLE-HOOK and ADD-SESSION-DISABLE-HOOK; a module that owns devices
+the seat hands out registers its own rather than wrapping this one, and the
+last-added hook runs last.
 
 CLASS is the class to instantiate: 'SESSION in production, a subclass in a test
 that replaces the eight calls (the same seam cf.backend.drm offers a recording
-card).  INITARGS is a plist applied to that class, so a subclass can carry state
-of its own from the moment the seat is opened.
+card).  INITARGS is a plist of extra initargs applied to that class, so a subclass
+can carry state of its own from the moment the seat is opened.
 
-DISPATCH-TIMEOUT is passed to one non-blocking dispatch before returning: the
-seatd backend reports availability only through dispatch, and a caller that never
-dispatches would otherwise be told nothing.  0 (the default) never waits."
+DISPATCH-TIMEOUT, in milliseconds, bounds one dispatch made before this returns; a
+positive value is passed to libseat, which the seatd backend needs because it
+reports availability only through dispatch.  The default 0 skips that first
+dispatch; every call then makes one non-blocking dispatch as well, so whatever the
+backend queued is processed before OPEN-SESSION returns.
+
+Signals SESSION-ERROR when the seat cannot be opened or a step after it fails; the
+seat pointer is then freed and the session is marked :closed."
   (let* ((id (incf *next-session-id*))
          (session (apply #'make-instance class
                          :id id :name name
@@ -384,8 +418,8 @@ dispatches would otherwise be told nothing.  0 (the default) never waits."
           (dispatch-session session)
           session)
       (error (condition)
-        ;; A seat opened and a later step failed: the pointer is freed here, or the
-        ;; seat connection outlives the object that owned it.
+        ;; A seat opened and a later step failed: the pointer is freed here, or
+        ;; the seat connection outlives the object that owned it.
         (remhash id *sessions*)
         (setf (session-state session) :closed)
         (let ((seat (session-seat-pointer session)))
@@ -394,7 +428,10 @@ dispatches would otherwise be told nothing.  0 (the default) never waits."
         (error condition)))))
 
 (defun close-session (session)
-  "Close every device, then the seat.  Idempotent."
+  "Close every device SESSION holds, then the seat.  Returns T.
+
+Idempotent: a session that is already :closed returns T without touching the
+provider again."
   (unless (session-closed-p session)
     (close-all-session-devices session)
     (setf (session-state session) :closed)
@@ -405,21 +442,26 @@ dispatches would otherwise be told nothing.  0 (the default) never waits."
   t)
 
 (defun dispatch-session (session &key (timeout 0))
-  "Run the libseat connection once: :event when it did work, :none when it did not.
+  "Run the libseat connection once and report whether it did work.
 
-Callbacks fire inside this call, which is why it returns after them rather than
-before: a caller that opens a device immediately after a :event dispatch knows the
-enable hook has already run."
+TIMEOUT, in milliseconds, is passed to libseat_dispatch: 0 (the default) checks
+and returns at once, and a positive value waits up to that long.
+
+Returns :EVENT when libseat dispatched something and :NONE when there was nothing
+to do.  Callbacks fire inside this call, which is why it returns after them: a
+caller that opens a device immediately after an :EVENT dispatch knows the enable
+hook has already run.  Signals SESSION-ERROR on a dispatch failure."
   (incf (session-dispatch-count session))
   (let ((result (%dispatch session timeout)))
     (if (plusp result) :event :none)))
 
 (defun open-session-device (session path)
-  "Open PATH through the seat; returns (values fd device-id).
+  "Open PATH through the seat and add it to SESSION's devices.
 
-Signals SESSION-NOT-ENABLED when the seat is disabled: the provider has revoked
-the device and a compositor's only correct response is to wait for its on-enabled
-hook."
+Returns two values: the descriptor and the seat's device id, which is not the
+descriptor.  Signals SESSION-NOT-ENABLED when the seat is disabled: the provider
+has revoked the device by then, and the only correct response is to wait for the
+on-enabled hook.  Signals SESSION-ERROR when the provider refuses the path."
   (unless (session-enabled-p session)
     (error 'session-not-enabled :path path :errno ffi:+ebusy+))
   (multiple-value-bind (fd id) (%open-device session path)
@@ -428,21 +470,23 @@ hook."
     (values fd id)))
 
 (defun close-session-device (session id)
-  "Close device ID through the seat, descriptor included.  T when it was open.
+  "Close device ID through the seat, descriptor included.  T when it was open, NIL
+when ID was never open or is already closed.
 
-Two closes, and both are needed: `%CLOSE-DEVICE' tells the provider the device is
-given back, and `close(2)' is the one that returns the descriptor to the kernel.
-The second is not decoration -- libseat's own header says nothing about it, and the
-measurement is unambiguous: with only the first, a session that opened 19 devices
-leaked all 19 across a VT switch, because every other close path in this project
-delegates to this function and this function delegated to libseat (D86).
+Two closes, and both are needed: %CLOSE-DEVICE tells the provider the device is
+given back, and close(2) returns the descriptor to the kernel.  The second is not
+decoration -- libseat's own header says nothing about it, and with only the first
+a session that opened 19 devices leaked all 19 across a VT switch, because every
+other close path in this project delegates to this function.
 
 The descriptor is checked before it is closed: a caller whose open already failed
-has closed it itself (ADOPT-DRM-DEVICE does), and closing a number twice is a close
-of whatever the kernel has since handed to somebody else.
+has closed it itself (ADOPT-DRM-DEVICE does), and closing a number twice is a
+close of whatever the kernel has since handed to somebody else.
 
-Unknown ids are not an error: a disable may already have closed it, and a close
-that arrives twice is a caller being tidy rather than a caller being wrong."
+An unknown ID is not an error: a disable may already have closed the device, and
+a close that arrives twice is a caller being tidy rather than a caller being
+wrong.  A failed %CLOSE-DEVICE is counted in SESSION-FAILED-CLOSES rather than
+signaled, and the descriptor is closed anyway."
   (multiple-value-bind (path known-p) (gethash id (session-devices session))
     (declare (ignore path))
     (when known-p
@@ -456,7 +500,11 @@ that arrives twice is a caller being tidy rather than a caller being wrong."
     known-p))
 
 (defun switch-session-to (session vt)
-  "Ask the provider to switch to VT VT.  The switch is not guaranteed."
+  "Ask the provider to switch SESSION to VT, an integer console number.
+
+Returns T when libseat accepted the request; the switch itself happens later and
+is not guaranteed.  Signals SESSION-ERROR when the seat pointer is null or libseat
+refuses."
   (%switch-session session vt))
 
 ;;; ---------------------------------------------------------------------------
@@ -465,44 +513,55 @@ that arrives twice is a caller being tidy rather than a caller being wrong."
 ;;
 ;; One generic function per libseat entry point this module uses, all dispatching
 ;; on the session.  A test subclasses SESSION, replaces these, and gets the state
-;; machine with no library and no logind -- the same shape as
-;; cf.backend.drm's kernel-call generics, and the reason the machine above has
-;; unit tests at all.
+;; machine with no library and no logind -- the same shape as cf.backend.drm's
+;; kernel-call generics, and the reason the machine above has unit tests at all.
+;;
+;; %CLOSE-DEVICE and %ACKNOWLEDGE-DISABLE are different calls: the first returns a
+;; device to the provider, the second answers a disable callback.
 
 (defgeneric %open-seat (session)
-  (:documentation "Open the seat; return the libseat pointer or signal."))
+  (:documentation "Open SESSION's seat; return the libseat pointer or signal."))
 
 (defgeneric %close-seat (session)
-  (:documentation "Free the seat pointer."))
+  (:documentation "Free SESSION's seat pointer; NIL when there is none to free."))
 
 (defgeneric %acknowledge-disable (session)
   (:documentation "Acknowledge a disable_seat callback to the provider."))
 
 (defgeneric %open-device (session path)
-  (:documentation "Open PATH through the seat; (values fd device-id)."))
+  (:documentation
+   "Open file PATH through SESSION's seat; (values fd device-id)."))
 
 (defgeneric %close-device (session id)
-  (:documentation "Close device ID through the seat."))
+  (:documentation
+   "Return device ID to the provider.  Closes no descriptor."))
 
 (defgeneric %dispatch (session timeout)
-  (:documentation "Read the seat connection; positive when it did work."))
+  (:documentation
+   "Read SESSION's seat connection for up to TIMEOUT milliseconds; positive when
+it did work, 0 when there was nothing to do."))
 
 (defgeneric %switch-session (session vt)
-  (:documentation "Ask for a switch to VT."))
+  (:documentation "Ask the provider for a switch to VT."))
 
 (defgeneric %seat-fd (session)
-  (:documentation "The pollable fd of the seat connection."))
+  (:documentation
+   "The pollable fd of SESSION's seat connection, for a reactor to watch."))
 
 ;;; ---------------------------------------------------------------------------
 ;;; The real methods
 ;;; ---------------------------------------------------------------------------
+;;
+;; The default methods are the thin translation layer between the generics and the
+;; C functions: check the return code, and turn a failure into SESSION-ERROR with
+;; libseat's errno.  Anything a test wants to replace lives above this layer.
 
 (defmethod %open-seat ((session session))
   (let ((seat (%open-seat-raw (listener) (%userdata session))))
     (when (cffi:null-pointer-p seat)
-      ;; ENODEV/ENOENT here is "no seat provider answered" -- no seatd socket and
-      ;; no logind -- which is the skip case the gate and a compositor have to
-      ;; tell apart from a permission problem.
+      ;; ENODEV or ENOENT here means no seat provider answered -- no seatd socket
+      ;; and no logind -- which a gate and a compositor have to tell apart from a
+      ;; permission problem.
       (error 'session-error :operation "open-seat" :errno (ffi:errno)))
     seat))
 
@@ -537,10 +596,10 @@ that arrives twice is a caller being tidy rather than a caller being wrong."
     result))
 
 (defmethod %switch-session ((session session) vt)
-  ;; The pointer is checked because libseat does not: libseat_switch_session asserts
-  ;; `seat && seat->impl' and an assertion failure in C aborts the whole image, which
-  ;; a compositor asking for a VT too early must not be able to do (found by a test
-  ;; that fired a binding before any seat existed).
+  ;; The pointer is checked because libseat does not: libseat_switch_session
+  ;; asserts `seat && seat->impl', and an assertion failure in C aborts the whole
+  ;; image, which a compositor asking for a VT too early must not be able to do.
+  ;; A test that fired a binding before any seat existed found exactly that.
   (let ((seat (session-seat-pointer session)))
     (when (or (null seat) (cffi:null-pointer-p seat))
       (error 'session-error :operation "switch-session" :errno nil
@@ -557,10 +616,11 @@ that arrives twice is a caller being tidy rather than a caller being wrong."
     fd))
 
 (defun session-seat-name (session)
-  "The seat's name as libseat reports it, or SESSION-NAME when it cannot be read.
+  "The name libseat reports for SESSION's seat, or SESSION-NAME when unknown.
 
-libseat_seat_name returns memory owned by the seat and valid only while it is
-open, so it is copied here rather than kept."
+SESSION-NAME is the answer for a closed session and for a seat that reports no
+name.  libseat_seat_name returns memory owned by the seat and valid only while it
+is open, so the string is copied here rather than kept."
   (let ((seat (session-seat-pointer session)))
     (if (or (session-closed-p session) (cffi:null-pointer-p seat))
         (session-name session)

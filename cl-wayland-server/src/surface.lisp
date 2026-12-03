@@ -1,24 +1,29 @@
 ;;;; SPDX-FileCopyrightText: 2026 Edgar Denny
 ;;;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;;;
-;;;; wl_compositor and wl_surface: the pending/current state machine, as far as a
-;;;; shm client needs it (docs/architecture.md §3, docs/memory-and-rendering.md §3).
+;;;; wl_compositor and wl_surface: the pending/current state machine that a shm
+;;;; client needs (docs/architecture.md §3, docs/memory-and-rendering.md §3).
 ;;;;
-;;;; wl_surface is a double buffer.  A client attaches, damages and asks for frame
-;;;; callbacks; nothing becomes visible until commit, and commit is where the
-;;;; previous contents stop being the compositor's to use:
+;;;; wl_surface is a double buffer.  A client attaches a buffer, damages it, sets
+;;;; regions and asks for frame callbacks; nothing becomes visible until commit,
+;;;; and commit is where the previous contents stop being the compositor's to use:
 ;;;;
-;;;;   attach(buf) ... commit   -> current-buffer := buf, previous one released
+;;;;   attach(buf) ... commit   -> current-buffer := buf, the old one released
 ;;;;   damage(x,y,w,h)          -> accumulated, handed to the compositor on commit
 ;;;;   frame(callback)          -> fires after the frame containing this commit is
 ;;;;                               presented, never at commit time
 ;;;;
-;;;; Policy is not here.  What a compositor *does* when a surface commits is a
-;;;; generic function with a do-nothing default, so `wayland.server` works without
-;;;; a renderer and `cf.backend.headless` only has to specialise it.
+;;;; A callback committed together with a buffer must not fire before that buffer
+;;;; is on screen, which is why committed callbacks wait for SURFACE-PRESENTED.
 ;;;;
-;;;; Regions (opaque, input) are stored and ignored: this server has no input and
-;;;; an opaque-by-construction target, so honouring them would change nothing.
+;;;; Policy is not here.  What a compositor does about a commit is a generic
+;;;; function with a do-nothing default, so `wayland.server` works without a
+;;;; renderer and a compositor specialises only the hooks it needs.
+;;;;
+;;;; Regions (opaque, input) are snapshotted when the client sets them and made
+;;;; current at commit.  Interpreting them is drawing policy, so this file only
+;;;; stores them; a compositor reads SURFACE-OPAQUE-REGION and SURFACE-INPUT-REGION
+;;;; itself.
 
 (in-package #:wayland.server)
 
@@ -28,40 +33,60 @@
 
 (defgeneric surface-committed (surface damage)
   (:documentation
-   "SURFACE's pending state became current.  DAMAGE is a list of (x y width
-height) rectangles in surface-local coordinates, possibly empty.
+   "Called when SURFACE's pending state has become current.
 
-The default does nothing: a transport-only server has no output to damage.  A
-compositor specialises this to mark its output dirty and schedule a frame.")
+DAMAGE is the list of (X Y WIDTH HEIGHT) rectangles the client reported, in
+surface-local coordinates; it may be empty.  The list is a snapshot: the surface
+has already cleared its pending damage, so a compositor that needs the rectangles
+later keeps its own copy.
+
+It is called after the shell role's SURFACE-SHELL-COMMITTED hook, so any configure
+the commit implies is already queued.  The default does nothing and returns NIL: a
+transport-only server has no output to damage.  A compositor specialises this to
+mark its output dirty and schedule a frame.")
   (:method ((surface surface) damage)
     (declare (ignore surface damage))
     nil))
 
 (defgeneric surface-damage-since-frame (surface)
   (:documentation
-   "The damage SURFACE has reported since a frame last painted it, in
-surface-local coordinates: a list of (x y width height), or NIL.
+   "The damage SURFACE has reported since a frame last painted it.
 
-The protocol layer merely carries it.  A compositor accumulates here -- every
-commit's damage adds to it -- and clears it once a frame has painted those pixels,
-which is what makes a partial repaint possible without asking the client again
-(D48).  The default is NIL: a transport-only server has no frames.")
+Returns a list of (X Y WIDTH HEIGHT) rectangles in surface-local coordinates, or
+NIL when no pixels are owed.  It is the content half of a frame's damage: the
+geometry half is the difference between two draw lists, which only the compositor
+can compute.
+
+The protocol layer merely carries the value.  A compositor accumulates here --
+every commit's damage adds to it -- and clears it once a frame has painted those
+pixels, which is what makes a partial repaint possible without asking the client
+again.  The default returns NIL: a transport-only server has no frames.")
   (:method ((surface surface))
     (declare (ignore surface))
     nil))
 
 (defgeneric (setf surface-damage-since-frame) (damage surface)
   (:documentation
-   "Record DAMAGE as what a frame still owes SURFACE; NIL once it has been paid.")
+   "Record DAMAGE as the damage a frame still owes SURFACE.
+
+DAMAGE is a list of (X Y WIDTH HEIGHT) rectangles in surface-local coordinates, or
+NIL once those pixels have been painted.  The default ignores both arguments and
+returns NIL; a compositor specialises this to store the value where
+SURFACE-DAMAGE-SINCE-FRAME can read it back.")
   (:method (damage (surface surface))
     (declare (ignore damage surface))
     nil))
 
 (defgeneric surface-presented (surface)
   (:documentation
-   "The frame containing SURFACE's current contents has been presented, so its
-committed frame callbacks can fire.  The default fires them immediately with the
-current time, which is right for a compositor that renders synchronously.")
+   "Called when the frame containing SURFACE's current contents has been presented.
+
+The surface's committed frame callbacks may fire from now on.  The default fires
+them immediately with the current time, which is right for a compositor that
+renders synchronously: the pixels the client waits for are already on screen.  A
+compositor that renders asynchronously specialises this to fire them from its
+frame path, after the frame is actually presented.  The default returns the number
+of callbacks that fired.")
   (:method ((surface surface))
     (fire-frame-callbacks surface (frame-timestamp))))
 
@@ -80,32 +105,50 @@ current time, which is right for a compositor that renders synchronously.")
 ;;   LOST          the surface died under the role, so the role must stop
 ;;                 pointing at it.
 ;;
-;; The defaults do nothing, so a bare wl_surface keeps working exactly as it did
-;; in phase 2a, and a role only pays for the hooks it defines.
+;; The defaults do nothing, so a bare wl_surface commits without role checks, and a
+;; role pays only for the hooks it defines.
 
 (defgeneric surface-shell-check-commit (shell-surface surface)
   (:documentation
-   "SURFACE is committing; SHELL-SURFACE may reject it with a protocol error.")
+   "Called before SURFACE's pending state becomes current.
+
+SHELL-SURFACE is the role object linked from the surface.  It may refuse the
+commit by signalling a protocol error, and the default accepts every commit.  The
+hook runs before anything becomes visible, so a refused commit leaves the
+surface's previous state intact.  Returns NIL.")
   (:method (shell-surface surface)
     (declare (ignore shell-surface surface))
     nil))
 
 (defgeneric surface-shell-committed (shell-surface surface damage)
   (:documentation
-   "SURFACE's pending state became current; SHELL-SURFACE sees the commit.")
+   "Called after SURFACE's pending state has become current.
+
+SHELL-SURFACE is the role object linked from the surface, and DAMAGE is the list
+of (X Y WIDTH HEIGHT) rectangles the commit carried, in surface-local
+coordinates.  The hook runs before SURFACE-COMMITTED, so a configure that this
+commit implies is queued before the render that might satisfy it.  The default
+returns NIL.")
   (:method (shell-surface surface damage)
     (declare (ignore shell-surface surface damage))
     nil))
 
 (defgeneric surface-shell-lost (shell-surface surface)
   (:documentation
-   "SURFACE is being destroyed while SHELL-SURFACE still describes it.")
+   "Called when SURFACE is destroyed while SHELL-SURFACE still describes it.
+
+SURFACE's link to the role has already been cleared, so the role must drop its own
+pointer to the surface: a later request that writes to the destroyed id would
+otherwise reach a dead resource.  The default returns NIL.")
   (:method (shell-surface surface)
     (declare (ignore shell-surface surface))
     nil))
 
 (defun frame-timestamp ()
-  "Milliseconds, wrapped at 32 bits: the unit wl_callback.done carries."
+  "The current time in milliseconds, wrapped to 32 bits.
+
+That is the unit and range wl_callback.done carries, so the value needs no
+conversion at the protocol boundary."
   (logand (round (* 1000 (monotonic-now))) #xFFFFFFFF))
 
 ;;; ---------------------------------------------------------------------------
@@ -113,10 +156,16 @@ current time, which is right for a compositor that renders synchronously.")
 ;;; ---------------------------------------------------------------------------
 
 (defun fire-frame-callbacks (surface &optional (timestamp (frame-timestamp)))
-  "Send wl_callback.done to every callback committed and not yet fired.
+  "Send wl_callback.done to every committed callback of SURFACE, then destroy it.
+
+SURFACE is the surface whose committed callbacks are waiting for presentation.
+TIMESTAMP is the time in milliseconds reported to the client, truncated to 32
+bits, and defaults to (FRAME-TIMESTAMP): one reading shared by every callback in
+the call, so callbacks of one frame report the same instant.
 
 Each callback is one-shot: the client chose its id, so destroying it sends
-wl_display.delete_id and the id becomes reusable."
+wl_display.delete_id and the id becomes reusable.  Returns the number of
+callbacks that were waiting."
   (let ((callbacks (prog1 (surface-committed-callbacks surface)
                      (setf (surface-committed-callbacks surface) nil))))
     (log-message :debug "surface ~D: firing ~D frame callback~:P"
@@ -131,22 +180,33 @@ wl_display.delete_id and the id becomes reusable."
 ;;; Buffer lifetime
 ;;; ---------------------------------------------------------------------------
 ;;
-;; A buffer's lifetime is the same question for every kind of wl_buffer: attached
-;; means the compositor owns it until it says otherwise, and the client may not write
-;; into it until it hears wl_buffer.release.  What "saying otherwise" costs is the
-;; buffer's business -- shared memory just flips a flag, a dma-buf may have to wait
-;; for a GPU -- so the surface code asks a generic and each kind answers (D72).
+;; A buffer's lifetime is the same question for every kind of wl_buffer: once
+;; attached, the compositor owns it until it says otherwise, and the client may not
+;; write into it until it hears wl_buffer.release.  What "saying otherwise" costs is
+;; the buffer's business -- shared memory just flips a flag, a dma-buf may have to
+;; wait for a GPU -- so the surface code asks a generic and each kind answers.
 
 (defgeneric claim-buffer (buffer)
   (:documentation
-   "BUFFER has been attached: from now until RELEASE-BUFFER the compositor owns it.")
+   "Take ownership of BUFFER when a surface attaches it.
+
+BUFFER is the wl_buffer an attach carried.  From this call until RELEASE-BUFFER the
+compositor owns the pixels and the client may not write into them; claiming at
+attach rather than at commit is what keeps a client from overwriting pixels the
+compositor is still drawing.  The default does nothing and returns NIL, so a
+buffer kind with nothing to record costs nothing.")
   (:method (buffer)
     (declare (ignore buffer))
     nil))
 
 (defgeneric release-buffer (buffer)
   (:documentation
-   "The compositor is done with BUFFER; the client may reuse it.  Never twice per attach.")
+   "Give BUFFER back, so the client may reuse its pixels.
+
+BUFFER is the wl_buffer that was attached, and the compositor is done with it once
+this returns.  Each attach is released at most once: a second release would tell
+the client it may write while the compositor is still reading.  The default does
+nothing and returns NIL; a buffer kind specialises this to send wl_buffer.release.")
   (:method (buffer)
     (declare (ignore buffer))
     nil))
@@ -158,17 +218,24 @@ wl_display.delete_id and the id becomes reusable."
   (release-shm-buffer buffer))
 
 (defun release-surface-buffer (surface)
-  "The compositor is done with SURFACE's current buffer; let the client reuse it."
+  "Release SURFACE's current buffer, so the client may reuse its pixels.
+
+Called once the compositor has drawn the surface, or has given up on drawing it.  A
+surface with no current buffer -- never attached, or already destroyed -- is a
+no-op, and then the return value is NIL; otherwise it is whatever RELEASE-BUFFER
+returned."
   (let ((buffer (surface-current-buffer surface)))
     (when buffer
       (release-buffer buffer))))
 
 (defmethod wl-surface.set-buffer-transform ((surface surface) transform)
-  "Accept the transform a v2 client may set, and keep it for the renderer.
+  "Accept the transform a version 2 client may set, and store it for the renderer.
 
-This layer only checks and stores: turning the buffer is drawing, which belongs to
-the compositor's renderer, and it reads the value back at frame time (D49).  Values
-outside the enum are a real error."
+TRANSFORM is a wl_output.transform value, 0 through 7, where 0 means upright.  This
+layer only checks and stores it: turning the buffer is drawing, which belongs to
+the compositor's renderer, and that code reads SURFACE-BUFFER-TRANSFORM back at
+frame time.  A value outside the enum is a protocol error, because nothing
+downstream could interpret it.  Returns SURFACE."
   (when (or (minusp transform) (> transform 7))
     (protocol-error (resource-client surface) (resource-id surface)
                     +wl-surface-error-invalid-transform+
@@ -181,12 +248,15 @@ outside the enum are a real error."
   surface)
 
 (defmethod wl-surface.set-buffer-scale ((surface surface) scale)
-  "Accept a positive buffer scale, and keep it for the renderer.
+  "Accept a positive buffer scale, and store it for the renderer.
 
-The surface's layout size is its buffer divided by this, so hit testing, configure
-sizes and grabs all follow a client that drew at a higher density; the renderer
-divides it out at draw time (D49).  A compositor that advertised scale 2 and ignored
-this would show a client's window at half the size it expected."
+SCALE is the number of buffer pixels per surface coordinate; zero or a negative
+value is a protocol error, since the layout size divides by it.  The surface's
+layout size is its buffer divided by SCALE, so hit testing, configure sizes and
+grabs all follow a client that drew at a higher density, and the renderer divides
+it out at draw time.  A compositor that advertised scale 2 and ignored this request
+would show the client's window at half the size the client expected.  Returns
+SURFACE."
   (unless (plusp scale)
     (protocol-error (resource-client surface) (resource-id surface)
                     +wl-surface-error-invalid-scale+
@@ -198,12 +268,14 @@ this would show a client's window at half the size it expected."
   surface)
 
 (defun destroy-surface (surface)
-  "Finish the surface's buffers and callbacks, then let the pool go.
+  "Finish SURFACE: tell its role, release its current buffer, destroy its callbacks.
 
 A callback that will never fire is destroyed rather than leaked: the client's id
 comes back, and the client's event loop stops waiting for it.  A shell role that
 describes this surface is told it has lost it, so that no later request can write
-to an id that no longer exists."
+to an id that no longer exists.  The role is dropped first, so the hooks cannot see
+half-cleared state.  Only the current buffer is released; a buffer attached but
+never committed is dropped without a release.  Returns NIL."
   (let ((shell (surface-shell-surface surface)))
     (when shell
       (setf (surface-shell-surface surface) nil)
@@ -236,19 +308,18 @@ to an id that no longer exists."
                  (class-name (class-of surface)))
     surface))
 
-;; wl_compositor.create_region has no method on purpose.  Regions matter for input
-;; and for opaque optimisation, neither of which exists yet, and a *missing*
-;; method is exactly how the dispatch layer reports `implementation' on the right
-;; object.  Defining one that errors would move the error to wl_display and call
-;; it an internal failure, which is a different and less honest thing to say.
+;; wl_compositor.create_region is implemented in REGION.LISP.  This file only ever
+;; stores a snapshot of a region, taken when the client names it in a request,
+;; because the client may destroy the wl_region immediately afterwards.
 
 ;;; ---------------------------------------------------------------------------
 ;;; wl_surface
 ;;; ---------------------------------------------------------------------------
 
 (defmethod wl-surface.attach ((surface surface) buffer x y)
-  ;; Attaching transfers the pixels to us until we present (and release) them;
-  ;; an attach of NIL is an unmap and claims nothing.
+  ;; Attaching transfers the pixels to the compositor until they are presented
+  ;; and released; an attach of NIL is an unmap and claims nothing, so the
+  ;; current buffer stays in place until the commit.
   (when buffer
     (claim-buffer buffer))
   (setf (surface-pending-attach-p surface) t
@@ -258,13 +329,22 @@ to an id that no longer exists."
   surface)
 
 (defmethod wl-surface.damage ((surface surface) x y width height)
-  "Accumulate a damage rectangle.  Nothing is clipped here: the renderer clips."
+  "Add one damage rectangle to SURFACE's pending damage.
+
+X, Y, WIDTH and HEIGHT are surface-local coordinates, with NIL read as zero.  The
+rectangle accumulates until a commit hands the whole list to the compositor.
+Nothing is clipped here: only the renderer knows the buffer's bounds.  Returns
+SURFACE."
   (push (list (or x 0) (or y 0) (or width 0) (or height 0))
         (surface-pending-damage surface))
   surface)
 
 (defmethod wl-surface.frame ((surface surface))
-  "Create the wl_callback the client asked for; it fires after presentation."
+  "Create the wl_callback the client asked for and queue it for this commit.
+
+The callback stays pending until the commit moves it to the committed set, and it
+fires only when the frame containing that commit is presented.  Returns the new
+callback resource."
   (let ((callback (allocate-resource (resource-client surface)
                                      (resolve-interface "wl_callback")
                                      :version 1
@@ -275,37 +355,44 @@ to an id that no longer exists."
     callback))
 
 (defmethod wl-surface.set-opaque-region ((surface surface) region)
-  "Pending until commit, and *copied now*.
+  "Store the opaque region as pending, snapping it at request time.
 
-The rectangles are taken at request time, not at commit time, because the client
-is free to destroy the wl_region as soon as this request has been sent -- which
-is exactly what weston's own clients do.  Snapshotting later would read a region
-whose rectangles are already gone (found by weston-eventdemo, which sets an
-input region covering its window and destroys it immediately)."
+REGION is the wl_region the request named, or NIL to clear the region.  The
+rectangles are taken now, not at commit time, because the client is free to
+destroy the wl_region as soon as this request has been sent -- which is exactly
+what weston's own clients do.  Snapshotting later would read a region whose
+rectangles are already gone (found by weston-eventdemo, which sets an input region
+covering its window and destroys it immediately).  Returns SURFACE."
   (setf (surface-pending-opaque-region surface)
         (and region (region-rectangles region))
         (surface-pending-opaque-region-p surface) t)
   surface)
 
 (defmethod wl-surface.set-input-region ((surface surface) region)
-  "Pending until commit, and copied now: NIL, :EMPTY, or the rectangles.
+  "Store the input region as pending, snapshotted at request time.
 
-Three states, and they are not two: NIL is \"no region was set\" (the whole
-surface takes input), :EMPTY is an empty wl_region (none of it does, which is how
-a client makes a window click-through), and a list is exactly those rectangles
-(D31)."
+REGION is the wl_region the request named, or NIL to clear the region, and the
+rectangles are taken now for the same reason the opaque region's are: the client
+may destroy the wl_region right after sending this request.
+
+The stored value has three states, and they are not two: NIL is \"no region was
+set\", so the whole surface takes input; :EMPTY is an empty wl_region, so none of
+it does, which is how a client makes a window click-through; and a list is exactly
+those rectangles.  Returns SURFACE."
   (setf (surface-pending-input-region surface)
         (if region (or (region-rectangles region) :empty) nil)
         (surface-pending-input-region-p surface) t)
   surface)
 
 (defmethod wl-surface.commit ((surface surface))
-  "Make the pending state current; release what it replaced; hand damage on.
+  "Make the pending state current, release what it replaced, and hand damage on.
 
-The order matters: the new buffer becomes current first, so the release of the
-old one cannot be mistaken for the new one's; then the frame callbacks move to
-the committed set, because a callback committed *with* a buffer must not fire
-before that buffer was presented."
+The order matters.  The new buffer becomes current first, so the release of the old
+one cannot be mistaken for the release of the new one.  Then the frame callbacks
+move to the committed set, because a callback committed *with* a buffer must not
+fire before that buffer was presented.  The damage goes to the shell role's hook
+and then to SURFACE-COMMITTED as a list of (X Y WIDTH HEIGHT) rectangles in
+surface-local coordinates.  Returns SURFACE."
   (let ((attached-p (surface-pending-attach-p surface))
         (damage (nreverse (surface-pending-damage surface)))
         (shell (surface-shell-surface surface)))

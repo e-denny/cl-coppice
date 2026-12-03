@@ -3,16 +3,25 @@
 ;;;;
 ;;;; zwp_linux_dmabuf_v1 on the client side: a descriptor, a plane, a wl_buffer.
 ;;;;
-;;;; The mirror of cf.dmabuf (D72).  There is no allocation here: the pixels belong to
-;;;; something else -- a libdrm dumb buffer, in the self-test client -- and all this
-;;;; does is describe one plane of it in four numbers and say where it is.  The
-;;;; descriptor travels as ancillary data, so the add request costs no octets beyond
-;;;; its arguments (D23).
+;;;; The client half of the compositor's side in cl-compositor-framework/src/dmabuf.lisp.
+;;;; Nothing here allocates pixels.  The memory belongs to someone else -- a GBM
+;;;; allocation, a libdrm dumb buffer -- and this file describes one plane of it in four
+;;;; numbers (descriptor, plane index, offset, stride) plus a 64-bit modifier, then asks
+;;;; the compositor to import that description as a wl_buffer.  The descriptor travels as
+;;;; ancillary data, so the add request spends no octets of message body on it.
 ;;;;
-;;;; `create' is the odd one out: the wl_buffer's id is the *server's*, arriving in the
+;;;; Three objects carry the protocol.  ZWP_LINUX_DMABUF_V1 is the factory: it advertises
+;;;; what the compositor can import -- through the deprecated format and modifier events
+;;;; below version 4, through a DMABUF-FEEDBACK object at 4 and later -- and it makes
+;;;; BUFFER-PARAMS objects.  A params object collects the planes of one wl_buffer and
+;;;; answers with created or failed.  A feedback object hands over the format table in a
+;;;; descriptor, the sampling device, and the preference tranches that name the device to
+;;;; allocate on and the order in which to prefer formats.
+;;;;
+;;;; CREATE is the odd one out: the wl_buffer's id is the *server's*, arriving in the
 ;;;; created event, so the proxy for it is registered by the event decoder rather than
-;;;; allocated here.  What this file gives the caller is the params object and a
-;;;; place to watch for created/failed.
+;;;; allocated here.  What CREATE gives the caller is the params object and a place to
+;;;; watch for created and failed.
 
 (in-package #:wayland.client)
 
@@ -23,20 +32,25 @@
 (defclass dmabuf (proxy)
   ((formats :initform nil :accessor dmabuf-formats))
   (:documentation
-   "zwp_linux_dmabuf_v1: the format list, and the params factory.
+   "zwp_linux_dmabuf_v1: the format list and the params factory.
 
-FORMATS is accumulated from the `.format' and `.modifier' events as they arrive: a
-( FOURCC . MODIFIERS ) alist, newest format first, so a client can look at it after a
-roundtrip and see exactly what the compositor said it can import."))
+FORMATS is accumulated from the `format' and `modifier' events as they arrive: an alist
+of (FOURCC . MODIFIERS) with the newest format first, and the modifiers within an entry
+newest first as well.  A roundtrip after binding fills it, so a client can then read
+every format and modifier the compositor said it can import.  A compositor at version 4
+or later says the same thing in a DMABUF-FEEDBACK object instead of those events, and
+FORMATS stays NIL."))
 
 (defclass buffer-params (proxy)
   ((created-buffer :initform nil :accessor buffer-params-created-buffer)
    (failed-p :initform nil :accessor buffer-params-failed-p))
   (:documentation
-   "zwp_linux_buffer_params_v1: planes collected for one wl_buffer, and its answer.
+   "zwp_linux_buffer_params_v1: the planes of one wl_buffer, and the answer.
 
-CREATED-BUFFER is the wl_buffer proxy the `.created' event registered (the id is the
-server's), or NIL until that event arrives; FAILED-P records a `.failed'."))
+A params object is used once: add a plane per plane of the format, send CREATE or
+CREATE-IMMED, then destroy it.  CREATED-BUFFER is the wl_buffer proxy the `created'
+event registered -- the id is the server's -- or NIL until that event arrives.  FAILED-P
+records a `failed' event, and a later `created' clears it again."))
 
 (register-proxy-class "zwp_linux_dmabuf_v1" 'dmabuf)
 (register-proxy-class "zwp_linux_buffer_params_v1" 'buffer-params)
@@ -45,13 +59,23 @@ server's), or NIL until that event arrives; FAILED-P records a `.failed'."))
 ;;; The format list, as events
 ;;; ---------------------------------------------------------------------------
 (defmethod zwp-linux-dmabuf-v1.format ((dmabuf dmabuf) format)
-  "Record a format the compositor can import; its modifiers follow."
+  "Record that the compositor can import FORMAT, a DRM_FORMAT code.
+
+The event only names the format; the modifiers that go with it follow in `modifier'
+events.  The entry is created here, empty, so a format the compositor lists with no
+modifier at all still reaches the caller.  Returns DMABUF's updated DMABUF-FORMATS."
   (unless (assoc format (dmabuf-formats dmabuf))
     (push (cons format nil) (dmabuf-formats dmabuf)))
   (dmabuf-formats dmabuf))
 
 (defmethod zwp-linux-dmabuf-v1.modifier ((dmabuf dmabuf) format modifier-hi modifier-lo)
-  "Record one layout modifier for a format already advertised."
+  "Record one layout modifier for a format the compositor advertised.
+
+FORMAT is the DRM_FORMAT code, and MODIFIER-HI and MODIFIER-LO are the high and the low
+32 bits of the 64-bit modifier, in the order the wire sends them.  The halves are
+combined into one integer and put at the front of that format's list, so a MODIFIER
+event for a format that had no `format' event creates the entry instead of dropping the
+pair.  Returns DMABUF's updated DMABUF-FORMATS."
   (let ((entry (assoc format (dmabuf-formats dmabuf))))
     (unless entry
       (setf entry (cons format nil))
@@ -69,15 +93,16 @@ server's), or NIL until that event arrives; FAILED-P records a `.failed'."))
   t)
 
 ;;; ---------------------------------------------------------------------------
-;;; Feedback (v4+): the parameters a client allocates by
+;;; Feedback (version 4 and later): the parameters a client allocates by
 ;;; ---------------------------------------------------------------------------
 
-;; The factory's two deprecated events say what the compositor can import; a feedback
-;; object says what it *prefers*, in an order, and names the device each preference is
-;; for.  This side of it is deliberately the smallest thing that proves the answer is
-;; readable: map the table the server offers, resolve the indices it sends against that
-;; table, and keep the tranches in the order they arrived, because the order is the
-;; preference (the first one is what a client should try first).
+;; The factory's two deprecated events say what the compositor can import.  A feedback
+;; object says what it *prefers*: an ordered set of tranches, each naming the device its
+;; formats are meant for, plus a table of format and modifier pairs that the indices in
+;; the tranches refer to.  This side of it is deliberately the smallest thing that proves
+;; the answer is readable: map the table the server offers, resolve the indices it sends
+;; against that table, and keep the tranches in the order they arrived, because the order
+;; is the preference (the first one the server sends is what a client should try first).
 
 (defclass dmabuf-feedback (proxy)
   ((table :initform nil :accessor feedback-table)
@@ -90,36 +115,55 @@ server's), or NIL until that event arrives; FAILED-P records a `.failed'."))
   (:documentation
    "zwp_linux_dmabuf_feedback_v1: the table, the devices and the tranches.
 
-TABLE is the file's content as a list of (FOURCC . MODIFIER) pairs, in the table's own
-order; TRANCHES is a list of (:device DEV_T :flags FLAGS :formats PAIRS), newest first,
-so the *last* one pushed is the preferred one.  DONE-P is what a test (or a client) waits
-for: the protocol sends one `done' after the whole set, so nothing before it is a
-complete answer."))
+TABLE is the server's table file as a list of (FOURCC . MODIFIER) pairs in the table's own
+order, and TABLE-SIZE is that file's length in octets.  MAIN-DEVICE is the dev_t of the
+sampling device named by the `main_device' event, NIL until that event arrives and NIL
+throughout at version 6, where the event is no longer sent.
+
+TRANCHES holds one (:device DEV-T :flags FLAGS :formats PAIRS) plist per tranche, each
+pushed on the front when its `tranche_done' arrives.  The list therefore runs newest
+first, which means the most preferred tranche -- the first the server sent -- is last in
+it.  PENDING is the tranche being assembled and is NIL between tranches.
+
+DONE-P says whether the `done' of the current parameter set has arrived: the compositor
+sends one after everything else, so a client or a test that waits for it knows the set is
+complete rather than half re-sent.  DONE-COUNT counts the `done' events seen."))
 
 (register-proxy-class "zwp_linux_dmabuf_feedback_v1" 'dmabuf-feedback)
 
 (defun table-pairs (octets)
-  "The 16-octet records in OCTETS as (FOURCC . MODIFIER) pairs."
+  "The format and modifier pairs in OCTETS, the mapped table file.
+
+Each record is 16 octets: a 32-bit DRM_FORMAT code, four octets of padding, then the
+64-bit layout modifier.  Returns a list of (FOURCC . MODIFIER) pairs in the table's own
+order; duplicate pairs are kept, since the protocol allows a compositor to store them."
   (loop for offset from 0 below (length octets) by 16
         collect (cons (load-u32 octets offset)
                       (load-u64 octets (+ offset 8)))))
 
 (defun index-pairs (octets table)
-  "The 16-bit indices in OCTETS, resolved against TABLE.
+  "Resolve the 16-bit indices in OCTETS against TABLE, the format table.
 
-An index outside the table is the server's bug, not the client's: the pair is dropped
-rather than used to read past the list, and the rest of the tranche still arrives."
+Each index names one entry of the table.  Returns the (FOURCC . MODIFIER) pairs the
+indices name, in the order they are listed.  An index outside TABLE is the server's bug,
+not the client's: that pair is dropped rather than used to read past the list, and the
+rest of the tranche still arrives."
   (loop for offset from 0 below (length octets) by 2
         for index = (logior (aref octets offset) (ash (aref octets (+ offset 1)) 8))
         for pair = (nth index table)
         when pair collect pair))
 
 (defmethod zwp-linux-dmabuf-feedback-v1.format-table ((feedback dmabuf-feedback) fd size)
-  "Map the server's table, read it, and let the descriptor go.
+  "Read the compositor's format table from FD, a descriptor holding SIZE octets.
 
-Mapped read-only and private, as the XML asks; the descriptor is ours once the event has
-been decoded and nobody else will use it, so it is closed here -- including when the mapping
-itself fails."
+The file is mapped read-only and private, as the protocol requires, and copied into a
+fresh vector, so TABLE outlives the mapping.  The descriptor is the client's once the
+event has been decoded and nobody else will use it, so the mapping is dropped and FD is
+closed before this returns -- including when the mapping itself fails.  Signals IO-ERROR
+when the mapping fails.
+
+Returns the new value of TABLE: the pairs the file holds, in the file's order.
+TABLE-SIZE is set to SIZE, the length of the file in octets."
   (let ((mapping nil))
     (unwind-protect
          (progn
@@ -132,9 +176,22 @@ itself fails."
   (feedback-table feedback))
 
 (defmethod zwp-linux-dmabuf-feedback-v1.main-device ((feedback dmabuf-feedback) device)
-  "The sampling device: sizeof(dev_t) bytes of the native value."
+  "Record the sampling device the `main_device' event names, and return it.
+
+DEVICE is the event's array: sizeof(dev_t) octets of the native dev_t, read here as a
+64-bit number when at least 8 octets arrive.  A shorter array stores NIL in MAIN-DEVICE
+and returns NIL.
+
+Every buffer has to be readable by this device, or the create request fails, so it is the
+device to allocate on unless a tranche says otherwise.  Compositors at version 6 do not
+send the event at all and name a sampling device with a tranche flag instead."
   (setf (feedback-main-device feedback)
         (when (>= (length device) 8) (load-u64 device 0))))
+
+;; A tranche arrives as four events: tranche_target_device opens one, tranche_flags and
+;; tranche_formats fill it in, and tranche_done pushes it onto TRANCHES.  PENDING is what
+;; makes that a sequence; the flags and formats events of a tranche whose target device
+;; never arrived are dropped with it.
 
 (defmethod zwp-linux-dmabuf-feedback-v1.tranche-target-device ((feedback dmabuf-feedback)
                                                               device)
@@ -172,7 +229,11 @@ itself fails."
 ;;; ---------------------------------------------------------------------------
 
 (defmethod zwp-linux-dmabuf-v1.create-params ((dmabuf dmabuf))
-  "An empty params object: add planes, then create or create_immed."
+  "Make an empty params object and return it.
+
+The object holds the planes of one wl_buffer: send ADD once per plane, then CREATE or
+CREATE-IMMED, then destroy it.  DMABUF must not have been destroyed, or this signals
+DESTROYED-PROXY.  Returns the new BUFFER-PARAMS proxy."
   (check-live dmabuf)
   (let ((params (allocate-child dmabuf "zwp_linux_buffer_params_v1"
                                 :class 'buffer-params)))
@@ -181,12 +242,21 @@ itself fails."
     params))
 
 (defmethod zwp-linux-dmabuf-v1.destroy ((dmabuf dmabuf))
-  "Destroy the factory object; buffers made through it stay valid."
+  "Destroy the factory object.
+
+Buffers created through it stay valid: the request unbinds the global and nothing else.
+DMABUF must not have been destroyed, or this signals DESTROYED-PROXY.  Returns the
+request description, queued on the display's output for the next flush or roundtrip."
   (check-live dmabuf)
   (send-request dmabuf (interface-request (proxy-interface dmabuf) 0)))
 
 (defmethod zwp-linux-dmabuf-v1.get-default-feedback ((dmabuf dmabuf))
-  "Feedback not tied to a surface: the set a client should allocate by."
+  "Feedback not tied to a surface: the parameter set a client should allocate by.
+
+This is the request to use when the buffer a client is about to make is not meant for one
+particular surface.  DMABUF must not have been destroyed, or this signals
+DESTROYED-PROXY.  Returns the new DMABUF-FEEDBACK proxy; its parameters arrive as events,
+ending with `done'."
   (check-live dmabuf)
   (let ((feedback (allocate-child dmabuf "zwp_linux_dmabuf_feedback_v1"
                                   :class 'dmabuf-feedback)))
@@ -195,7 +265,13 @@ itself fails."
     feedback))
 
 (defmethod zwp-linux-dmabuf-v1.get-surface-feedback ((dmabuf dmabuf) surface)
-  "Feedback for SURFACE's buffers; this compositor answers the same set for every surface."
+  "Feedback for buffers attached to SURFACE.
+
+SURFACE is a wl_surface proxy; the feedback object stays useful until the surface is
+destroyed, after which it is inert.  A compositor with one plane behind every surface
+answers the same set for all of them.  DMABUF must not have been destroyed, or this
+signals DESTROYED-PROXY.  Returns the new DMABUF-FEEDBACK proxy; its parameters arrive as
+events, ending with `done'."
   (check-live dmabuf)
   (let ((feedback (allocate-child dmabuf "zwp_linux_dmabuf_feedback_v1"
                                   :class 'dmabuf-feedback)))
@@ -209,32 +285,51 @@ itself fails."
 
 (defmethod zwp-linux-buffer-params-v1.add ((params buffer-params)
                                            fd plane-idx offset stride modifier-hi modifier-lo)
-  "Describe one plane.  FD is the dma-buf descriptor; the compositor gets a copy.
+  "Describe one plane of the buffer PARAMS is building.
 
-MODIFIER-HI and MODIFIER-LO are the two halves of the 64-bit DRM modifier, in the
-order the wire asks for them.  This function does not take the descriptor: the socket
-does, once, with SCM_RIGHTS."
+FD is the dma-buf descriptor, PLANE-IDX the plane's index in the format (0 for a
+single-plane format; every index the format needs must be set exactly once, in any
+order, and a second ADD for one index is a protocol error), OFFSET the plane's start in
+octets from the beginning of the dma-buf, and STRIDE the distance in octets from the
+start of one row to the start of the next.  MODIFIER-HI and MODIFIER-LO are the high and
+the low 32 bits of the 64-bit DRM layout modifier, in the order the wire asks for them.
+
+FD costs no octets of message body: the socket passes the descriptor once, as ancillary
+data, and ADD leaves it open, so the descriptor stays the client's.  PARAMS must not have
+been destroyed, or this signals DESTROYED-PROXY.  Returns the request description, queued
+for the next flush."
   (check-live params)
   (send-request params (interface-request (proxy-interface params) 1)
                 fd plane-idx offset stride modifier-hi modifier-lo))
 
 (defmethod zwp-linux-buffer-params-v1.create ((params buffer-params)
                                               width height format flags)
-  "Ask for a wl_buffer; the answer is the `.created' or `.failed' event.
+  "Ask for a wl_buffer built from the planes PARAMS already holds.
 
-The id is the server's, so there is no proxy to return here.  Watch the params object:
-CREATED-BUFFER holds the wl_buffer the event registered, FAILED-P the refusal."
+WIDTH and HEIGHT are the base plane's size in pixels and must be positive, FORMAT is a
+DRM_FORMAT code, and FLAGS selects y_invert, interlaced and bottom_first.  The id is the
+server's, so there is no proxy to return here, and the request may be sent only once in
+the object's lifetime; after it the only legal request is DESTROY.  PARAMS must not have
+been destroyed, or this signals DESTROYED-PROXY.
+
+Returns the request description.  The answer arrives as the `created' event, which
+registers the wl_buffer under the server's id, or as `failed'; watch the params object,
+where CREATED-BUFFER holds the wl_buffer and FAILED-P the refusal."
   (check-live params)
   (send-request params (interface-request (proxy-interface params) 2)
                 width height format flags))
 
 (defmethod zwp-linux-buffer-params-v1.create-immed ((params buffer-params)
                                                      width height format flags)
-  "Ask for a wl_buffer now, on a client-chosen id; returns its proxy.
+  "Ask for a wl_buffer at once, under a client-chosen id, and return its proxy.
 
-A server may answer a refused import with a failed wl_buffer plus a `.failed' event
-instead of a fatal error, so the proxy is real either way -- it just cannot be drawn.
-Use CREATE when the buffer must not exist unless it can be drawn."
+The arguments have the same meaning and the same restrictions as CREATE.  On success the
+compositor sends no event and the buffer is ready to draw.  On a refused import it either
+raises a fatal protocol error or marks the wl_buffer as failed and sends `failed'; in the
+latter case the proxy exists but using it in a request has a compositor-defined result.
+Use CREATE when the buffer must not exist unless it can be drawn.  PARAMS must not have
+been destroyed, or this signals DESTROYED-PROXY.  Returns the new wl_buffer proxy, whose
+id this call allocated."
   (check-live params)
   (let ((buffer (allocate-child params "wl_buffer" :class 'buffer)))
     (send-request params (interface-request (proxy-interface params) 3)
@@ -242,6 +337,10 @@ Use CREATE when the buffer must not exist unless it can be drawn."
     buffer))
 
 (defmethod zwp-linux-buffer-params-v1.destroy ((params buffer-params))
-  "Destroy the params object after its one buffer has been created (or refused)."
+  "Destroy the params object after its one buffer has been created (or refused).
+
+Destroying it before CREATE cancels the buffer: the compositor drops the planes it was
+given.  PARAMS must not have been destroyed, or this signals DESTROYED-PROXY.  Returns
+the request description, queued on the display's output for the next flush or roundtrip."
   (check-live params)
   (send-request params (interface-request (proxy-interface params) 0)))

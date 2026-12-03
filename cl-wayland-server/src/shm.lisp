@@ -3,25 +3,26 @@
 ;;;;
 ;;;; wl_shm, wl_shm_pool and wl_buffer: client pixels in our address space.
 ;;;;
-;;;; This is the boundary where a client can otherwise read our memory or crash
-;;;; us, so every number is checked with 64-bit (in Lisp: unbounded) arithmetic
+;;;; The client passes a file descriptor and a size.  This file maps the file
+;;;; read-only and shared, because the client keeps writing into it, and treats
+;;;; a buffer as a subrange of that mapping rather than a copy, so the renderer
+;;;; reads the client's pixels in place.  The pool keeps the descriptor for a
+;;;; later resize and closes it when the pool object dies; the mapping outlives
+;;;; the pool object and goes away with its last buffer.
+;;;;
+;;;; This is the boundary where a client could otherwise read our memory or
+;;;; crash us, so every number is checked in unbounded (bignum) arithmetic
 ;;;; before a pointer is formed (docs/memory-and-rendering.md §3):
 ;;;;
 ;;;;   stride   >= width * 4 and a multiple of 4
-;;;;   offset   % 4 == 0
+;;;;   offset   a multiple of 4
 ;;;;   offset + stride * (height - 1) + width * 4  <=  pool size
 ;;;;   width, height > 0 and within a fixed maximum
 ;;;;   format   one we advertised
 ;;;;
-;;;; A failure is the interface's own error code in wl_display.error -- that is
-;;;; how libwayland reports it (wl_resource_post_error carries the interface code)
-;;;; -- and the client is disconnected.
-;;;;
-;;;; Ownership: the fd arrives with the request and is ours from then on.  The
-;;;; pool keeps it (a resize needs the file) and closes it when the pool dies;
-;;;; the mapping is read-only and shared, because the client keeps writing.
-;;;; A buffer is a subrange, never a copy: the renderer reads the client's pixels
-;;;; in place.
+;;;; A violation is reported as the interface's own error code in
+;;;; wl_display.error, which is how libwayland does it (wl_resource_post_error
+;;;; carries the interface code), and the client is disconnected.
 
 (in-package #:wayland.server)
 
@@ -30,23 +31,30 @@
 ;;; ---------------------------------------------------------------------------
 
 (defconstant +wl-shm-format-argb8888+ 0
-  "Premultiplied A:R:G:B, the default for toolkits.")
+  "ARGB8888: 32 bits per pixel with premultiplied alpha, the format toolkits
+default to.")
 
 (defconstant +wl-shm-format-xrgb8888+ 1
-  "Opaque x:R:G:B, what terminals and video players usually send.")
+  "XRGB8888: 32 bits per pixel with the alpha byte ignored, what terminals and
+video players usually send.")
 
 (defparameter *shm-formats*
   (list +wl-shm-format-argb8888+ +wl-shm-format-xrgb8888+)
-  "Advertised in this order on bind, mimicking libwayland (docs/memory-and-rendering.md §5).
+  "The format codes advertised on bind, in this order, as libwayland does
+(docs/memory-and-rendering.md §5).
 
-Phase 5 adds the bgr/rgb/565 family behind the renderer's capability list; until
-there is a renderer that wants them, advertising them would be a lie.")
+The list holds the two 32-bit formats the renderer consumes.  It grows only when
+a renderer can sample a new format: advertising one nothing can draw would be a
+lie to the client.")
 
 (defparameter *shm-max-pool-size* (* 512 1024 1024)
-  "Largest pool we will map.  A client asking for more is not rendering a screen.")
+  "Largest pool this server maps, in octets.  A client asking for more is not
+rendering a screen.")
 
 (defparameter *shm-max-dimension* 16384
-  "Largest buffer side, in pixels.  Four of these already exceed 4K.")
+  "Largest buffer side, in pixels.  16384 is well past the 3840-pixel width of a
+4K display, and it keeps a client from asking for dimensions no renderer could
+draw.")
 
 (defun shm-format-supported-p (format)
   (and (integerp format) (member format *shm-formats*) t))
@@ -56,7 +64,10 @@ there is a renderer that wants them, advertising them would be a lie.")
     ((0 1) 4)))
 
 (defun send-shm-formats (shm)
-  "The wl_shm.format events a client gets the moment it binds wl_shm."
+  "Send one wl_shm.format event per advertised format to SHM, in order.
+
+A client learns the legal format codes from these events, which go out as soon
+as the client binds wl_shm.  Returns SHM."
   (dolist (format *shm-formats*)
     (wl-shm.format shm format))
   shm)
@@ -66,10 +77,12 @@ there is a renderer that wants them, advertising them would be a lie.")
 ;;; ---------------------------------------------------------------------------
 
 (defun shm-buffer-pointer (buffer)
-  "The first pixel of BUFFER, inside its pool's mapping.
+  "Return the address of BUFFER's first pixel inside its pool's mapping.
 
-Only valid while the pool is alive; the pool destroys its buffers before it
-unmaps, so a buffer that exists has a mapping."
+The pointer is valid only while the pool is mapped.  A pool unmaps after its
+last buffer is destroyed, so a buffer that is still usable has a mapping; if the
+mapping is missing anyway, this signals INTERNAL-ERROR rather than returning a
+pointer into nothing."
   (let* ((pool (shm-buffer-pool buffer))
          (mapping (shm-pool-mapping pool)))
     (unless mapping
@@ -79,18 +92,23 @@ unmaps, so a buffer that exists has a mapping."
     (wayland.ffi:pointer+ mapping (shm-buffer-offset buffer))))
 
 (defun shm-buffer-byte-length (buffer)
-  "Octets BUFFER's pixels span, from its offset to its last row."
+  "Return the octets BUFFER's pixels span, from its offset to its last row.
+
+The count is STRIDE * (HEIGHT - 1) + WIDTH * 4, so it leaves out any padding
+after the final row."
   (let ((stride (shm-buffer-stride buffer))
         (width (shm-buffer-width buffer))
         (height (shm-buffer-height buffer)))
     (+ (* stride (1- height)) (* width 4))))
 
 (defun release-shm-buffer (buffer)
-  "Tell the client it may reuse BUFFER's pixels.  Never twice per attachment.
+  "Tell the client it may reuse BUFFER's pixels, at most once per attachment.
 
-RELEASED-P starts true: a buffer nobody attached is the client's.  ATTACH makes
-it the compositor's (CLAIM-SHM-BUFFER clears the flag), and this function is the
-one place that gives it back."
+RELEASED-P starts true, because a buffer nobody attached is the client's.
+Attaching a buffer to a surface claims it (CLAIM-SHM-BUFFER clears the flag),
+and this function is the one place that gives it back: it sets RELEASED-P,
+clears IN-USE-P and sends wl_buffer.release.  A destroyed buffer is skipped.
+Returns BUFFER."
   (unless (resource-destroyed-p buffer)
     (unless (shm-buffer-released-p buffer)
       (setf (shm-buffer-released-p buffer) t)
@@ -99,12 +117,14 @@ one place that gives it back."
   buffer)
 
 (defun claim-shm-buffer (buffer)
-  "BUFFER is being attached: from now until RELEASE-SHM-BUFFER it is ours.
+  "Mark BUFFER as attached: until RELEASE-SHM-BUFFER it is the compositor's.
 
-Without this the compositor never releases anything: the flag would still say
-that the client has a buffer we are drawing from, the release would be a no-op,
-and a double-buffered client would wait forever for a wl_buffer.release it can
-never receive (phase 3 found exactly that with weston-simple-shm)."
+The flag pair makes the release happen exactly once.  Without clearing
+RELEASED-P here the compositor would never release anything: the flag would
+still say the client owns a buffer the compositor is drawing from, the release
+would be a no-op, and a double-buffered client would wait forever for a
+wl_buffer.release it can never receive.  A destroyed buffer is left alone.
+Returns BUFFER."
   (unless (resource-destroyed-p buffer)
     (setf (shm-buffer-released-p buffer) nil
           (shm-buffer-in-use-p buffer) t))
@@ -115,7 +135,10 @@ never receive (phase 3 found exactly that with weston-simple-shm)."
 ;;; ---------------------------------------------------------------------------
 
 (defun release-shm-pool-mapping (pool)
-  "Unmap the pixels and close the file descriptor, once nothing needs them."
+  "Unmap POOL's pixels and close its file descriptor, once nothing needs them.
+
+Idempotent: the mapping slot is cleared and the descriptor set to -1, so a
+second call does nothing.  Returns POOL."
   (when (shm-pool-mapping pool)
     (wayland.ffi:unmap-file (shm-pool-mapping pool)
                             (shm-pool-mapping-length pool))
@@ -131,42 +154,44 @@ never receive (phase 3 found exactly that with weston-simple-shm)."
    "BUFFER's resource is gone: whatever a renderer made of its pixels is garbage now.
 
 A shared-memory buffer is created by this library, with a destroy function this
-library owns, so there is no other moment at which a compositor could be told.  A
-renderer that copied the pixels somewhere it trusts -- a GPU texture, in the renderer
-that has one -- would otherwise hold both the copy and the driver's page tables for a
-buffer that no longer exists.  The default does nothing, which is the truth for the
-reference renderer: it reads the mapping and keeps no copy.")
+library owns, so this is the only moment at which a compositor can be told.  A
+renderer that copied the pixels somewhere it trusts -- a GPU texture, in the
+renderer that keeps one -- would otherwise hold both the copy and the driver's
+page tables for a buffer that no longer exists.  The default does nothing, which
+is the truth for the reference renderer: it reads the mapping and keeps no
+copy.")
   (:method (buffer)
     (declare (ignore buffer))
     nil))
 
 (defun destroy-shm-buffer (buffer)
-  "Drop BUFFER's reference to the pool; unmap if it was the last one.
+  "Drop BUFFER's reference to its pool, unmapping the pool if it was the last.
 
-wl_shm_pool.destroy may happen immediately after create_buffer -- the protocol
-says a buffer keeps the pool alive -- so the mapping belongs to the *buffers* in
-practice, and the last one out turns off the lights."
-  ;; First, while the buffer is still whole: a renderer's cache of these pixels is
-  ;; released by a method on BUFFER-DESTROYED, which reads the buffer's size, format
-  ;; and cache list.  The mapping is still there (it outlives every buffer in its
-  ;; pool), so even a method that looked at the pixels would be looking at live ones.
+wl_shm_pool.destroy may arrive immediately after create_buffer, since the
+protocol says a buffer keeps its pool alive; in practice the mapping belongs to
+the buffers, and the last one out turns off the lights."
+  ;; First, while the buffer is still whole: a renderer's cache of these pixels
+  ;; is released by a method on BUFFER-DESTROYED, which reads the buffer's size,
+  ;; format and cache list.  The mapping outlives every buffer in its pool, so
+  ;; even a method that looked at the pixels would read live ones.
   (buffer-destroyed buffer)
   (let ((pool (shm-buffer-pool buffer)))
     (setf (shm-pool-buffers pool)
           (remove buffer (shm-pool-buffers pool)))
-    ;; The pool object is gone and this was its last buffer: nobody can see those
+    ;; The pool object is gone and this was its last buffer: nobody can see the
     ;; pixels again.
     (when (and (resource-destroyed-p pool)
                (null (shm-pool-buffers pool)))
       (release-shm-pool-mapping pool))))
 
 (defun destroy-shm-pool (pool)
-  "The pool object dies; its pixels live until its last buffer does.
+  "Release POOL's descriptor, and its mapping when it has no buffers left.
 
-The descriptor is closed here (the mapping does not need it), and the mapping
-stays while buffers reference it.  Closing the fd early is not just tidiness: a
-client that destroys its pool and keeps drawing has no business keeping a
-descriptor alive in our process."
+This runs as POOL's destroy function, after the id is unusable.  The descriptor
+goes here because the mapping does not need it, while the mapping stays until
+the last buffer that points into it is destroyed.  Closing it early is not just
+tidiness: a client that destroys its pool and keeps drawing has no business
+keeping a descriptor alive in our process."
   (when (>= (shm-pool-fd pool) 0)
     (close-fd (shm-pool-fd pool))
     (setf (shm-pool-fd pool) -1))
@@ -180,8 +205,14 @@ descriptor alive in our process."
 (defmethod wl-shm.create-pool ((shm shm) fd size)
   "Map the client's file read-only and hold it for the pool's life.
 
-The descriptor arrives with the message and is ours from here: every failure
-path closes it, because the kernel's duplicate is nobody else's to close."
+FD arrives as ancillary data on the request and is the server's from here on:
+every failure path closes it, because the kernel's duplicate is nobody else's to
+close.  SIZE is the number of octets of the file the pool will use and must be
+between 1 and *SHM-MAX-POOL-SIZE*.  Returns the new pool, whose mapping is
+shared and read-only.
+
+A SIZE out of range, or a file that cannot be mapped, disconnects the client
+with wl_shm.error.invalid_fd."
   (let* ((client (resource-client shm))
          (object-id (resource-id shm))
          (size-ok (and (integerp size) (<= 1 size *shm-max-pool-size*))))
@@ -208,10 +239,18 @@ path closes it, because the kernel's duplicate is nobody else's to close."
         pool))))
 
 (defmethod wl-shm-pool.create-buffer ((pool shm-pool) offset width height stride format)
-  "Validate the subrange, then create a wl_buffer that points into the pool.
+  "Validate the subrange, then create a wl_buffer that points into POOL.
 
-Every check here is a check a malicious client would otherwise turn into a read
-of our address space or a crash: they are all done before a pointer exists."
+OFFSET, WIDTH, HEIGHT, STRIDE and FORMAT describe the client's pixels inside the
+pool: OFFSET is a multiple of 4, WIDTH and HEIGHT are positive and at most
+*SHM-MAX-DIMENSION*, STRIDE is at least WIDTH times the format's bytes per pixel
+and a multiple of 4, and OFFSET plus the last row must end inside the pool.
+FORMAT must be one this server advertised on wl_shm.
+
+Returns the new buffer, which keeps POOL alive even after wl_shm_pool.destroy.
+Every check rejects the request with a wl_shm_pool error code and disconnects
+the client: each one would otherwise become a read of the server's address space
+or a crash, so they all run before a pointer exists."
   (let ((client (resource-client pool))
         (object-id (resource-id pool)))
     (flet ((reject (code control &rest arguments)
@@ -258,12 +297,17 @@ of our address space or a crash: they are all done before a pointer exists."
 (defmethod wl-shm-pool.resize ((pool shm-pool) size)
   "Grow the pool's mapping to SIZE octets.
 
-Three rules, all from the protocol: a pool can only grow, the new size must be
-mappable, and the client must have grown the *file* first.  The last one is worth
-checking because mmap happily succeeds past the end of a file and the mistake
-surfaces later as SIGBUS in the renderer; an lseek here turns that into a
-protocol error at the request that caused it.  The new mapping is established
-before the old one is dropped, so a failure leaves the pool exactly as it was."
+Three rules come from the protocol: a pool can only grow, the new size must be
+mappable, and the client must have grown the file first.  The file check matters
+because mmap succeeds past the end of a file and the mistake surfaces later as
+SIGBUS in the renderer; an lseek here turns that into a protocol error at the
+request that caused it.  The new mapping is in place before the old one is
+dropped, so a failure leaves the pool exactly as it was.  Buffers keep their
+offsets and are resolved against the new mapping by SHM-BUFFER-POINTER.
+
+SIZE must be between 1 and *SHM-MAX-POOL-SIZE* octets and larger than the
+current size; anything else rejects the request with wl_shm.error.invalid_fd and
+disconnects the client.  Returns POOL."
   (let ((client (resource-client pool)))
     (flet ((reject (control &rest arguments)
              (apply #'protocol-error client (resource-id pool)

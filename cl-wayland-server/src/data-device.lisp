@@ -1,51 +1,53 @@
 ;;;; SPDX-FileCopyrightText: 2026 Edgar Denny
 ;;;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;;;
-;;;; The data device: the clipboard, and drag-and-drop (D64).
+;;;; The data device: the clipboard (a selection) and drag-and-drop.
 ;;;;
-;;;; This module exists because a compositor without wl_data_device_manager is a
-;;;; compositor no GTK application can type into: GDK postpones its wl_seat bind
-;;;; until it has seen both wl_compositor and wl_data_device_manager
+;;;; A compositor that does not offer wl_data_device_manager is a compositor no
+;;;; GTK application can type into: GDK postpones its wl_seat bind until it has
+;;;; seen both wl_compositor and wl_data_device_manager
 ;;;; (gdk/wayland/gdkdisplay-wayland.c, gdk_registry_handle_global: the seat is
 ;;;; bound by a postponed closure whose required globals are those two), so a
-;;;; missing data device manager costs every GTK client its keyboard and pointer,
-;;;; not just its clipboard.  That is the defect this file answers.
+;;;; missing data device manager costs every GTK client its keyboard and
+;;;; pointer, not just its clipboard.
 ;;;;
-;;;; The shape is four objects and one state that is not an object:
+;;;; The shape is four objects and one piece of state that is not an object:
 ;;;;
 ;;;;   wl_data_device_manager  the global; stateless.
-;;;;   wl_data_source          what a client offers -- mime types, and the events
-;;;;                           that ask it to write one (send) or tell it the offer
-;;;;                           died (cancelled).
-;;;;   wl_data_offer           what another client sees.  The bridge: two clients
-;;;;                           must never name each other, so the offer holds the
-;;;;                           source and forwards receive as send.
-;;;;   wl_data_device          a client's handle on one seat: selection for copies,
-;;;;                           enter/motion/drop/leave for drags.
+;;;;   wl_data_source          what a client offers -- its mime types, and the
+;;;;                           events that ask it to write one (send) or tell it
+;;;;                           the offer died (cancelled).
+;;;;   wl_data_offer           what another client sees.  The bridge: two
+;;;;                           clients must never name each other, so the offer
+;;;;                           holds the source and forwards receive as send.
+;;;;   wl_data_device          a client's handle on one seat: selection for
+;;;;                           copies, enter/motion/drop/leave for drags.
 ;;;;
-;;;; The state is the seat's, for the same reason focus is: "what the user copied"
-;;;; is one answer per seat, and every client's device hears it change.
+;;;; The state lives on the seat, for the same reason the focus does: "what the
+;;;; user copied" has one answer per seat, and every client's device hears it
+;;;; change.
 ;;;;
-;;;; What a *compositor* supplies, and what is therefore a hook here:
+;;;; The compositor supplies two things, and both are hooks here:
 ;;;;
 ;;;;   * which surface is under the pointer during a drag (UPDATE-DATA-DRAG),
 ;;;;   * when the button comes up or the drag is abandoned (FINISH-DATA-DRAG,
 ;;;;     CANCEL-DATA-DRAG).
 ;;;;
-;;;; The icon surface is recorded and not drawn: a surface with no shell role is
-;;;; not composited (D40), and dragging draws the pointer, not a second surface.
-;;;; That is the one visible difference from wlroots, and it changes nothing about
-;;;; whether a drop is delivered.
+;;;; The icon surface is recorded and not drawn.  A surface with no shell role
+;;;; is not composited, and a drag draws the pointer rather than a second
+;;;; surface.  That is the one visible difference from wlroots, and it changes
+;;;; nothing about whether a drop is delivered.
 
 (in-package #:wayland.server)
 
 (defconstant +data-device-manager-version+ 3
-  "The newest wl_data_device_manager whose every request this implements.
+  "The newest wl_data_device_manager version whose every request is implemented.
 
-v3 is where drag-and-drop actions arrive (set_actions, source_actions, action,
-dnd_drop_performed, dnd_finished, finish); v4 adds one request, `release' on the
-manager, which creates nothing and frees nothing a v3 client cannot free by
-disconnecting.  A v3 advertisement is also what GDK binds (MIN (version, 3)).")
+Version 3 is where drag-and-drop actions arrive (set_actions, source_actions,
+action, dnd_drop_performed, dnd_finished, finish).  Version 4 adds one request,
+`release' on the manager, which creates nothing and frees nothing that a version
+3 client cannot free by disconnecting.  A version 3 advertisement is also what
+GDK binds, since it asks for MIN (version, 3).")
 
 ;;; ---------------------------------------------------------------------------
 ;;; The global
@@ -53,10 +55,12 @@ disconnecting.  A v3 advertisement is also what GDK binds (MIN (version, 3)).")
 
 (defun add-data-device-manager-global
     (display &key (version +data-device-manager-version+))
-  "Register wl_data_device_manager on DISPLAY at VERSION; returns the GLOBAL.
+  "Register wl_data_device_manager on DISPLAY at VERSION and return the GLOBAL.
 
-Every compositor needs this global before a GTK client can use its seat (see this
-file's header), so it is published by MAKE-HEADLESS-COMPOSITOR beside wl_seat."
+VERSION defaults to +DATA-DEVICE-MANAGER-VERSION+ and is the version the global
+advertises.  Every compositor needs this global before a GTK client can use its
+seat (see the file header), so MAKE-HEADLESS-COMPOSITOR publishes it beside
+wl_seat."
   (add-global display
               :interface "wl_data_device_manager"
               :version version
@@ -69,7 +73,9 @@ file's header), so it is published by MAKE-HEADLESS-COMPOSITOR beside wl_seat."
 
 (defmethod wl-data-device-manager.create-data-source
     ((manager data-device-manager))
-  "A wl_data_source this client will fill with mime types and then offer."
+  "Create the wl_data_source MANAGER's client will fill with mime types.
+
+The source carries MANAGER's version, starts empty and unused, and is returned."
   (allocate-resource (resource-client manager)
                      (resolve-interface "wl_data_source")
                      :version (resource-version manager)
@@ -78,10 +84,12 @@ file's header), so it is published by MAKE-HEADLESS-COMPOSITOR beside wl_seat."
 
 (defmethod wl-data-device-manager.get-data-device
     ((manager data-device-manager) seat)
-  "A wl_data_device for SEAT, which must be a wl_seat this client bound.
+  "Return a new wl_data_device for SEAT, a wl_seat this client bound.
 
-A device created after a selection exists is told about it at once: the protocol
-says the selection is state the client missed, not an event it will be sent."
+SEAT has to be a wl_seat object from the same connection, or the request is
+`invalid_object'.  A device created after a selection exists is told about it
+at once: the protocol treats the selection as state the client missed, not as
+an event it will be sent."
   (let ((client (resource-client manager)))
     (unless (typep seat 'seat-resource)
       (protocol-error client (resource-id manager) +error-invalid-object+
@@ -105,12 +113,14 @@ says the selection is state the client missed, not an event it will be sent."
       device)))
 
 (defun check-data-source (client object-id source what)
-  "SOURCE must be a wl_data_source this client made, or NIL when allowed.
+  "Return SOURCE after checking that it is a wl_data_source CLIENT made.
 
-The dispatcher resolves an object argument to *a* resource but does not check its
-interface (dispatch.lisp), so a client that names its wl_shm where a source is
-expected would otherwise reach a method specialised on a class it is not -- an
-internal error escaping into the loop instead of a protocol error."
+SOURCE may be NIL, and NIL is returned unchanged.  OBJECT-ID is the id a
+protocol error is reported against and WHAT names the request for the error
+message.  The dispatcher resolves an object argument to *a* resource without
+checking its interface (dispatch.lisp), so a client that named its wl_shm where
+a source is expected would otherwise reach a method specialised on a class it is
+not -- an internal error escaping into the loop instead of a protocol error."
   (cond
     ((null source) nil)
     ((not (typep source 'data-source))
@@ -127,7 +137,11 @@ internal error escaping into the loop instead of a protocol error."
 ;;; ---------------------------------------------------------------------------
 
 (defmethod wl-data-source.offer ((source data-source) mime-type)
-  "Add MIME-TYPE to what SOURCE offers.  Newest first, as the protocol orders it."
+  "Add MIME-TYPE to what SOURCE offers and return MIME-TYPE.
+
+The list is newest-first, which is the order the protocol gives it.  A source
+may only be filled before it is used: an offer after it became a selection or a
+drag is `invalid_source'."
   (when (and (data-source-used-p source) (data-source-purpose source))
     (protocol-error (resource-client source) (resource-id source)
                     +wl-data-source-error-invalid-source+
@@ -137,10 +151,11 @@ internal error escaping into the loop instead of a protocol error."
   mime-type)
 
 (defmethod wl-data-source.set-actions ((source data-source) actions)
-  "Record the drag-and-drop actions SOURCE accepts (v3).
+  "Record the drag-and-drop actions SOURCE accepts (version 3); return ACTIONS.
 
-An unknown bit is `invalid_action_mask', because a compositor that guessed would
-be promising an action the source never agreed to."
+ACTIONS is a mask of copy, move and ask.  An unknown bit is
+`invalid_action_mask', because a compositor that guessed would be promising an
+action the source never agreed to."
   (let ((known (logior +wl-data-device-manager-dnd-action-copy+
                        +wl-data-device-manager-dnd-action-move+
                        +wl-data-device-manager-dnd-action-ask+)))
@@ -158,9 +173,9 @@ be promising an action the source never agreed to."
 (defun destroy-data-source (source)
   "Undo exactly what SOURCE was used for: a selection, or a drag.
 
-A source cannot be both, because it is used once (D64).  Clearing a selection is
-told to every device that had it -- `selection' with a null id is the protocol's
-way of saying the clipboard is empty."
+A source is used once, so it cannot be both.  Clearing a selection is reported
+to every device that had it: `selection' with a null id is the protocol's way of
+saying the clipboard is empty."
   (let ((seat (data-source-seat source)))
     (when seat
       (ecase (data-source-purpose source)
@@ -183,12 +198,14 @@ way of saying the clipboard is empty."
 (defmethod wl-data-device.set-selection ((device data-device) source serial)
   "Make SOURCE this seat's selection, or clear it when SOURCE is null.
 
-A serial that this display did not issue is ignored rather than fatal: the
-protocol defines no error for it, GTK sends the serial of the key or button event
-that asked for the copy, and killing a client because a number expired is a worse
-answer than a clipboard that did not change (D33 validates serials where the
-protocol makes them meaningful -- grabs, popups -- and this is not one of those).
-A selection set during a drag is ignored: the drag owns the clipboard until it
+SERIAL is the serial of the input event that asked for the change.  A serial
+this display did not issue is ignored rather than fatal: the protocol defines
+no error for it, GTK sends the serial of the key or button event that asked for
+the copy, and killing a client because a number expired is a worse answer than a
+clipboard that did not change.  Serials are validated where the protocol makes
+them meaningful, such as grabs and popups, and this is not one of those.
+
+A set_selection during a drag is ignored: the drag owns the clipboard until it
 ends."
   (let ((seat (data-device-seat device)))
     (check-data-source (resource-client device) (resource-id device) source
@@ -218,11 +235,11 @@ ends."
        (set-seat-selection seat source)))))
 
 (defun set-seat-selection (seat source)
-  "Make SOURCE the seat's selection and tell every device that has not got it.
+  "Make SOURCE the seat's selection and tell every device that does not have it.
 
-The device whose client owns SOURCE is not told: a client already knows what it
-put on the clipboard, and GTK reads a `selection' naming its own source as `the
-selection went away'."
+Returns SOURCE.  The device whose client owns SOURCE is not told: a client
+already knows what it put on the clipboard, and GTK reads a `selection' naming
+its own source as `the selection went away'."
   (setf (seat-selection seat) source)
   (dolist (device (seat-data-devices seat))
     (send-selection-to device source))
@@ -231,8 +248,9 @@ selection went away'."
 (defun send-selection-to (device source)
   "Tell DEVICE what the selection is now: an offer, then `selection'.
 
-SOURCE nil means the clipboard is empty, which is one event with a null id and no
-offer at all."
+SOURCE nil means the clipboard is empty, which is one event with a null id and
+no offer at all.  A device whose client owns SOURCE is sent nothing.  The value
+is the new offer, when one was made."
   (cond
     ((null source)
      (wl-data-device.selection device nil))
@@ -251,11 +269,13 @@ offer at all."
 ;;; ---------------------------------------------------------------------------
 
 (defun make-data-offer (device source &key drag-p)
-  "A wl_data_offer for DEVICE over SOURCE: the object, before anyone hears of it.
+  "Create the wl_data_offer DEVICE sees over SOURCE, before any event names it.
 
-The id is from the *server's* range: the target never asked for this object, so it
-learns it from data_offer and must not recycle the id until delete_id (which the
-server's range makes impossible by construction)."
+DRAG-P marks an offer that belongs to a drag rather than a selection.  The
+source's mime types are copied into the offer in the order the client will hear
+them.  The id is from the *server's* range: the target never asked for this
+object, so it learns the id from data_offer and cannot recycle it until
+delete_id (which the server's range makes impossible by construction)."
   (let* ((client (resource-client device))
          (offer (make-resource client
                                (allocate-server-id (client-objects client))
@@ -276,7 +296,7 @@ server's range makes impossible by construction)."
 
 The order is the protocol's and it is not cosmetic: an event about an object the
 client has never been told about is an event on an id it cannot resolve, so
-data_offer comes first and every offer/source_actions after it."
+data_offer comes first and every offer/source_actions after it.  Returns OFFER."
   (wl-data-device.data-offer device offer)
   (dolist (mime-type (data-offer-mime-types offer))
     (wl-data-offer.offer offer mime-type))
@@ -285,11 +305,13 @@ data_offer comes first and every offer/source_actions after it."
   offer)
 
 (defmethod wl-data-offer.accept ((offer data-offer) serial mime-type)
-  "The target wants MIME-TYPE; tell the source, which is what `target' means.
+  "Record the target's wish for MIME-TYPE, tell the source, and return it.
 
-The serial is deliberately unused: the protocol asks for one so that a stale
-accept cannot be replayed, but neither GTK nor weston's clients ever pass a serial
-they did not just receive, and there is no error code to refuse it with."
+`target' on the source is what accepting means, and it is sent only when
+MIME-TYPE is one the source offers.  SERIAL is deliberately unused: the protocol
+asks for one so that a stale accept cannot be replayed, but neither GTK nor
+weston's clients ever pass a serial they did not just receive, and there is no
+error code to refuse it with."
   (declare (ignore serial))
   (when (member mime-type (data-offer-mime-types offer) :test #'string=)
     (setf (data-offer-accepted-p offer) t
@@ -300,13 +322,14 @@ they did not just receive, and there is no error code to refuse it with."
   mime-type)
 
 (defmethod wl-data-offer.receive ((offer data-offer) mime-type fd)
-  "Forward the descriptor to the source client as wl_data_source.send.
+  "Forward FD to the source client as wl_data_source.send, and return T.
 
 This is the one place a descriptor crosses between two clients' connections: the
 descriptor arrives on the target's connection, is queued on the source's output
 buffer, and is closed once SCM_RIGHTS has carried it (the same ownership rule
-wl_keyboard.keymap follows).  A source that is already gone gets the descriptor
-closed here instead, so a dead client cannot leak one per receive."
+wl_keyboard.keymap follows).  FD is closed here instead when the source is
+already gone or MIME-TYPE is not one it offers, so a dead client cannot leak one
+descriptor per receive."
   (let ((source (data-offer-source offer)))
     (if (and source (not (resource-destroyed-p source))
              (member mime-type (data-offer-mime-types offer) :test #'string=))
@@ -321,7 +344,8 @@ closed here instead, so a dead client cannot leak one per receive."
 (defmethod wl-data-offer.finish ((offer data-offer))
   "The target is done reading a dropped drag: finish the source's side.
 
-`finish' on a selection's offer is `invalid_finish': only a drag ends this way."
+`finish' on a selection's offer is `invalid_finish': only a drag ends this way.
+Returns T."
   (unless (data-offer-drag-p offer)
     (protocol-error (resource-client offer) (resource-id offer)
                     +wl-data-offer-error-invalid-finish+
@@ -331,11 +355,13 @@ closed here instead, so a dead client cannot leak one per receive."
   t)
 
 (defmethod wl-data-offer.set-actions ((offer data-offer) actions preferred-action)
-  "Record which action the target would accept, and check the mask.
+  "Record which actions the target would accept, and return T.
 
-The negotiated action is reported at the drop (wl_data_offer.action): copy unless
-the target asked for move and the source allows it, because a wrong `move' tells a
-file manager to delete the original."
+ACTIONS is a mask of copy, move and ask, and PREFERRED-ACTION is the single
+action the target would pick; an unknown bit in either is a protocol error.  The
+negotiated action is reported at the drop (wl_data_offer.action): copy unless
+the target asked for move and the source allows it, because a wrong `move' tells
+a file manager to delete the original."
   (let ((known (logior +wl-data-device-manager-dnd-action-copy+
                        +wl-data-device-manager-dnd-action-move+
                        +wl-data-device-manager-dnd-action-ask+)))
@@ -358,9 +384,9 @@ file manager to delete the original."
 (defun destroy-data-offer (offer)
   "Drop OFFER, and finish the source's side if this was a drag's offer.
 
-A target that reads nothing destroys the offer without calling finish; the source
-must still hear `dnd_finished', or a move would leave it waiting for a licence to
-delete that never comes."
+A target that reads nothing destroys the offer without calling finish; the
+source must still hear `dnd_finished', or a move would leave the source waiting
+for a licence to delete that never comes."
   (when (and (data-offer-drag-p offer)
              (not (data-offer-finished-p offer)))
     (setf (data-offer-finished-p offer) t)
@@ -378,36 +404,48 @@ delete that never comes."
 
 (defgeneric data-device-drag-started (seat drag)
   (:documentation
-   "A drag began on SEAT.  A compositor uses this to take the pointer: from here
-until FINISH-DATA-DRAG or CANCEL-DATA-DRAG, wl_pointer events belong to the drag
-and the icon follows the pointer.")
+   "Called when a drag begins on SEAT, with DRAG the new data-drag.
+
+A compositor uses this to take the pointer: from here until FINISH-DATA-DRAG or
+CANCEL-DATA-DRAG, wl_pointer events belong to the drag and the icon follows the
+pointer.  The default method does nothing.")
   (:method (seat drag)
     (declare (ignore seat drag))
     nil))
 
 (defgeneric data-device-drag-ended (seat drag)
   (:documentation
-   "The drag on SEAT ended, by a drop or a cancel.  The default does nothing.")
+   "Called when the drag on SEAT ends, by a drop or a cancel.
+
+DRAG is the drag that ended.  The default method does nothing.")
   (:method (seat drag)
     (declare (ignore seat drag))
     nil))
 
 (defun data-drag-active-p (seat)
-  "Is a drag in flight on SEAT?"
+  "Return true when a drag is in flight on SEAT, NIL otherwise."
   (and (seat-drag seat) t))
 
 (defun data-device-for-client (seat client)
-  "The client's wl_data_device on SEAT, or NIL when it never asked for one."
+  "Return the wl_data_device CLIENT holds on SEAT.
+
+A client that never called get_data_device holds none, and NIL is the answer
+then."
   (find client (seat-data-devices seat) :key #'resource-client))
 
 (defmethod wl-data-device.start-drag ((device data-device) source origin icon serial)
-  "Begin a drag from DEVICE, offering SOURCE's mime types to whatever it crosses.
+  "Begin a drag from DEVICE; SOURCE's mime types go to whatever it crosses.
 
-A serial this display did not issue cancels the drag before it starts: the source
-is told `cancelled' and nothing else happens.  A source already used for something
-is `used_source' -- the protocol's own error, because a source that was a
-selection and then a drag would tell the client two different stories about one
-object."
+SOURCE is the data source being dragged, or NIL for a drag that carries none;
+ORIGIN is the surface the drag started from, ICON the icon surface (recorded,
+not drawn) and SERIAL the serial of the input event that began the drag.
+Returns the new data-drag.
+
+A serial this display did not issue cancels the drag before it starts: the
+source is told `cancelled' and nothing else happens.  A source already used for
+something is `used_source' -- the protocol's own error, because a source that
+was a selection and then a drag would tell the client two different stories
+about one object."
   (let ((seat (data-device-seat device)))
     (check-data-source (resource-client device) (resource-id device) source
                        "wl_data_device.start_drag")
@@ -425,7 +463,10 @@ object."
        (begin-data-drag device source origin icon serial)))))
 
 (defun begin-data-drag (device source origin icon serial)
-  "Create the drag, replacing any drag already in flight on the seat."
+  "Create and return the drag, replacing any drag already in flight on the seat.
+
+Any drag already in flight is cancelled first, so the seat carries one drag at a
+time."
   (let ((seat (data-device-seat device)))
     (when (seat-drag seat)
       (cancel-data-drag seat))
@@ -446,10 +487,14 @@ object."
 (defun update-data-drag (seat surface x y &key (time (seat-time)))
   "The pointer is over SURFACE at (X, Y) during a drag.
 
-Called by the compositor's pointer path instead of set-pointer-focus: while a drag
-is in flight no client hears wl_pointer, and the surface under the pointer hears
-wl_data_device instead.  SURFACE NIL is the bare output: the drag has no target
-there and the last one hears `leave'."
+Called by the compositor's pointer path instead of set-pointer-focus: while a
+drag is in flight no client hears wl_pointer, and the surface under the pointer
+hears wl_data_device instead.  SURFACE NIL is the bare output: the drag has no
+target there, and the last one hears `leave'.  TIME defaults to (SEAT-TIME).
+
+Returns :ENTERED for a new target, :MOTION over the current one, :LEFT when the
+pointer left every surface, :NO-TARGET when the surface's client has no data
+device, and NIL when no drag is in flight."
   (let ((drag (seat-drag seat)))
     (when drag
       (setf (data-drag-x drag) x
@@ -470,7 +515,10 @@ there and the last one hears `leave'."
              :no-target))))))
 
 (defun enter-drag-target (drag surface x y)
-  "Offer the drag to SURFACE's client: an offer, then `enter'."
+  "Offer the drag to SURFACE's client: an offer, then `enter'.
+
+Returns true when the client holds a wl_data_device and was told, and NIL when
+it holds none, in which case the drag passes the surface by."
   (let* ((seat (data-drag-seat drag))
          (device (data-device-for-client seat (resource-client surface)))
          (source (data-drag-source drag))
@@ -490,7 +538,10 @@ there and the last one hears `leave'."
     t))
 
 (defun leave-drag-target (drag)
-  "The pointer left the drag's target: `leave', and the offer stays for the drop."
+  "The pointer left the drag's target: `leave', and the drag forgets the target.
+
+The wl_data_offer itself outlives this; only the drag's record of it goes.
+Returns NIL."
   (let ((device (data-drag-target-device drag)))
     (when device
       (wl-data-device.leave device)))
@@ -502,10 +553,11 @@ there and the last one hears `leave'."
 (defun finish-data-drag (seat)
   "The button came up: drop on the target, or cancel if there is none.
 
-Order is the protocol's: the target hears `drop' first (it may call accept/receive
-while handling it), the source hears `dnd_drop_performed' and then -- when the
-target finishes reading -- `action' and `dnd_finished'.  `drop' carries no time of
-its own; the motion before it did."
+Order is the protocol's: the target hears `drop' first (it may call
+accept/receive while handling it), the source hears `dnd_drop_performed' and
+then -- when the target finishes reading -- `action' and `dnd_finished'.  `drop'
+carries no time of its own; the motion before it did.  Returns :DROPPED or
+:CANCELLED, and NIL when no drag is in flight."
   (let* ((drag (seat-drag seat))
          (device (and drag (data-drag-target-device drag)))
          (offer (and drag (data-drag-offer drag)))
@@ -533,7 +585,9 @@ its own; the motion before it did."
         outcome))))
 
 (defun cancel-data-drag (seat)
-  "Abandon the drag: the source hears `cancelled', the target `leave'."
+  "Abandon the drag: the source hears `cancelled', the target `leave'.
+
+Returns NIL."
   (let ((drag (seat-drag seat)))
     (when drag
       (leave-drag-target drag)
@@ -547,8 +601,10 @@ its own; the motion before it did."
   "Forget the drag on SEAT and tell a compositor it ended.
 
 The offer outlives the drag by one round trip: the client destroys it after
-`finish', and destroying it here would make that request an invalid_object.  A
-source used for a drag is spent either way."
+`finish', and destroying it here would make that request an invalid_object.
+
+A source used for the drag is spent either way.  Returns the value of the
+DATA-DEVICE-DRAG-ENDED method."
   (let ((drag (seat-drag seat)))
     (when drag
       (let ((source (data-drag-source drag)))
@@ -559,7 +615,7 @@ source used for a drag is spent either way."
       (data-device-drag-ended seat drag))))
 
 (defun data-drag-for-offer (offer)
-  "The drag OFFER belongs to, if it is still in flight."
+  "Return the drag OFFER belongs to, or NIL when it is no longer in flight."
   (let ((device (data-offer-device offer)))
     (and device
          (let* ((seat (data-device-seat device))
@@ -569,8 +625,9 @@ source used for a drag is spent either way."
 (defun finish-drag-offer (offer)
   "Report the negotiated action to both sides, once.
 
-wl_data_offer.action goes to the target, wl_data_source.action to the source, and
-`dnd_finished' tells the source the drag is over and it may forget the data."
+wl_data_offer.action goes to the target, wl_data_source.action to the source,
+and `dnd_finished' tells the source the drag is over and it may forget the data.
+The two `action' events exist from version 3 on."
   (let ((source (data-offer-source offer))
         (action (negotiated-action offer)))
     (setf (data-offer-finished-p offer) t)
@@ -582,10 +639,13 @@ wl_data_offer.action goes to the target, wl_data_source.action to the source, an
         (wl-data-source.dnd-finished source)))))
 
 (defun negotiated-action (offer)
-  "What the drop did: the target's preference if the source allows it, else copy.
+  "Return the action the drop performed: copy, move or none.
 
-A client that never called set_actions is offered the copy and move the protocol
-describes as the default, so a v1 or v2 target still gets a sensible answer."
+The target's preferred action wins when the source allows it.  Otherwise the
+answer is copy, or move when copy is not allowed, and `none' when the two masks
+share no action at all.  A target that never called set_actions is treated as
+accepting the copy and move that the protocol describes as the default, so a
+version 1 or 2 target still gets a sensible answer."
   (let ((allowed (logand (or (data-offer-actions offer)
                              (logior +wl-data-device-manager-dnd-action-copy+
                                      +wl-data-device-manager-dnd-action-move+))
@@ -607,7 +667,7 @@ describes as the default, so a v1 or v2 target still gets a sensible answer."
   (destroy-resource device))
 
 (defun destroy-data-device (device)
-  "Forget DEVICE; a drag it started or was the target of is cancelled."
+  "Forget DEVICE, and cancel any drag it started or was the target of."
   (let ((seat (data-device-seat device)))
     (when seat
       (setf (seat-data-devices seat) (remove device (seat-data-devices seat)))
