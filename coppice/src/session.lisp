@@ -97,7 +97,8 @@ that crashed on an unanswerable switch request would lose the screen for good."
                    (seat-name "seat0")
                    (renderer nil)
                    (gl nil)
-                   (state-file :default))
+                   (state-file :default)
+                   (config-path :default))
   "Start coppice and return its SESSION.
 
 MODE is :HEADLESS (the default), :NESTED or :DRM.  WIDTH and HEIGHT are the output's
@@ -116,11 +117,15 @@ for the GPU renderer when there is one.
 
 STATE-FILE is where the current workspaces are remembered and defaults to
 DEFAULT-STATE-FILE; NIL starts a session that writes no state, which is what a test
-wants.
+wants.  CONFIG-PATH is the configuration file and defaults to DEFAULT-CONFIG-FILE; a
+missing default file means the built-in defaults, while a named file that does not
+exist or does not validate is an error before any session is created.  NIL starts a
+session with no configuration file at all.
 
 Signals an error, after tearing down anything it had already opened, when the parent
 is missing, the seat is refused, or the screen cannot be programmed."
-  (let ((state-path (if (eq state-file :default) (default-state-file) state-file)))
+  (let* ((state-path (if (eq state-file :default) (default-state-file) state-file))
+         (config (load-config-for-start config-path workspace-count)))
     (let ((session
            (ecase mode
       (:headless
@@ -212,6 +217,8 @@ is missing, the seat is refused, or the screen cannot be programmed."
                (ignore-errors (srv:close-display (cf:compositor-display compositor))))
              (when seat (ignore-errors (seat:close-session seat)))
              (error condition))))))))
+      (when config
+        (apply-config (session-compositor session) config))
       (setf *session* session)
       session)))
 

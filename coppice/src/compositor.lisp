@@ -59,7 +59,12 @@ the output."
 (defclass coppice-compositor (cf:headless-compositor)
   ((outputs :initform nil :accessor compositor-outputs)
    (focused-output :initform nil :accessor focused-output)
-   (state-file :initform nil :accessor compositor-state-file))
+   (state-file :initform nil :accessor compositor-state-file)
+   ;; The configuration that produced this compositor's bindings and layouts, and the
+   ;; (KEY . MODIFIERS) pairs this compositor's config layer installed.  Both exist so
+   ;; that applying a new configuration removes exactly what the old one added.
+   (config :initform nil :accessor compositor-config)
+   (config-bindings :initform nil :accessor compositor-config-bindings))
   (:documentation
    "A headless compositor whose placement policy is workspaces and layouts.
 
@@ -311,6 +316,30 @@ window, or NIL when the workspace has none."
         (cf:focus-surface compositor target)
         (cf:request-frame compositor)
         target))))
+
+(defun focus-next-window (&optional (compositor *compositor*))
+  "Focus the next window of the current workspace and return it.
+
+COMPOSITOR defaults to *COMPOSITOR*.  This is the command a binding calls; it is the
+same path as FOCUS-WINDOW with :DIRECTION :NEXT."
+  (focus-window :direction :next :compositor compositor))
+
+(defun focus-previous-window (&optional (compositor *compositor*))
+  "Focus the previous window of the current workspace and return it.
+
+COMPOSITOR defaults to *COMPOSITOR*.  This is the command a binding calls; it is the
+same path as FOCUS-WINDOW with :DIRECTION :PREVIOUS."
+  (focus-window :direction :previous :compositor compositor))
+
+(defun quit (&optional (compositor *compositor*))
+  "Ask COMPOSITOR to stop at the end of the current cycle.
+
+COMPOSITOR defaults to *COMPOSITOR*.  Returns true: the stop is a request queued for
+the reactor, not a synchronous teardown, so the loop unwinds through the same path a
+signal takes."
+  (when compositor
+    (cf:stop-compositor compositor))
+  t)
 
 ;;; ---------------------------------------------------------------------------
 ;;; Keys

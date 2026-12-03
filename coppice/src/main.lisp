@@ -30,6 +30,9 @@
   --runtime-dir DIR     where the socket goes (default XDG_RUNTIME_DIR)
   --state-file PATH     where the current workspace is remembered
                         (default $XDG_STATE_HOME/coppice/state.sexp; none disables)
+  --config PATH         the configuration file
+                        (default $XDG_CONFIG_HOME/coppice/init.lisp)
+  --check-config [PATH] validate the configuration (or PATH) and exit; nothing starts
   --help                this text
 
 With no mode, coppice nests when WAYLAND_DISPLAY names a live compositor and runs
@@ -62,7 +65,9 @@ offending argument when an option is unknown or a value is missing.  The value n
 for --state-file turns the state file off.  Returns :HELP when --help was given."
   (let ((options '())
         (mode nil)
-        (help nil))
+        (help nil)
+        (check nil)
+        (check-path nil))
     (loop for rest on arguments
           for argument = (first rest)
           do (flet ((value ()
@@ -116,11 +121,22 @@ for --state-file turns the state file off.  Returns :HELP when --help was given.
                                          (unless (string-equal path "none") path)
                                          options)))
                   (skip))
+                 ((string= argument "--config")
+                  (setf options (list* :config-path (value) options))
+                  (skip))
+                 ((string= argument "--check-config")
+                  (setf check t)
+                  (let ((next (second rest)))
+                    (when (and next (plusp (length next))
+                               (not (char= #\- (char next 0))))
+                      (setf check-path next)
+                      (skip))))
                  ((string= argument "--help") (setf help t))
                  (t (error "unknown option ~S" argument)))))
-    (if help
-        :help
-        (list* :mode (or mode (if (parent-socket-p) :nested :headless)) options))))
+    (cond
+      (help :help)
+      (check (list :check-config check-path))
+      (t (list* :mode (or mode (if (parent-socket-p) :nested :headless)) options)))))
 
 (defun install-stop-signals (session)
   "Stop SESSION cleanly on SIGINT, SIGTERM and SIGHUP, and return SESSION.
@@ -146,8 +162,12 @@ ARGUMENTS defaults to the process command line.  Returns 0 after a normal stop o
 --help, and 2 when the arguments or the session were refused."
   (handler-case
       (let ((options (parse-arguments arguments)))
-        (if (eq options :help)
-            (progn (write-string +usage+) (finish-output) 0)
+        (cond
+          ((eq options :help)
+           (write-string +usage+) (finish-output) 0)
+          ((eq (first options) :check-config)
+           (report-config-check (second options)))
+          (t
             (let ((session (apply #'start options)))
               (install-stop-signals session)
               (format t "coppice: ~A session on ~A, ~Dx~D, ~D workspace~:P~%"
@@ -163,7 +183,7 @@ ARGUMENTS defaults to the process command line.  Returns 0 after a normal stop o
                    (progn (run session) 0)
                 (stop session)
                 (format t "coppice: stopped~%")
-                (finish-output)))))
+                (finish-output))))))
     (error (condition)
       (format *error-output* "coppice: ~A~%" condition)
       (write-string +usage+ *error-output*)

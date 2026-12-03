@@ -3,6 +3,17 @@
 
 (in-package #:cl-user)
 
+(defpackage #:coppice.config
+  (:use #:cl)
+  (:export #:read-config-file #:proper-list-p)
+  (:documentation
+   "The package configuration forms are read into.
+
+Configuration is data, not code: the reader interns every symbol here, and a form
+such as (bind ... (quit)) is inspected and executed by COPPICE rather than evaluated
+by the Lisp reader.  Keeping the symbols in their own package is what makes that
+possible without polluting the compositor's namespace."))
+
 (defpackage #:coppice
   (:use #:cl)
   (:local-nicknames (#:scene #:cf.scene)
@@ -14,6 +25,7 @@
                     (#:seat #:cf.session)
                     (#:drm #:cf.backend.drm)
                     (#:gles2 #:cf.render.gles2)
+                    (#:config #:coppice.config)
                     (#:ffi #:wayland.ffi))
   (:documentation
    "The compositor: outputs, workspaces, layouts and the commands that change them.
@@ -59,6 +71,34 @@ on a VT -- and START/STOP own the lifetime of both.")
    #:write-state
    #:state-output-workspace
    #:+state-version+
+   ;; configuration
+   #:config
+   #:config-path
+   #:config-default-layout
+   #:config-workspace-layouts
+   #:config-bindings
+   #:config-binding
+   #:config-binding-key
+   #:config-binding-modifiers
+   #:config-binding-description
+   #:config-section-count
+   #:config-error
+   #:config-error-file
+   #:config-error-line
+   #:config-error-form
+   #:config-error-expected
+   #:config-error-got
+   #:config-error-hint
+   #:config-error-detail
+   #:compositor-config
+   #:compositor-config-bindings
+   #:default-config-file
+   #:parse-config
+   #:check-config
+   #:report-config-check
+   #:apply-config
+   #:current-config
+   #:config-schema
    ;; outputs and workspaces
    #:coppice-output
    #:make-coppice-output
@@ -87,6 +127,9 @@ on a VT -- and START/STOP own the lifetime of both.")
    #:workspace-named
    #:current-workspace
    #:focus-window
+   #:focus-next-window
+   #:focus-previous-window
+   #:quit
    ;; layouts
    #:layout
    #:master-stack

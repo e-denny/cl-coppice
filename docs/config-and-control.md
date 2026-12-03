@@ -225,6 +225,15 @@ Sections are declarative; nothing in the default dialect has side effects at rea
 same exported functions the eval channel uses, so a binding, a script and a REPL call are
 the same code path.
 
+**Implemented so far (D139).**  The reader refuses every `#` dispatch macro, caps the file
+at 512 KiB and a form at 32 levels, and reports the line a form starts on.  The schema
+covers `layout`, `workspace-layout` and `bind`, with suggestions for unknown sections and
+keys and referential checks against the session's workspace names; binding actions are
+checked command forms, not code.  `coppice --check-config [PATH]`, `(current-config)` and
+`(config-schema)` exist.  The reload machinery in §5.3 and the remaining sections in
+§5.2 (`output`, `device`, `rule`, `layer-rule`, `startup`, `env`, `control`) are not
+implemented; the schema refuses them rather than accepting settings it cannot apply.
+
 ### 5.3 Applying and reloading
 
 ```

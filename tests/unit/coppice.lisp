@@ -53,7 +53,8 @@ teardown's business."
                               :workspace-count ,workspace-count
                               :display-name "coppice-test-0"
                               :runtime-dir ,directory
-                              :state-file nil))
+                              :state-file nil
+                              :config-path nil))
                    (,compositor (coppice:session-compositor ,session)))
               (unwind-protect (locally ,@body)
                 (coppice:stop ,session)))
@@ -404,7 +405,8 @@ WL_COMPOSITOR.CREATE_SURFACE makes in a real session."
                                         :workspace-count 3
                                         :display-name "coppice-session-test"
                                         :runtime-dir directory
-                                        :state-file nil))
+                                        :state-file nil
+                                        :config-path nil))
            (ok (eq :headless (coppice:session-mode session))
                "the session says where it draws")
            (ok (eq session coppice:*session*)
@@ -526,7 +528,8 @@ WL_COMPOSITOR.CREATE_SURFACE makes in a real session."
                                         :workspace-count 3
                                         :display-name "coppice-stop-test"
                                         :runtime-dir directory
-                                        :state-file path))
+                                        :state-file path
+                                        :config-path nil))
            (coppice:switch-workspace "3" (coppice:session-compositor session))
            (coppice:stop session)
            (ok (equal "3" (coppice:state-output-workspace

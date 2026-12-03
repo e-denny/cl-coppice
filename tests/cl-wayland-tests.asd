@@ -66,7 +66,8 @@
                              (:file "switcher")
                              (:file "data-device")
                              (:file "tinywl")
-                             (:file "coppice"))))
+                             (:file "coppice")
+                             (:file "config"))))
   ;; The perform body is read while this file is loaded, long before the runner
   ;; is on the system, so its symbols are looked up by name.
   :perform (test-op (operation component)

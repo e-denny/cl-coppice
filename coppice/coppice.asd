@@ -13,5 +13,6 @@ and a control surface that is just the running Lisp image."
                (:file "src/workspace")
                (:file "src/state")
                (:file "src/compositor")
+               (:file "src/config")
                (:file "src/session")
                (:file "src/main")))

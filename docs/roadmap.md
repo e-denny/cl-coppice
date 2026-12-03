@@ -517,12 +517,13 @@ Core
       and a headless session that takes real clients (D137)
 - [x] nested and DRM sessions, the seat and device wiring, shutdown that gives the
       screen back, and a state file that remembers each output's workspace (D138)
-- [ ] config: safe reader (`*read-eval*` nil, dedicated package, size cap, line index),
-      per-section schema with suggestions, referential checks
+- [x] config: safe reader (every `#` macro refused, dedicated package, size and depth
+      caps, line index), a per-section schema with suggestions, and referential checks
+      against the session's workspaces (D139)
 - [ ] config reload: inotify watcher + SIGHUP + `(coppice:reload-config)`, diff-then-apply,
       atomic rollback
-- [ ] config tooling: `--check-config`, `(current-config)`, `(config-schema)`, migration table
-      from Umbriel's TOML keys
+- [x] config tooling: `--check-config`, `(current-config)`, `(config-schema)` (D139)
+- [ ] migration table from Umbriel's TOML keys
 - [ ] package `coppice`: exported command/query functions with docstrings and lambda lists;
       one path shared by keybindings, scripts and the REPL (D14)
 - [ ] control channel: opt-in SLYNK server, 0600 eval socket with peer check, safe-point
