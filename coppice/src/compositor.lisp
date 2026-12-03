@@ -26,8 +26,8 @@ that is running rather than naming it on every call.")
 
 (defclass coppice-output ()
   ((name :initarg :name :initform "output-1" :reader output-name)
-   (width :initarg :width :initform 1280 :reader output-width)
-   (height :initarg :height :initform 800 :reader output-height)
+   (width :initarg :width :initform 1280 :accessor output-width)
+   (height :initarg :height :initform 800 :accessor output-height)
    (workspaces :initarg :workspaces :initform #() :accessor output-workspaces)
    (current :initarg :current :initform nil :accessor output-current-workspace))
   (:documentation
@@ -58,20 +58,46 @@ the output."
 
 (defclass coppice-compositor (cf:headless-compositor)
   ((outputs :initform nil :accessor compositor-outputs)
-   (focused-output :initform nil :accessor focused-output))
+   (focused-output :initform nil :accessor focused-output)
+   (state-file :initform nil :accessor compositor-state-file))
   (:documentation
    "A headless compositor whose placement policy is workspaces and layouts.
 
 OUTPUTS is the list of COPPICE-OUTPUT objects, and FOCUSED-OUTPUT is the one that has
-the keyboard.  The framework's headless compositor is one output; the model here
-already separates output from workspace so that a second output is another instance
-and another entry in the list, not a rewrite."))
+the keyboard.  STATE-FILE is the file this session remembers its current workspaces
+in, or NIL for a session that should not touch the disk.  The framework's headless
+compositor is one output; the model here already separates output from workspace so
+that a second output is another instance and another entry in the list, not a
+rewrite."))
+
+(defun initialize-coppice (compositor &key width height (workspace-count 9) state-file)
+  "Give COMPOSITOR its output, workspaces, bindings and remembered state.
+
+COMPOSITOR is a COPPICE-COMPOSITOR made by the framework, either directly or by a
+backend such as the nested one, which creates the compositor itself.  WIDTH, HEIGHT,
+WORKSPACE-COUNT and STATE-FILE have the same meaning as in MAKE-COPPICE.  When
+STATE-FILE is non-NIL and holds a state this build understands, each output shows the
+workspace it was showing when the file was written.  Makes COMPOSITOR *COMPOSITOR*
+and returns it."
+  (let ((output (make-coppice-output :name "output-1" :width width :height height
+                                     :workspace-count workspace-count)))
+    (setf (compositor-outputs compositor) (list output)
+          (focused-output compositor) output
+          (compositor-state-file compositor) state-file)
+    (when state-file
+      (restore-state compositor))
+    (install-keybindings compositor)
+    (setf *compositor* compositor)))
 
 (defun make-coppice (&key (width 1280) (height 800) (scale 1) (workspace-count 9)
                           (background #xFF000000)
                           (display-name "coppice-1")
                           (runtime-dir (uiop:getenv "XDG_RUNTIME_DIR"))
-                          (renderer nil))
+                          (renderer nil)
+                          (scanout-formats nil)
+                          (scanout-device nil)
+                          (main-device nil)
+                          (state-file nil))
   "A coppice compositor with one output and WORKSPACE-COUNT workspaces.
 
 WIDTH and HEIGHT are the output's size in layout coordinates and default to 1280 by
@@ -81,21 +107,25 @@ rather than wayland-0, because a compositor is commonly started inside another
 session whose socket already owns wayland-0; RUNTIME-DIR defaults to
 $XDG_RUNTIME_DIR, and RENDERER defaults to the reference renderer.
 
+SCANOUT-FORMATS, SCANOUT-DEVICE and MAIN-DEVICE describe the primary plane and the
+GPU when a session has them; a session that renders into memory passes none of them.
+STATE-FILE is where the current workspace is remembered, and NIL keeps a session from
+touching the disk.
+
 Installs the default keybindings and makes the new compositor *COMPOSITOR*.  Returns
 the compositor."
-  (let ((compositor (cf:make-headless-compositor
-                     :width width :height height :scale scale
-                     :background background
-                     :display-name display-name
-                     :runtime-dir runtime-dir
-                     :renderer renderer
-                     :compositor-class 'coppice-compositor)))
-    (let ((output (make-coppice-output :name "output-1" :width width :height height
-                                       :workspace-count workspace-count)))
-      (setf (compositor-outputs compositor) (list output)
-            (focused-output compositor) output))
-    (install-keybindings compositor)
-    (setf *compositor* compositor)))
+  (initialize-coppice
+   (cf:make-headless-compositor
+    :width width :height height :scale scale
+    :background background
+    :display-name display-name
+    :runtime-dir (or runtime-dir (uiop:getenv "XDG_RUNTIME_DIR"))
+    :renderer renderer
+    :scanout-formats scanout-formats
+    :scanout-device scanout-device
+    :main-device main-device
+    :compositor-class 'coppice-compositor)
+   :width width :height height :workspace-count workspace-count :state-file state-file))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Queries
@@ -147,6 +177,54 @@ without drawing them.  Returns WORKSPACE."
         (setf (scene:node-visible-p node) (and visible t)))))
   workspace)
 
+;;; ---------------------------------------------------------------------------
+;;; Remembered state
+;;; ---------------------------------------------------------------------------
+
+(defun compositor-state (compositor)
+  "COMPOSITOR's state as a plist the state file can write.
+
+Each output contributes its name and the name of the workspace it is showing, so a
+restart can show the same workspaces again.  Returns the plist."
+  (make-state
+   :outputs (loop for output in (compositor-outputs compositor)
+                  for workspace = (output-current-workspace output)
+                  collect (list (output-name output)
+                                (or (and workspace (workspace-name workspace)) "")))))
+
+(defun save-state (&optional (compositor *compositor*) path)
+  "Write COMPOSITOR's state to PATH, or to its STATE-FILE, and return the path.
+
+COMPOSITOR defaults to *COMPOSITOR*.  PATH defaults to the compositor's STATE-FILE;
+when neither is set, nothing is written and the answer is NIL, which is what a test
+session or a session started without a state file wants.  Signals an error when the
+write fails; callers that must not stop for a disk problem ignore it."
+  (let ((path (or path (and compositor (compositor-state-file compositor)))))
+    (when path
+      (write-state path (compositor-state compositor)))))
+
+(defun restore-state (&optional (compositor *compositor*) state)
+  "Show the workspaces COMPOSITOR's state file records and return COMPOSITOR.
+
+STATE defaults to the result of reading the compositor's STATE-FILE.  An output whose
+recorded workspace no longer exists keeps the workspace it has, because a renamed or
+removed workspace is not a reason to refuse to start."
+  (let ((state (or state
+                   (and compositor
+                        (compositor-state-file compositor)
+                        (read-state (compositor-state-file compositor))))))
+    (when state
+      (dolist (output (compositor-outputs compositor))
+        (let ((name (state-output-workspace state (output-name output))))
+          (when name
+            (let ((workspace (find name (coerce (output-workspaces output) 'list)
+                                   :key #'workspace-name :test #'string=)))
+              (when (and workspace (not (eq workspace (output-current-workspace output))))
+                (show-workspace (output-current-workspace output) nil)
+                (setf (output-current-workspace output) workspace)
+                (show-workspace workspace t)))))))
+    compositor))
+
 (defun apply-layout (&optional (compositor *compositor*))
   "Give every output's current workspace its layout at the output's size.
 
@@ -159,6 +237,23 @@ no client committed anything.  Returns COMPOSITOR."
         (apply-workspace-layout workspace (output-width output) (output-height output)))))
   (cf:request-frame compositor)
   compositor)
+
+(defun sync-output-size (&optional (compositor *compositor*))
+  "Give the focused output the compositor's current size, and report a change.
+
+A nested session's window can be resized by its parent, and the framework updates the
+compositor's size while the output's cached layout size stays where it was.  This
+copies the new size to the output and returns true when it changed, so the caller can
+lay the workspace out again."
+  (let ((output (focused-output compositor)))
+    (when output
+      (let ((width (cf:compositor-width compositor))
+            (height (cf:compositor-height compositor)))
+        (unless (and (= width (output-width output))
+                     (= height (output-height output)))
+          (setf (output-width output) width
+                (output-height output) height)
+          t)))))
 
 (defun switch-workspace (target &optional (compositor *compositor*))
   "Show TARGET on COMPOSITOR's focused output and return the workspace.
@@ -186,7 +281,9 @@ has made a mistake worth hearing about."
       (show-workspace new t)
       (apply-layout compositor)
       (let ((focus (or (workspace-focused new) (first (workspace-windows new)))))
-        (cf:focus-surface compositor (and (live-window-p focus) focus))))
+        (cf:focus-surface compositor (and (live-window-p focus) focus)))
+      (when (compositor-state-file compositor)
+        (ignore-errors (save-state compositor))))
     new))
 
 ;;; ---------------------------------------------------------------------------
@@ -268,47 +365,6 @@ removed."
             (workspace-remove-window workspace window)
             (setf removed t)))))
     removed))
-
-(defun advance (compositor &key (timeout 0.05))
-  "Run one cycle of COMPOSITOR and return it.
-
-The cycle reads and dispatches what arrived, then repairs the workspaces when a
-client went away: the remaining windows move up and the workspace's remembered focus
-is handed to a window that is still there.  TIMEOUT is how long the cycle waits for
-work, in seconds."
-  (srv:run-once (cf:compositor-display compositor) :timeout timeout)
-  (when (prune-workspaces compositor)
-    (apply-layout compositor)
-    (let ((workspace (current-workspace compositor)))
-      (when workspace
-        (let ((focus (workspace-focused workspace)))
-          (cf:focus-surface compositor (and (live-window-p focus) focus))))))
-  compositor)
-
-(defun run (compositor &key (timeout 0.05))
-  "Run COMPOSITOR until it is asked to stop, and return it.
-
-It stops on Alt+Escape, on a stop signal, or when REACTOR:REQUEST-STOP is called.
-TIMEOUT is how long each cycle waits for work, in seconds."
-  (let ((reactor (srv:display-reactor (cf:compositor-display compositor))))
-    (loop until (reactor:stopped-p reactor)
-          do (advance compositor :timeout timeout)))
-  compositor)
-
-(defun stop (&optional (compositor *compositor*))
-  "Stop COMPOSITOR, close its display and return it.
-
-Stopping twice is safe: a session that already closed its display finds the work
-done.  When COMPOSITOR is the running *COMPOSITOR*, the variable is cleared so that
-the query functions do not keep answering about a closed session."
-  (when compositor
-    (let ((display (cf:compositor-display compositor)))
-      (unless (srv:display-closed-p display)
-        (cf:stop-compositor compositor)
-        (srv:close-display display)))
-    (when (eq compositor *compositor*)
-      (setf *compositor* nil)))
-  compositor)
 
 ;;; ---------------------------------------------------------------------------
 ;;; The framework's placement question

@@ -4,9 +4,9 @@
 ;;;; coppice's command line: start a session, run it, and stop it on the way out.
 ;;;;
 ;;;; The command line is the one interface that must work before there is a REPL to
-;;;; attach to, so it stays small and hand-written.  Everything it sets has a
-;;;; default that is right for a session started inside another compositor, and the
-;;;; running image is the control surface after that.
+;;;; attach to, so it stays small and hand-written.  It chooses where the pixels go
+;;;; -- memory, a window in the current session, or a VT -- and everything else has a
+;;;; default that is right for a compositor started inside another session.
 
 (in-package #:cl-user)
 
@@ -15,22 +15,29 @@
 (defparameter +usage+
   "Usage: coppice [OPTIONS]
 
+  --headless            draw into memory; input comes from injection (a test backend)
+  --nested              run as a window inside the compositor in WAYLAND_DISPLAY
+  --drm                 take a VT: a seat, the card it hands out, and that screen
+  --gl                  draw with the GPU (EGL/GLES2) instead of pixman; needs --drm
+  --card PATH           the card to take with --drm (default /dev/dri/card0)
+  --connector NAME      which output of it to program (default: the first connected)
+  --parent PATH         the parent's socket (implies --nested)
   --size WxH            output size in layout pixels (default 1280x800)
   --scale N             device pixels per layout pixel (default 1)
   --workspaces N        how many workspaces each output has (default 9)
+  --seat NAME           the seat to take with --drm (default seat0)
   --display NAME        the name of our socket (default coppice-1)
   --runtime-dir DIR     where the socket goes (default XDG_RUNTIME_DIR)
+  --state-file PATH     where the current workspace is remembered
+                        (default $XDG_STATE_HOME/coppice/state.sexp; none disables)
   --help                this text
 
-coppice starts a headless session and draws into memory.  Point clients at it with
-WAYLAND_DISPLAY, for example:
-
-  WAYLAND_DISPLAY=coppice-1 weston-terminal
-
-Alt+Escape quits, Alt+j and Alt+k focus the next and previous window, and Alt with a
-digit from 1 to 9 shows that workspace.  SIGINT, SIGTERM and SIGHUP stop the session
-as Alt+Escape does.  The running image is the control surface: attach a REPL and call
-(COPPICE:WORKSPACES), (COPPICE:SWITCH-WORKSPACE \"2\") and the rest.
+With no mode, coppice nests when WAYLAND_DISPLAY names a live compositor and runs
+headless otherwise.  Alt+Escape quits, Alt+j and Alt+k focus the next and previous
+window, and Alt with a digit from 1 to 9 shows that workspace.  SIGINT, SIGTERM and
+SIGHUP stop the session as Alt+Escape does.  The running image is the control
+surface: attach a REPL and call (COPPICE:WORKSPACES), (COPPICE:SWITCH-WORKSPACE \"2\")
+and the rest.
 ")
 
 (defun parse-size (text)
@@ -48,12 +55,13 @@ WIDTH and HEIGHT."
       (values width height))))
 
 (defun parse-arguments (arguments)
-  "ARGUMENTS as keyword arguments to MAKE-COPPICE, or :HELP.
+  "ARGUMENTS as keyword arguments to START, or :HELP.
 
 ARGUMENTS is the command-line tail as a list of strings.  Signals an error naming the
-offending argument when an option is unknown or a value is missing.  Returns :HELP
-when --help was given."
+offending argument when an option is unknown or a value is missing.  The value none
+for --state-file turns the state file off.  Returns :HELP when --help was given."
   (let ((options '())
+        (mode nil)
         (help nil))
     (loop for rest on arguments
           for argument = (first rest)
@@ -62,6 +70,20 @@ when --help was given."
                     (skip ()
                       (setf rest (cdr rest))))
                (cond
+                 ((string= argument "--headless") (setf mode :headless))
+                 ((string= argument "--nested") (setf mode :nested))
+                 ((string= argument "--drm") (setf mode :drm))
+                 ((string= argument "--gl") (setf options (list* :gl t options)))
+                 ((string= argument "--card")
+                  (setf options (list* :card (value) options))
+                  (skip))
+                 ((string= argument "--connector")
+                  (setf options (list* :connector (value) options))
+                  (skip))
+                 ((string= argument "--parent")
+                  (setf mode :nested)
+                  (setf options (list* :parent-path (value) options))
+                  (skip))
                  ((string= argument "--size")
                   (multiple-value-bind (width height) (parse-size (value))
                     (setf options (list* :width width :height height options)))
@@ -79,31 +101,43 @@ when --help was given."
                              (value)))
                     (setf options (list* :workspace-count count options)))
                   (skip))
+                 ((string= argument "--seat")
+                  (setf options (list* :seat-name (value) options))
+                  (skip))
                  ((string= argument "--display")
                   (setf options (list* :display-name (value) options))
                   (skip))
                  ((string= argument "--runtime-dir")
                   (setf options (list* :runtime-dir (value) options))
                   (skip))
+                 ((string= argument "--state-file")
+                  (let ((path (value)))
+                    (setf options (list* :state-file
+                                         (unless (string-equal path "none") path)
+                                         options)))
+                  (skip))
                  ((string= argument "--help") (setf help t))
                  (t (error "unknown option ~S" argument)))))
-    (if help :help options)))
+    (if help
+        :help
+        (list* :mode (or mode (if (parent-socket-p) :nested :headless)) options))))
 
-(defun install-stop-signals (compositor)
-  "Stop COMPOSITOR cleanly on SIGINT, SIGTERM and SIGHUP, and return it.
+(defun install-stop-signals (session)
+  "Stop SESSION cleanly on SIGINT, SIGTERM and SIGHUP, and return SESSION.
 
 The reactor's signal handler runs inside a cycle, so stopping there is safe: RUN
-returns, the caller's UNWIND-PROTECT closes the display, and clients hear about it.
-Signals are the way a session started from a script or a terminal ends when nobody is
+returns, the caller's UNWIND-PROTECT gives the screen back, and clients hear about it.
+Signals are how a session started from a script or a terminal ends when nobody is
 there to press Alt+Escape."
   (reactor:add-signal-handler
-   (srv:display-reactor (cf:compositor-display compositor))
+   (srv:display-reactor
+    (cf:compositor-display (session-compositor session)))
    (list ffi:+sigint+ ffi:+sigterm+ ffi:+sighup+)
    :on-signal (lambda (message signal)
                 (declare (ignore message))
                 (srv:log-message :info "coppice: signal ~D, stopping" signal)
-                (cf:stop-compositor compositor)))
-  compositor)
+                (cf:stop-compositor (session-compositor session))))
+  session)
 
 (defun main (&optional (arguments (uiop:command-line-arguments)))
   "Run coppice from ARGUMENTS and return the exit code.
@@ -114,17 +148,20 @@ ARGUMENTS defaults to the process command line.  Returns 0 after a normal stop o
       (let ((options (parse-arguments arguments)))
         (if (eq options :help)
             (progn (write-string +usage+) (finish-output) 0)
-            (let ((compositor (apply #'make-coppice options)))
-              (install-stop-signals compositor)
-              (format t "coppice: headless session on ~A, ~Dx~D, ~D workspace~:P~%"
-                      (srv:display-socket-path (cf:compositor-display compositor))
-                      (output-width (focused-output compositor))
-                      (output-height (focused-output compositor))
-                      (length (output-workspaces (focused-output compositor))))
+            (let ((session (apply #'start options)))
+              (install-stop-signals session)
+              (format t "coppice: ~A session on ~A, ~Dx~D, ~D workspace~:P~%"
+                      (string-downcase (symbol-name (session-mode session)))
+                      (srv:display-socket-path
+                       (cf:compositor-display (session-compositor session)))
+                      (output-width (focused-output (session-compositor session)))
+                      (output-height (focused-output (session-compositor session)))
+                      (length (output-workspaces
+                               (focused-output (session-compositor session)))))
               (finish-output)
               (unwind-protect
-                   (progn (run compositor) 0)
-                (stop compositor)
+                   (progn (run session) 0)
+                (stop session)
                 (format t "coppice: stopped~%")
                 (finish-output)))))
     (error (condition)

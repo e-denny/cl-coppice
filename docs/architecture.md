@@ -53,7 +53,8 @@ cl-wayland-project/
 ├── cl-wayland-asdf/              the :wayland-protocol ASDF component (build time)
 ├── cl-wayland-protocols/         generated metadata, one component per XML file
 ├── cl-tinywl/       tinywl.lisp  main.lisp
-├── coppice/         package.lisp  layout.lisp  workspace.lisp  compositor.lisp  main.lisp
+├── coppice/         package.lisp  layout.lisp  workspace.lisp  state.lisp
+│                    compositor.lisp  session.lisp  main.lisp
 ├── tests/           cl-wayland-tests.asd  runner.lisp  unit/  fuzz/  interop/
 │                    golden/  perf/  scripts/
 ├── scripts/         gate.sh  gate-protocols.lisp  wayland-info-server.sh  soak.sh

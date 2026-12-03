@@ -62,8 +62,9 @@ target without DRM master, so the hardware path can be gated on a machine whose 
 the display (D54). Purity (no
 libwayland, no wlroots) runs over all of it. The gate exits 0.
 
-Phase 6 has started: `coppice` now has its compositor object, output and workspace model
-and a master/stack layout, and a headless session places real clients in it (D137).
+Phase 6 has started: `coppice` has its compositor object, output and workspace model, a
+master/stack layout, and headless, nested and VT sessions with a state file that remembers
+each output's workspace (D137, D138).
 
 Three roadmap quality items are still open and are not gate clauses: fixed-size in/out
 rings, `WAYLAND_DEBUG`-compatible tracing, and surplus-descriptor detection (which needs a
@@ -124,12 +125,16 @@ What exists:
   DRM and a cursor in the scanout buffer (4d); GPU rendering is phase 5.
 - `coppice` — the daily-driver compositor's first slice: a `coppice-compositor` over the
   framework, one output per session, nine named workspaces per output by default, and a
-  master/stack layout with configurable master count, ratio, gap and margin. `coppice:main`
-  starts a headless session; a new window joins the focused output's current workspace and
-  is tiled, Alt+j and Alt+k walk the windows, Alt along with 1-9 switches workspace, and a
-  closed window's slot is closed up. The exported query and command functions are the
-  control surface, reachable from a REPL attached to the running image. Nested and DRM
-  sessions, configuration, rules and the eval channel are the next slices (D137).
+  master/stack layout with configurable master count, ratio, gap and margin. A session is
+  headless, nested inside another compositor, or on a VT: `coppice:main` nests by default
+  when WAYLAND_DISPLAY names a live compositor, and `--headless`/`--nested`/`--drm` choose
+  explicitly. A new window joins the focused output's current workspace and is tiled,
+  Alt+j and Alt+k walk the windows, Alt along with 1-9 switches workspace, a closed
+  window's slot is closed up, and the current workspace per output is written to
+  `$XDG_STATE_HOME/coppice/state.sexp` atomically and restored at startup. The exported
+  query and command functions are the control surface, reachable from a REPL attached to
+  the running image. Configuration, rules, hotplug and the eval channel are the next
+  slices (D137, D138).
 
 ## What this is
 

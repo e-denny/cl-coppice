@@ -9,6 +9,11 @@
                     (#:srv #:wayland.server)
                     (#:reactor #:wayland.reactor)
                     (#:input #:cf.input)
+                    (#:nested #:cf.backend.nested)
+                    (#:vt #:cf.backend.vt)
+                    (#:seat #:cf.session)
+                    (#:drm #:cf.backend.drm)
+                    (#:gles2 #:cf.render.gles2)
                     (#:ffi #:wayland.ffi))
   (:documentation
    "The compositor: outputs, workspaces, layouts and the commands that change them.
@@ -21,16 +26,39 @@ last optional argument so a test can drive a session it made itself.
 
 COPPICE-COMPOSITOR extends CF:HEADLESS-COMPOSITOR with placement policy.
 COPPICE-OUTPUT owns a vector of WORKSPACE objects, each with a LAYOUT; a window that
-maps joins the current workspace of the focused output.")
+maps joins the current workspace of the focused output.  A SESSION pairs a compositor
+with the backend it draws through -- headless, nested inside another compositor, or
+on a VT -- and START/STOP own the lifetime of both.")
   (:export
    ;; the session
    #:*compositor*
-   #:coppice-compositor
-   #:make-coppice
+   #:*session*
+   #:session
+   #:session-mode
+   #:session-compositor
+   #:session-nested
+   #:session-vt-output
+   #:session-seat
+   #:session-input
+   #:start
    #:run
    #:advance
    #:stop
    #:main
+   #:coppice-compositor
+   #:make-coppice
+   #:initialize-coppice
+   ;; remembered state
+   #:compositor-state-file
+   #:compositor-state
+   #:save-state
+   #:restore-state
+   #:default-state-file
+   #:make-state
+   #:read-state
+   #:write-state
+   #:state-output-workspace
+   #:+state-version+
    ;; outputs and workspaces
    #:coppice-output
    #:make-coppice-output
@@ -53,6 +81,7 @@ maps joins the current workspace of the focused output.")
    #:switch-workspace
    #:apply-layout
    #:prune-workspaces
+   #:sync-output-size
    ;; queries
    #:workspaces
    #:workspace-named

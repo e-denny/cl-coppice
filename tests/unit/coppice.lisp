@@ -37,18 +37,26 @@
 
 (defmacro with-coppice ((compositor &key (width 1000) (height 600)
                                       (workspace-count 3)) &body body)
-  "A coppice compositor on a private socket, with a quiet server."
-  (let ((directory (gensym "DIRECTORY")))
+  "A headless coppice session on a private socket, with a quiet server.
+
+The session's state file is off, so a test never writes to the person's state.  The
+macro binds the COMPOSITOR, which is what the tests exercise; the session is the
+teardown's business."
+  (let ((directory (gensym "DIRECTORY"))
+        (session (gensym "SESSION")))
     `(let ((,directory (make-test-directory))
            (srv:*log-level* :warn))
        (unwind-protect
-            (let ((,compositor (coppice:make-coppice
-                                :width ,width :height ,height
-                                :workspace-count ,workspace-count
-                                :display-name "coppice-test-0"
-                                :runtime-dir ,directory)))
+            (let* ((,session (coppice:start
+                              :mode :headless
+                              :width ,width :height ,height
+                              :workspace-count ,workspace-count
+                              :display-name "coppice-test-0"
+                              :runtime-dir ,directory
+                              :state-file nil))
+                   (,compositor (coppice:session-compositor ,session)))
               (unwind-protect (locally ,@body)
-                (coppice:stop ,compositor)))
+                (coppice:stop ,session)))
          (ignore-errors (uiop:delete-directory-tree (pathname ,directory)
                                                     :validate t))))))
 
@@ -381,3 +389,148 @@ WL_COMPOSITOR.CREATE_SURFACE makes in a real session."
     (ok (null (cf:handle-key compositor "4" :pressed))
         "a digit past the last workspace is not a binding")
     (cf:inject-key compositor "Alt_L" :released)))
+
+;;; ---------------------------------------------------------------------------
+;;; Sessions
+;;; ---------------------------------------------------------------------------
+
+(deftest a-headless-session-owns-the-running-compositor
+  (let* ((directory (make-test-directory))
+         (srv:*log-level* :warn)
+         (session nil))
+    (unwind-protect
+         (progn
+           (setf session (coppice:start :mode :headless :width 320 :height 200
+                                        :workspace-count 3
+                                        :display-name "coppice-session-test"
+                                        :runtime-dir directory
+                                        :state-file nil))
+           (ok (eq :headless (coppice:session-mode session))
+               "the session says where it draws")
+           (ok (eq session coppice:*session*)
+               "and it is the running session")
+           (ok (eq (coppice:session-compositor session) coppice:*compositor*)
+               "the compositor is the running one too")
+           (ok (equal (list "1" "2" "3")
+                      (mapcar #'coppice:workspace-name
+                              (coppice:workspaces (coppice:session-compositor session))))
+               "the default three workspaces are named for their digits")
+           (coppice:advance session :timeout 0)
+           (ok t "a cycle runs")
+           (coppice:stop session)
+           (ok (null coppice:*session*) "stopping clears the running session")
+           (ok (null coppice:*compositor*) "and the running compositor"))
+      (when session (ignore-errors (coppice:stop session)))
+      (ignore-errors (uiop:delete-directory-tree (pathname directory) :validate t)))))
+
+(deftest a-session-gives-its-workspaces-the-new-output-size
+  (with-coppice (compositor :width 800 :height 600)
+    (setf (cf:compositor-width compositor) 640
+          (cf:compositor-height compositor) 480)
+    (ok (coppice:sync-output-size compositor)
+        "a resize is noticed")
+    (ok (= 640 (coppice:output-width (coppice:focused-output compositor)))
+        "the output takes the compositor's width")
+    (ok (= 480 (coppice:output-height (coppice:focused-output compositor)))
+        "and its height")
+    (ok (null (coppice:sync-output-size compositor))
+        "a second call has nothing to change")))
+
+;;; ---------------------------------------------------------------------------
+;;; The state file
+;;; ---------------------------------------------------------------------------
+
+(deftest a-state-file-round-trips
+  (let* ((directory (make-test-directory))
+         (path (merge-pathnames "state.sexp" directory))
+         (state (coppice:make-state :outputs '(("output-1" "3")))))
+    (unwind-protect
+         (progn
+           (ok (equal path (coppice:write-state path state))
+               "writing returns the path it wrote")
+           (ok (equal state (coppice:read-state path))
+               "reading gives the state back")
+           (ok (= #o600 (logand #o777 (sb-posix:stat-mode (sb-posix:stat (namestring path)))))
+               "the file is private to its owner")
+           (ok (null (probe-file (merge-pathnames "state.sexp.tmp" directory)))
+               "the temporary file was renamed away, not left behind")
+           (ok (equal "3" (coppice:state-output-workspace
+                           (coppice:read-state path) "output-1"))
+               "and the output's workspace comes back by name"))
+      (ignore-errors (uiop:delete-directory-tree (pathname directory) :validate t)))))
+
+(deftest an-unreadable-state-file-is-ignored
+  (let* ((directory (make-test-directory))
+         (path (merge-pathnames "state.sexp" directory)))
+    (unwind-protect
+         (progn
+           (with-open-file (stream path :direction :output
+                                        :if-exists :supersede
+                                        :if-does-not-exist :create)
+             (write-string "this is not a state" stream))
+           (ok (null (coppice:read-state path))
+               "a file that is not a state is not trusted")
+           (with-open-file (stream path :direction :output
+                                        :if-exists :supersede
+                                        :if-does-not-exist :create)
+             (write-string "(:version 99 :outputs nil)" stream))
+           (ok (null (coppice:read-state path))
+               "a version this build does not know is refused")
+           (ok (null (coppice:read-state (merge-pathnames "absent.sexp" directory)))
+               "a missing file is not an error"))
+      (ignore-errors (uiop:delete-directory-tree (pathname directory) :validate t)))))
+
+(deftest switching-a-workspace-remembers-it
+  (let* ((directory (make-test-directory))
+         (path (merge-pathnames "state.sexp" directory))
+         (compositor (coppice:make-coppice :width 400 :height 300
+                                           :workspace-count 3
+                                           :display-name "coppice-state-test"
+                                           :runtime-dir directory
+                                           :state-file path)))
+    (unwind-protect
+         (progn
+           (coppice:switch-workspace "2" compositor)
+           (ok (equal "2" (coppice:state-output-workspace
+                           (coppice:read-state path) "output-1"))
+               "the state file says which workspace is showing"))
+      (srv:close-display (cf:compositor-display compositor))
+      (ignore-errors (uiop:delete-directory-tree (pathname directory) :validate t)))))
+
+(deftest a-new-session-shows-the-workspace-it-remembers
+  (let* ((directory (make-test-directory))
+         (path (merge-pathnames "state.sexp" directory)))
+    (unwind-protect
+         (progn
+           (coppice:write-state path (coppice:make-state :outputs '(("output-1" "3"))))
+           (let ((compositor (coppice:make-coppice :width 400 :height 300
+                                                   :workspace-count 3
+                                                   :display-name "coppice-restore-test"
+                                                   :runtime-dir directory
+                                                   :state-file path)))
+             (unwind-protect
+                  (ok (equal "3" (coppice:workspace-name
+                                  (coppice:current-workspace compositor)))
+                      "startup shows the remembered workspace")
+               (srv:close-display (cf:compositor-display compositor)))))
+      (ignore-errors (uiop:delete-directory-tree (pathname directory) :validate t)))))
+
+(deftest stopping-a-session-writes-what-it-was-showing
+  (let* ((directory (make-test-directory))
+         (path (merge-pathnames "state.sexp" directory))
+         (srv:*log-level* :warn)
+         (session nil))
+    (unwind-protect
+         (progn
+           (setf session (coppice:start :mode :headless :width 400 :height 300
+                                        :workspace-count 3
+                                        :display-name "coppice-stop-test"
+                                        :runtime-dir directory
+                                        :state-file path))
+           (coppice:switch-workspace "3" (coppice:session-compositor session))
+           (coppice:stop session)
+           (ok (equal "3" (coppice:state-output-workspace
+                           (coppice:read-state path) "output-1"))
+               "the state written on the way out is the last workspace"))
+      (when session (ignore-errors (coppice:stop session)))
+      (ignore-errors (uiop:delete-directory-tree (pathname directory) :validate t)))))

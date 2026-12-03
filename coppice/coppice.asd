@@ -11,5 +11,7 @@ and a control surface that is just the running Lisp image."
   :components ((:file "src/package")
                (:file "src/layout")
                (:file "src/workspace")
+               (:file "src/state")
                (:file "src/compositor")
+               (:file "src/session")
                (:file "src/main")))
