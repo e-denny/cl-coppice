@@ -64,8 +64,10 @@ libwayland, no wlroots) runs over all of it. The gate exits 0.
 
 Phase 6 has started: `coppice` has its compositor object, output and workspace model, a
 master/stack layout, headless, nested and VT sessions with a state file that remembers each
-output's workspace, and a configuration file that is read as data, checked against a
-schema and applied (D137, D138, D139).
+output's workspace, and a configuration file that is read as data, checked against a schema
+and applied.  The design carries that to an evaluated, init.el-style config -- definitions,
+redefinition, hooks, advice and plugins -- with `--check-config` as the non-evaluating
+checker (D137-D141).
 
 Three roadmap quality items are still open and are not gate clauses: fixed-size in/out
 rings, `WAYLAND_DEBUG`-compatible tracing, and surplus-descriptor detection (which needs a
@@ -137,10 +139,12 @@ What exists:
   macro disabled and checked against a schema before anything is applied: `layout`,
   `workspace-layout` and `bind` sections are supported today, with errors that name the
   file, line, expected type and a suggested spelling; `--check-config` validates without
-  starting, and `(current-config)` and `(config-schema)` inspect the running image. The
-  exported query and command functions are the control surface, reachable from a REPL
-  attached to the running image. Reload, rules, hotplug and the eval channel are the next
-  slices (D137, D138, D139).
+  starting, and `(current-config)` and `(config-schema)` inspect the running image.  D141
+  carries the design to an Emacs-like configuration: `init.lisp` evaluated in `coppice-user`,
+  with functions, redefinition, hooks, advice, plugins and an extension API.  The exported
+  query and command functions are the control surface, reachable from a REPL attached to the
+  running image. Reload, rules, hotplug and the eval channel are the next slices
+  (D137-D141).
 
 ## What this is
 

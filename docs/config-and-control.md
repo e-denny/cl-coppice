@@ -162,37 +162,40 @@ That is the trade: no schema, no sandbox, full power.
   so commands are expected to be short, and long work is `defer`red.
 - The watchdog (§2.1) names the offending form when a cycle runs long.
 
-## 5. Configuration (D11)
+## 5. Configuration (D11, D141)
 
-### 5.1 Reading it safely
+**Status (D139, D141).**  The safe reader, the section schema and the declarative
+application are implemented and tested.  The evaluated Lisp config, hooks, advice and
+plugins are designed (D141) and are the next phase 6 items; the "implemented so far" note
+before §5.3 lists the boundary.  The rest of this section describes the target.
 
-```lisp
-(defun read-config (path)
-  "Read PATH as data. Returns (values forms source-lines) or signals CONFIG-ERROR."
-  (let ((source (read-file-string path :limit (* 512 1024))))
-    (with-input-from-string (in source)
-      (let ((*read-eval* nil)                 ; no #. reader evaluation
-            (*package* (find-package :coppice.config))
-            (*readtable* *config-readtable*)
-            (forms '()) (lines '()))
-        (loop for start = (file-position in)
-              for form = (read in nil :eof)
-              until (eq form :eof)
-              do (push form forms)
-                 (push (line-number source start) lines))
-        (values (nreverse forms) (nreverse lines))))))
-```
+### 5.1 The file is Lisp, the way init.el is
 
-- `*read-eval*` is `nil`, the readtable has no dispatch macros, and the file is size-capped.
-- Line numbers come from a newline index, so diagnostics point at a line.
-- Unknown sections and unknown keys are errors with a suggestion ("did you mean `:gaps`?"),
-  not silently ignored.
-- Referential integrity is checked before applying: command names exist, workspaces exist,
-  outputs are connected or marked `:hotplug`.
-- `(enable-lisp-config)` switches to full evaluation for users who want loops, helpers,
-  `defun`, plugins and computed values.  It is an explicit, documented opt-in: pasting a
-  stranger's config should not execute code.  §5.5 defines what code in a config may do and
-  how it is loaded.
+`init.lisp` is read and evaluated.  That is the whole configuration model: whatever the
+image can do, the file can do -- define a function, redefine one, add a hook, advise a
+command, load a plugin, compute a value.  This is the Emacs arrangement, chosen for the same
+reason: a configuration language with an escape hatch has the syntax of code and the power
+of neither, and a compositor whose state is an image should be as extensible as the editor
+whose state is an image.
+
+The declarative sections in §5.2 are functions and macros in `COPPICE.CONFIG`, not a
+separate language, so a file that only sets a layout and a few bindings still reads like
+data and is checked like it.  `COPPICE-USER` uses `COPPICE.CONFIG` and `COPPICE`, which is
+where the section forms and the commands come from.
+
+Reading and evaluation are separate steps, and that is what keeps the checker honest:
+
+- **Startup evaluates.**  The ordinary reader runs in `COPPICE-USER`, form by form, before
+  the first frame is presented.  A definition or a binding takes effect on the next event.
+- **`--check-config` reads without evaluating.**  It uses the safe reader: `*READ-EVAL*`
+  NIL, every `#` dispatch macro refused, a 512 KiB size cap, 32 levels of nesting, and line
+  numbers.  It checks the syntax and every declarative form it can see, and it says that it
+  did not run the code.  A clean check means the file is well formed, not that it works.
+- **A config error at startup is survivable.**  The form is reported with file and line and
+  the session continues on the previous configuration (or the defaults), because a
+  compositor that refuses to start over a typo is worse than one that starts and says what
+  is wrong.  `--debug-config` enters the debugger at the failing form instead, for a
+  terminal where a backtrace is what you want.
 
 ### 5.2 Shape
 
@@ -222,133 +225,146 @@ That is the trade: no schema, no sandbox, full power.
 (control :eval-socket t :deadline 5)
 ```
 
-A file that wants to be code says so on its first line, and a file that wants a plugin
-names it; both are explicit steps, so the default shape still executes nothing:
+The section forms are ordinary functions and macros, so a file may be nothing but them, or
+mix them with its own definitions; the moment it does more, it is Lisp:
 
 ```lisp
-(enable-lisp-config)
-(plugin "media-keys")
+(load-plugin "media-keys")
 
-(defun workspace-name (index) (if (zerop index) "main" (format nil "~D" index)))
+(defun workspace-name (index)
+  (if (zerop index) "main" (format nil "~D" index)))
 
 (layout :default :master :master-count (if (wide-screen-p) 2 1))
 (bind "Super+Return" (spawn "kitty"))
+(bind "Super+1" (switch-workspace (workspace-name 0)))
 ```
 
-Sections are declarative; nothing in the default dialect has side effects at read time.
+A file made only of sections asks for state and sets nothing in motion; one that computes,
+defines or loads can do more, and that is the point.
 `:spawn` is a command string for `/bin/sh -c`, never Lisp. Binding actions are calls to the
 same exported functions the eval channel uses, so a binding, a script and a REPL call are
 the same code path.
 
-**Implemented so far (D139).**  The reader refuses every `#` dispatch macro, caps the file
-at 512 KiB and a form at 32 levels, and reports the line a form starts on.  The schema
+**Implemented so far (D139).**  The safe reader refuses every `#` dispatch macro, caps the
+file at 512 KiB and a form at 32 levels, and reports the line a form starts on.  The schema
 covers `layout`, `workspace-layout` and `bind`, with suggestions for unknown sections and
 keys and referential checks against the session's workspace names; binding actions are
-checked command forms, not code.  `coppice --check-config [PATH]`, `(current-config)` and
-`(config-schema)` exist.  The reload machinery in §5.3 and the remaining sections in
-§5.2 (`output`, `device`, `rule`, `layer-rule`, `startup`, `env`, `control`) are not
-implemented; the schema refuses them rather than accepting settings it cannot apply.
+checked command forms.  `coppice --check-config [PATH]`, `(current-config)` and
+`(config-schema)` exist.  Evaluation (D141), hooks and advice, plugins, reload and the
+remaining sections in §5.2 (`output`, `device`, `rule`, `layer-rule`, `startup`, `env`,
+`control`) are not implemented; the schema refuses the sections it cannot apply, and §5.1
+says what the evaluated config will do.
 
 ### 5.3 Applying and reloading
 
 ```
-read → validate → resolve references → build desired state
-     → diff against current → apply (transaction) → publish
+read and evaluate → collect the sections it registered → validate → resolve references
+     → build desired state → diff against current → apply (transaction) → publish
+     → run config-reloaded-hook
 ```
 
-- **Atomic:** output changes go through the same commit path as hotplug (`framework.md` §3);
-  failure restores the previous state. A bad reload cannot leave the session outputless.
+- **Evaluated:** definitions, loads and computed section values are code and take effect
+  when the file runs; on reload they are redefined, not rolled back (§5.5).
+- **Atomic for state:** output changes go through the same commit path as hotplug
+  (`framework.md` §3); failure restores the previous state. A bad reload cannot leave the
+  session outputless.
 - **Diffed:** unchanged sections are not reapplied, so changing one binding does not
   re-create outputs or re-flow windows.
 - **Rules apply to new windows** unless `(rule … :reapply t)` says otherwise.
 - **Triggers:** `SIGHUP`, `(coppice:reload-config)`, or an inotify fd in the reactor
   (fallback: mtime poll).
-- **Failure:** the running config stays in force, errors are logged with file and line, and
-  the same list is returned by the call.
+- **Failure:** the running state stays in force, errors are logged with file and line, and
+  the same list is returned by the call.  At startup the session continues on the previous
+  configuration (or the defaults) unless `--debug-config` asked for the debugger.
 
 ### 5.4 Diagnostics
 
 - `coppice --check-config [path]` validates without starting, exit 1 on error.
 - Errors carry `:file`, `:line`, `:form`, `:expected`, `:got`, `:hint`.
+- `--debug-config` enters the debugger at a failing form at startup, instead of the default
+  report-and-continue; a terminal is where a backtrace helps.
 - Warnings (deprecated key, unconnected output, unknown device) do not abort.
 - `(coppice:current-config)` and `(coppice:config-schema)` are REPL-inspectable: the running
   image is the source of truth.
 
-### 5.5 Extending coppice: functions, redefinition and plugins
+### 5.5 Extending coppice: functions, redefinition, hooks and plugins
 
-**Status:** the design is accepted (D140).  The reader, schema and declarative sections in
-§5.1-§5.4 are implemented (D139); the Lisp mode, plugins and the extension API are the next
-items on the phase 6 roadmap, and this section describes what they will do.
+**Status:** the design is accepted (D141, which supersedes D140's opt-in default and D11's
+read-as-data default).  The safe reader and the section checks exist (D139).  Evaluation,
+hooks, advice and the plugin loader are the next phase 6 items; this section describes what
+they will do.
 
-The declarative dialect is the default because a config pasted from a stranger must not
-execute code.  It is not the ceiling: a compositor whose state is an image is meant to be
-extended in the language the image is written in.
+**One language, a few conventions.**  The file is Lisp.  The section forms are functions and
+macros in `COPPICE.CONFIG`, and `COPPICE-USER` uses that package and `COPPICE`, so a file may
+be any mix of:
 
-**Three levels, each an explicit step.**
+- `(layout ...)`, `(workspace-layout ...)` and `(bind ...)`, which register the same checked
+  data the declarative style describes;
+- `defun`, `defmacro`, `defmethod`, `setf`, loops and condition handling, with definitions
+  living in `COPPICE-USER`;
+- `(load-plugin "name")`, which loads `$XDG_CONFIG_HOME/coppice/plugins/name.lisp` into
+  `COPPICE.PLUGIN/NAME`.  `*plugin-path*` is the load path; `load` and `require` are the
+  other ways in, and an ASDF system placed in the plugin directory loads with
+  `(asdf:load-system ...)`.  There is no package manager: a plugin is a file, a package and
+  a contract, not an archive entry.
 
-1. **Declarative (default).**  Data only, schema-checked, nothing evaluated.
-2. **Lisp config.**  `(enable-lisp-config)` as the first form makes the file code.  It is
-   read by the safe reader, the first form is recognised, and the rest is evaluated in
-   `COPPICE-USER`, a package that uses `COPPICE.CONFIG` for the section forms and `COPPICE`
-   for the commands.  Helpers, loops, `defun`, `defmacro` and computed values live here.
-   The section forms remain available as macros: `bind` quotes its action, so a binding's
-   action is still the data the schema checks, and `layout`/`workspace-layout` evaluate
-   their options so a computed master count works.
-3. **Plugins.**  `(plugin "media-keys")` loads
-   `$XDG_CONFIG_HOME/coppice/plugins/media-keys.lisp` -- or `(plugin "media-keys" :path
-   "...")` -- as code, into its own package (`COPPICE.PLUGIN/MEDIA-KEYS`), once per session,
-   before bindings are resolved.  A plugin is a file, a package and a contract; it is not a
-   dynamic-library ABI and needs no build step.
+**Hooks.**  Events the compositor raises have hook variables, named with a `-hook` suffix,
+and `add-hook` (`:append` for order), `remove-hook` and `run-hooks` work on them.  The v1
+hooks are `startup-hook`, `config-reloaded-hook`, `window-mapped-hook`,
+`window-closed-hook`, `workspace-switched-hook` and `focus-changed-hook`.  A hook is how a
+plugin reacts to a window without redefining the function that placed it.
 
-**What an extension may do.**
+**Advice.**  `(advise 'switch-workspace 'around ...)` wraps a named function with `:before`,
+`:after` or `:around` code, and `unadvise` removes it.  Advice is for changing the behaviour
+of a function you do not own, including a built-in command.  For a documented generic, a
+`:before`, `:after` or `:around` method is the Lisp way and is preferred; advice is for the
+plain functions and commands that have no method dispatch.  It composes with redefinition in
+the obvious, documented way: redefining the advised function replaces the wrapper, so advice
+is applied after the definition it wraps, or re-applied on reload.  The stable targets are
+registered commands and documented generics; advising an internal function is at your own
+risk.
 
-- **Define commands.**
-  `(coppice:define-command volume-up (&optional (step 5)) "Raise the volume by STEP." ...)`
-  defines an ordinary function and records its name, lambda list and docstring, so
-  `(coppice:commands)` can list it and the schema can check
-  `(bind "XF86AudioRaiseVolume" (volume-up))` before anything runs.  A command is callable
-  from a binding, the eval channel, a REPL and another command: one path, no registry
-  protocol (D14).
+**What an extension may do.**  The four named extension points from D140 remain:
+
+- **Define commands.**  `(coppice:define-command volume-up (&optional (step 5)) "Raise the
+  volume by STEP." ...)` defines an ordinary function and records its name, lambda list and
+  docstring, so `(coppice:commands)` lists it and `(bind "XF86AudioRaiseVolume" (volume-up))`
+  is checked before it runs.  A command is callable from a binding, the eval channel, a REPL
+  and another command: one path, no registry protocol (D14).
 - **Define a layout.**  Subclass `coppice:layout` and specialize `layout-rectangles`; name
-  the class in the layout section.  The layout seam already carries everything a layout
-  needs, and the geometry is testable without a screen.
-- **Bind hooks.**  Commands and CLOS methods on the documented generic functions
-  (`cf:on-new-toplevel`, the pointer and keyboard hooks) are the v1 hooks.  A plugin that
-  specializes an internal generic is on its own, exactly as a script that reaches into an
-  internal module is (D14 §3).
+  the class in the layout section.  The geometry is testable without a screen.
+- **React through hooks and advice** instead of patching a function that already has a name.
 - **Redefine a built-in function or method**, including `coppice:focus-window` or a layout
-  method.  The image supports it, it is how the compositor is developed, and it is the
-  documented upgrade path (architecture §8).  The contract is that policy is called through
-  symbols between dispatches, so a redefinition takes effect on the next event.  A
-  redefinition with a different lambda list works where the call sites still fit and fails
-  where they do not; the supported way to change behaviour is a command or a hook, and the
-  supported way to change geometry is a layout.
+  method.  It is supported and it is how the compositor itself is developed; policy is
+  called through symbols between dispatches, so a redefinition takes effect on the next
+  event.  A different lambda list works where the call sites still fit and fails where they
+  do not.  Redefinition is the last resort; a command, a hook or a layout is what to write
+  when the behaviour has a name.
 
-**Load order.**
+**When it runs.**  Command-line flags choose what must exist before anything else -- the
+output, its size, the workspace count -- and the session is created first.  The file is then
+evaluated form by form, before the first frame is presented, and `startup-hook` runs.  A
+definition takes effect on the next dispatch.
 
-```
-read data -> validate -> load plugins -> evaluate lisp config
-          -> resolve binding commands (built-ins + registered) -> apply -> publish
-```
+**Errors and reload.**  A form that signals is reported with file and line; the session
+continues on the previous configuration (or the defaults) unless `--debug-config` asked for
+the debugger.  `reload-config` re-evaluates the file and reapplies the sections:
+declarative state is diffed, applied and rolled back on failure, while definitions are
+redefined and a definition the new file no longer contains stays in the image until restart.
+That asymmetry is deliberate (D140): loading code into a throwaway package and swapping it
+would break every closure and binding that captured the old one, so it would be a rollback
+that does not roll back.  A plugin may define `plugin-unload` to release resources; it runs
+before a reload re-evaluates the file.
 
-`--check-config` reads and validates the data and checks that each `(plugin ...)` file
-exists and lives where plugins live; it does not execute plugin code, because a checker
-that runs what it checks is not a checker.  A plugin that fails to load stops the session
-before any of its state is applied, with the file and the backtrace in the log.
+**Security.**  The config is trusted local code with the compositor's authority, the way
+`init.el` is.  The boundary is the file's ownership and the user's own home directory, not a
+sandbox.  `--check-config` is the guarded path: it reads with the safe reader, checks the
+declarative forms it can see, evaluates nothing, and says so.  The eval channel remains
+separately opt-in and authenticated (§2.2).  A file pasted from a wiki is code; the answer to
+that is a checker and a recoverable startup, not a different language.
 
-**Reload.**  Declarative state is transactional: diff, apply, roll back on failure (D11).
-Code is not undone: reloading a lisp config or a plugin re-evaluates it, redefining what it
-defines, and a definition the new file no longer contains stays in the image until restart.
-That asymmetry is deliberate.  Loading code into a throwaway package and swapping it would
-break every closure and binding that captured the old one, so it would be a rollback that
-does not roll back.  A plugin may define `plugin-unload` (an ordinary function in its
-package) to release resources; it is called before the file is evaluated again.
-
-**Security.**  Lisp config and plugins run with the compositor's full authority, exactly as
-the user's shell does.  They are off by default, on by naming them in the user's own file,
-and reachable by nothing else: the eval channel has its own opt-in and its own
-authentication (§2.2).  The declarative default answers "I pasted a config from the wiki";
-`enable-lisp-config` and `plugin` answer "this is my machine and this is my code".
+**Not built.**  No sandbox, no early-init file, no package manager, no code rollback, and no
+evaluation during `--check-config`.
 
 ## 6. Testing
 

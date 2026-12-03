@@ -517,21 +517,23 @@ Core
       and a headless session that takes real clients (D137)
 - [x] nested and DRM sessions, the seat and device wiring, shutdown that gives the
       screen back, and a state file that remembers each output's workspace (D138)
-- [x] config: safe reader (every `#` macro refused, dedicated package, size and depth
-      caps, line index), a per-section schema with suggestions, and referential checks
-      against the session's workspaces (D139)
-- [ ] config reload: inotify watcher + SIGHUP + `(coppice:reload-config)`, diff-then-apply,
-      atomic rollback
-- [x] config tooling: `--check-config`, `(current-config)`, `(config-schema)` (D139)
+- [x] config checker: a safe reader (every `#` macro refused, dedicated package, size and
+      depth caps, line index) and a per-section schema with suggestions and referential
+      checks, used by `--check-config` (D139)
+- [ ] lisp config (D141): `init.lisp` evaluated in `COPPICE-USER`, the section forms as
+      functions and macros, startup diagnostics that report and recover to the previous
+      state, and `--debug-config`
+- [ ] hooks and advice: `add-hook`/`remove-hook`/`run-hooks` with the v1 hook set, and
+      `advise`/`unadvise` for registered commands and documented generics
+- [ ] plugins: `(load-plugin ...)`, `*plugin-path*`, an ASDF system in the plugin
+      directory, one package per plugin and `plugin-unload`
+- [ ] config reload: inotify watcher + SIGHUP + `(reload-config)`, diff-then-apply for
+      sections and re-evaluation for code, with state rolling back and definitions not
+- [x] config tooling: `(current-config)`, `(config-schema)` (D139)
 - [ ] migration table from Umbriel's TOML keys
-- [ ] lisp config and plugins (D140): `(enable-lisp-config)` evaluated in `coppice-user`,
-      section forms as registering macros, `(plugin "name")` loading a code file into its
-      own package, `define-command` and `(commands)`, layout subclasses as the geometry
-      extension point, `plugin-unload` for resources
-- [ ] reload for code: re-evaluate the lisp config and reloaded plugins after the
-      declarative transaction, with the documented asymmetry (data rolls back, code is
-      redefined and cannot be removed)
-- [ ] an example plugin and the extension API reference in `docs/config-and-control.md`
+- [ ] `define-command` and `(commands)`, layout subclasses as the geometry extension point,
+      and an example plugin with the extension API reference in
+      `docs/config-and-control.md`
 - [ ] package `coppice`: exported command/query functions with docstrings and lambda lists;
       one path shared by keybindings, scripts and the REPL (D14)
 - [ ] control channel: opt-in SLYNK server, 0600 eval socket with peer check, safe-point
