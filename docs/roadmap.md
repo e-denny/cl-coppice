@@ -524,6 +524,14 @@ Core
       atomic rollback
 - [x] config tooling: `--check-config`, `(current-config)`, `(config-schema)` (D139)
 - [ ] migration table from Umbriel's TOML keys
+- [ ] lisp config and plugins (D140): `(enable-lisp-config)` evaluated in `coppice-user`,
+      section forms as registering macros, `(plugin "name")` loading a code file into its
+      own package, `define-command` and `(commands)`, layout subclasses as the geometry
+      extension point, `plugin-unload` for resources
+- [ ] reload for code: re-evaluate the lisp config and reloaded plugins after the
+      declarative transaction, with the documented asymmetry (data rolls back, code is
+      redefined and cannot be removed)
+- [ ] an example plugin and the extension API reference in `docs/config-and-control.md`
 - [ ] package `coppice`: exported command/query functions with docstrings and lambda lists;
       one path shared by keybindings, scripts and the REPL (D14)
 - [ ] control channel: opt-in SLYNK server, 0600 eval socket with peer check, safe-point

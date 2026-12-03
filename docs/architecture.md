@@ -349,6 +349,14 @@ The point of writing this in Lisp. Constraints:
   — and must send `wl_registry.global` to every client.
 - Changing a backend's configuration (mode, scale, layout) goes through the same commit path
   as a normal reconfigure, so a bad reload cannot leave a half-applied output state.
+- User code follows the same rules: a Lisp config and plugins are evaluated between
+  dispatches, define functions and commands in `coppice-user` and one package per plugin,
+  and may redefine existing functions.  Call sites are symbol calls, so a redefinition is
+  visible on the next event (D140, docs/config-and-control.md §5.5).
+- Reload treats data and code differently on purpose.  Declarative state is diffed, applied
+  and rolled back; code is re-evaluated, so a definition the new file no longer contains
+  stays in the image until restart.  A package swap would break the closures and bindings
+  that captured the old definitions, which is a rollback that does not roll back.
 
 ## 9. Dependencies
 

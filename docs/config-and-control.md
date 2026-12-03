@@ -189,8 +189,10 @@ That is the trade: no schema, no sandbox, full power.
   not silently ignored.
 - Referential integrity is checked before applying: command names exist, workspaces exist,
   outputs are connected or marked `:hotplug`.
-- `(enable-lisp-config)` switches to full evaluation for users who want loops and helpers.
-  It is an explicit, documented opt-in: pasting a stranger's config should not execute code.
+- `(enable-lisp-config)` switches to full evaluation for users who want loops, helpers,
+  `defun`, plugins and computed values.  It is an explicit, documented opt-in: pasting a
+  stranger's config should not execute code.  §5.5 defines what code in a config may do and
+  how it is loaded.
 
 ### 5.2 Shape
 
@@ -218,6 +220,19 @@ That is the trade: no schema, no sandbox, full power.
 (startup "waybar")
 (env "MOZ_ENABLE_WAYLAND" "1")
 (control :eval-socket t :deadline 5)
+```
+
+A file that wants to be code says so on its first line, and a file that wants a plugin
+names it; both are explicit steps, so the default shape still executes nothing:
+
+```lisp
+(enable-lisp-config)
+(plugin "media-keys")
+
+(defun workspace-name (index) (if (zerop index) "main" (format nil "~D" index)))
+
+(layout :default :master :master-count (if (wide-screen-p) 2 1))
+(bind "Super+Return" (spawn "kitty"))
 ```
 
 Sections are declarative; nothing in the default dialect has side effects at read time.
@@ -258,6 +273,82 @@ read → validate → resolve references → build desired state
 - Warnings (deprecated key, unconnected output, unknown device) do not abort.
 - `(coppice:current-config)` and `(coppice:config-schema)` are REPL-inspectable: the running
   image is the source of truth.
+
+### 5.5 Extending coppice: functions, redefinition and plugins
+
+**Status:** the design is accepted (D140).  The reader, schema and declarative sections in
+§5.1-§5.4 are implemented (D139); the Lisp mode, plugins and the extension API are the next
+items on the phase 6 roadmap, and this section describes what they will do.
+
+The declarative dialect is the default because a config pasted from a stranger must not
+execute code.  It is not the ceiling: a compositor whose state is an image is meant to be
+extended in the language the image is written in.
+
+**Three levels, each an explicit step.**
+
+1. **Declarative (default).**  Data only, schema-checked, nothing evaluated.
+2. **Lisp config.**  `(enable-lisp-config)` as the first form makes the file code.  It is
+   read by the safe reader, the first form is recognised, and the rest is evaluated in
+   `COPPICE-USER`, a package that uses `COPPICE.CONFIG` for the section forms and `COPPICE`
+   for the commands.  Helpers, loops, `defun`, `defmacro` and computed values live here.
+   The section forms remain available as macros: `bind` quotes its action, so a binding's
+   action is still the data the schema checks, and `layout`/`workspace-layout` evaluate
+   their options so a computed master count works.
+3. **Plugins.**  `(plugin "media-keys")` loads
+   `$XDG_CONFIG_HOME/coppice/plugins/media-keys.lisp` -- or `(plugin "media-keys" :path
+   "...")` -- as code, into its own package (`COPPICE.PLUGIN/MEDIA-KEYS`), once per session,
+   before bindings are resolved.  A plugin is a file, a package and a contract; it is not a
+   dynamic-library ABI and needs no build step.
+
+**What an extension may do.**
+
+- **Define commands.**
+  `(coppice:define-command volume-up (&optional (step 5)) "Raise the volume by STEP." ...)`
+  defines an ordinary function and records its name, lambda list and docstring, so
+  `(coppice:commands)` can list it and the schema can check
+  `(bind "XF86AudioRaiseVolume" (volume-up))` before anything runs.  A command is callable
+  from a binding, the eval channel, a REPL and another command: one path, no registry
+  protocol (D14).
+- **Define a layout.**  Subclass `coppice:layout` and specialize `layout-rectangles`; name
+  the class in the layout section.  The layout seam already carries everything a layout
+  needs, and the geometry is testable without a screen.
+- **Bind hooks.**  Commands and CLOS methods on the documented generic functions
+  (`cf:on-new-toplevel`, the pointer and keyboard hooks) are the v1 hooks.  A plugin that
+  specializes an internal generic is on its own, exactly as a script that reaches into an
+  internal module is (D14 §3).
+- **Redefine a built-in function or method**, including `coppice:focus-window` or a layout
+  method.  The image supports it, it is how the compositor is developed, and it is the
+  documented upgrade path (architecture §8).  The contract is that policy is called through
+  symbols between dispatches, so a redefinition takes effect on the next event.  A
+  redefinition with a different lambda list works where the call sites still fit and fails
+  where they do not; the supported way to change behaviour is a command or a hook, and the
+  supported way to change geometry is a layout.
+
+**Load order.**
+
+```
+read data -> validate -> load plugins -> evaluate lisp config
+          -> resolve binding commands (built-ins + registered) -> apply -> publish
+```
+
+`--check-config` reads and validates the data and checks that each `(plugin ...)` file
+exists and lives where plugins live; it does not execute plugin code, because a checker
+that runs what it checks is not a checker.  A plugin that fails to load stops the session
+before any of its state is applied, with the file and the backtrace in the log.
+
+**Reload.**  Declarative state is transactional: diff, apply, roll back on failure (D11).
+Code is not undone: reloading a lisp config or a plugin re-evaluates it, redefining what it
+defines, and a definition the new file no longer contains stays in the image until restart.
+That asymmetry is deliberate.  Loading code into a throwaway package and swapping it would
+break every closure and binding that captured the old one, so it would be a rollback that
+does not roll back.  A plugin may define `plugin-unload` (an ordinary function in its
+package) to release resources; it is called before the file is evaluated again.
+
+**Security.**  Lisp config and plugins run with the compositor's full authority, exactly as
+the user's shell does.  They are off by default, on by naming them in the user's own file,
+and reachable by nothing else: the eval channel has its own opt-in and its own
+authentication (§2.2).  The declarative default answers "I pasted a config from the wiki";
+`enable-lisp-config` and `plugin` answer "this is my machine and this is my code".
 
 ## 6. Testing
 

@@ -912,6 +912,9 @@ gone; the control surface is exported functions plus a small eval channel.
 - **Config:** `~/.config/coppice/init.lisp` (D11), schema-validated sections, atomic reload
   with rollback, line-numbered diagnostics, `--check-config`, keybind table, per-device
   input settings, output settings. Design in [`docs/config-and-control.md`](docs/config-and-control.md).
+  The declarative default is not the ceiling: a Lisp config (`enable-lisp-config`) and
+  plugins extend the running image with commands, layouts and hooks, and may redefine
+  existing functions (D140, design in §5.5).
 - **Control surface:** package `coppice` of command and query functions, SLYNK for the human
   REPL, and a local eval channel (0600 socket, forms in and printed values out, deadline, no
   debugger) for scripts, bars and tests. No command registry, no JSON protocol, no event bus
