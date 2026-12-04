@@ -138,6 +138,86 @@ which is the value ADJUST-COLUMN-WIDTH writes too."
                     :position (+ x column-width (floor gap 2))
                     :start y :length height))))))
 
+;;; ---------------------------------------------------------------------------
+;;; Consuming and expelling a frame (D155)
+;;; ---------------------------------------------------------------------------
+;;
+;; A column is a list of frames read out of the group's tree; the strip is written back
+;; from the lists, right-nested, because the scrolling layout takes its geometry from the
+;; column widths and not from the tree's ratios.  Rebuilding is what makes these two
+;; operations simple and exact: the columns come out of SCROLLING-COLUMNS, one list is
+;; changed, and the tree is made again in the same order.
+
+(defun scrolling-column-tree (frames)
+  "FRAMES as one column: the frame itself, or a :COLUMN split of them in order."
+  (if (null (rest frames))
+      (first frames)
+      (reduce (lambda (first second)
+                (make-frame-split first second :direction :column :ratio 1/2))
+              frames :from-end t)))
+
+(defun scrolling-set-columns (group columns)
+  "Install COLUMNS, a list of lists of frames, as GROUP's frame tree and return it.
+
+The strip is right-nested :ROW splits, which is the shape SCROLLING-COLUMNS reads back
+as one column per list.  A column of one frame stays that frame, so a single-window
+strip is one frame rather than a split.  The group keeps at least one frame: an empty
+list is refused, because a group with no frame has nowhere for a launch to go."
+  (unless columns
+    (error "a group keeps at least one frame"))
+  (let ((tree (reduce (lambda (first second)
+                        (make-frame-split first second :direction :row :ratio 1/2))
+                      (mapcar #'scrolling-column-tree columns)
+                      :from-end t)))
+    (setf (workspace-frames group) tree)
+    tree))
+
+(defun scrolling-focused-frame (group)
+  "The frame of GROUP holding its focused client, or NIL."
+  (let ((focus (workspace-focused group)))
+    (and focus (workspace-frame-of group focus))))
+
+(defun scrolling-consume-frame (group)
+  "Move GROUP's focused frame into the column before it and return the frame.
+
+The frame becomes the last member of the previous column, so the two windows stack
+vertically and the strip loses a column; the focus stays on the client that moved.  A
+frame in the first column has no column before it -- there is nothing to consume into --
+so nothing happens and NIL is returned, which is what a key bound to this does at the
+left end of the strip."
+  (let* ((columns (scrolling-columns (workspace-frames group)))
+         (frame (scrolling-focused-frame group))
+         (index (and frame (scrolling-column-of columns frame))))
+    (when (and index (plusp index))
+      (let* ((column (nth index columns))
+             (previous (nth (1- index) columns))
+             (remaining (remove frame column :test #'eq))
+             (columns (append (subseq columns 0 (1- index))
+                              (list (append previous (list frame)))
+                              (if remaining (list remaining) '())
+                              (nthcdr (1+ index) columns))))
+        (scrolling-set-columns group columns)
+        frame))))
+
+(defun scrolling-expel-frame (group)
+  "Give GROUP's focused frame a column of its own, after the one it is in, and return it.
+
+A frame that is already alone in its column is a column, so there is nothing to expel
+and NIL is returned; that is what a key bound to this does when the strip is already one
+window per column.  The new column goes immediately after the old one, so expelling
+twice walks a stack out to the right rather than to the end."
+  (let* ((columns (scrolling-columns (workspace-frames group)))
+         (frame (scrolling-focused-frame group))
+         (index (and frame (scrolling-column-of columns frame))))
+    (when (and index (> (length (nth index columns)) 1))
+      (let* ((column (nth index columns))
+             (remaining (remove frame column :test #'eq))
+             (columns (append (subseq columns 0 index)
+                              (list remaining (list frame))
+                              (nthcdr (1+ index) columns))))
+        (scrolling-set-columns group columns)
+        frame))))
+
 (defun adjust-column-width (group delta &optional (layout nil))
   "Widen (positive DELTA) or narrow (negative) GROUP's columns by DELTA pixels.
 

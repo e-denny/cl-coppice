@@ -298,6 +298,10 @@ does not matter; the last name in a key specification is the key itself.")
      :arguments (delta) :keys ((:group . group-name)))
     ("ADJUST-MASTER-RATIO" :function coppice:adjust-master-ratio
      :arguments (delta) :keys ((:group . group-name)))
+    ("CONSUME-FRAME" :function coppice:consume-frame
+     :arguments () :keys ((:group . group-name)))
+    ("EXPEL-FRAME" :function coppice:expel-frame
+     :arguments () :keys ((:group . group-name)))
     ("END-GRAB" :function coppice:end-grab :arguments () :keys ()))
   "The commands a binding action may call.
 

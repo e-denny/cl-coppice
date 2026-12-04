@@ -120,6 +120,8 @@ on a VT -- and START/STOP own the lifetime of both.")
    #:split-region
    #:resize-column
    #:adjust-master-ratio
+   #:consume-frame
+   #:expel-frame
    #:end-grab
    #:workspace
    #:make-workspace
@@ -294,6 +296,9 @@ on a VT -- and START/STOP own the lifetime of both.")
    #:scrolling-column-width
    #:scrolling-share
    #:scrolling-columns
+   #:scrolling-set-columns
+   #:scrolling-consume-frame
+   #:scrolling-expel-frame
    #:scrolling-column-of
    #:scrolling-focus-column
    #:scrolling-column-size

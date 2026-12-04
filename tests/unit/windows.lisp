@@ -551,3 +551,61 @@
           "a fixed region does not grow")
       (ok (eq next (coppice:region-group region "1"))
           "it wraps to the first group"))))
+
+;;; ---------------------------------------------------------------------------
+;;; Consuming and expelling a scrolling column
+;;; ---------------------------------------------------------------------------
+
+(defun scrolling-group-of (&rest columns)
+  "A group whose frames are COLUMNS, each a list of client symbols, laid out by scrolling."
+  (let* ((layout (coppice:make-layout :scrolling))
+         (group (coppice:make-workspace :name "1" :layout layout))
+         (frames (loop for column in columns
+                       collect (loop for client in column
+                                     for frame = (coppice:make-frame)
+                                     do (setf (coppice:frame-stack frame) (list client))
+                                     collect frame))))
+    (coppice:scrolling-set-columns group frames)
+    group))
+
+(defun column-clients (group)
+  "The clients of GROUP's columns, as a list of lists."
+  (loop for column in (coppice:scrolling-columns (coppice:workspace-frames group))
+        collect (loop for frame in column append (coppice:frame-stack frame))))
+
+(deftest consuming-a-frame-stacks-it-into-the-column-before
+  (let ((group (scrolling-group-of '(a) '(b c) '(d))))
+    (setf (coppice:workspace-focused group) 'b)
+    (ok (eq 'b (coppice:frame-shown-client (coppice:scrolling-consume-frame group)))
+        "the focused frame is the one that moves")
+    (ok (equal '((a b) (c) (d)) (column-clients group))
+        "it joins the column before it and the old column loses it")))
+
+(deftest consuming-from-the-first-column-does-nothing
+  (let ((group (scrolling-group-of '(a) '(b))))
+    (setf (coppice:workspace-focused group) 'a)
+    (ok (null (coppice:scrolling-consume-frame group))
+        "there is no column before the first one")
+    (ok (equal '((a) (b)) (column-clients group)) "and the strip is unchanged")))
+
+(deftest consuming-out-of-a-two-frame-column-keeps-the-other-frame
+  (let ((group (scrolling-group-of '(a) '(b c) '(d))))
+    (setf (coppice:workspace-focused group) 'c)
+    (coppice:scrolling-consume-frame group)
+    (ok (equal '((a c) (b) (d)) (column-clients group))
+        "only the focused frame moved, and the column it left still has b")))
+
+(deftest expelling-gives-a-frame-its-own-column-after
+  (let ((group (scrolling-group-of '(a b c) '(d))))
+    (setf (coppice:workspace-focused group) 'b)
+    (ok (eq 'b (coppice:frame-shown-client (coppice:scrolling-expel-frame group)))
+        "b is the frame that moves")
+    (ok (equal '((a c) (b) (d)) (column-clients group))
+        "b becomes the column after the one it left")))
+
+(deftest expelling-a-lone-frame-does-nothing
+  (let ((group (scrolling-group-of '(a) '(b))))
+    (setf (coppice:workspace-focused group) 'b)
+    (ok (null (coppice:scrolling-expel-frame group))
+        "a frame alone in its column is already a column")
+    (ok (equal '((a) (b)) (column-clients group)) "and the strip is unchanged")))

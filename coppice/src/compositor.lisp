@@ -703,6 +703,37 @@ COMPOSITOR defaults to *COMPOSITOR*.  This is the command a binding calls; it is
 same path as FOCUS-WINDOW with :DIRECTION :PREVIOUS."
   (focus-window :direction :previous :compositor compositor))
 
+(defun consume-frame (&key group (compositor *compositor*))
+  "Move the focused frame into the column before it, in a scrolling group.
+
+GROUP is a group, its name, or NIL for the focused region's group, and the frame that
+moves is the one holding the focused client.  The screen is laid out again and the frame
+is returned, or NIL when the frame is already in the first column (there is nothing to
+consume into) or the group's layout is not scrolling.  Expelling is the other direction;
+together they are how a stack of windows becomes a row of columns and back."
+  (let ((group (or (group-designator group compositor)
+                   (current-workspace compositor))))
+    (when (and group (typep (workspace-effective-layout group) 'scrolling))
+      (let ((frame (scrolling-consume-frame group)))
+        (when frame
+          (apply-layout compositor))
+        frame))))
+
+(defun expel-frame (&key group (compositor *compositor*))
+  "Give the focused frame a column of its own, after its column, in a scrolling group.
+
+GROUP is a group, its name, or NIL for the focused region's group.  The focused client's
+frame leaves its column and becomes the next one, so a stack walks out to the right; a
+frame already alone in its column is left alone and NIL is returned.  The screen is laid
+out again and the frame is returned, or NIL when nothing moved."
+  (let ((group (or (group-designator group compositor)
+                   (current-workspace compositor))))
+    (when (and group (typep (workspace-effective-layout group) 'scrolling))
+      (let ((frame (scrolling-expel-frame group)))
+        (when frame
+          (apply-layout compositor))
+        frame))))
+
 (defun resize-column (delta &key group (compositor *compositor*))
   "Widen (positive DELTA pixels) or narrow GROUP's scrolling columns.
 
