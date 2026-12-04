@@ -505,11 +505,17 @@ screen, and `:reapply` does not exist yet (D157).
 
 **A floating frame is outside the tiled tree.**  A group's frames are the tree a layout
 divides plus any floating frames, which the layout never sees: a floating frame keeps its own
-rectangle, cascaded from the region's corner, and sits over the tiles.  The window keeps the
-keyboard, but the slot the next tiled launch fills stays where the user was working, so a
-monocle keeps showing its tile with the dialog above it.  Closing the floating window takes its
-frame with it, because the frame was made for that client and has no slot to keep.  Nothing
-moves or resizes a floating window yet: there is no drag and no binding for it (D156).
+rectangle and sits over the tiles.  A floating window starts at the size its client asked for
+-- the buffer it committed, bounded by its `min`/`max` size hints -- at the region's corner,
+and each one after that is cascaded a little further in.  Super and the left button inside it
+moves it; within eight pixels of an edge or a corner it resizes from there, with the opposite
+edges held still, the rectangle clamped inside the region and no side below 64 pixels.  The
+window keeps the keyboard, but the slot the next tiled launch fills stays where the user was
+working, so a monocle keeps showing its tile with the dialog above it.  A client that moves
+itself from a title bar it drew (`xdg_toplevel.move`) or asks to be resized ends as the same
+rectangle, so the drag is not undone by the next layout pass.  Closing the floating window
+takes its frame with it, because the frame was made for that client and has no slot to keep
+(D156, D158).
 
 **Dragging a boundary.**  Super and the left button within five pixels of a line starts a
 drag: motion writes the line's ratio and the screen follows, and the release leaves the
@@ -520,7 +526,9 @@ are (`LAYOUT-BOUNDARIES`): dwindle's frame splits, master/stack's column divider
 stack exists, and the focused column's right edge in scrolling.  A policy with nothing to
 divide answers nothing, so a press on its boundary stays the client's.  The modifier is
 required because a split has no gap -- a line is the edge of a client's rectangle -- so a
-bare press there belongs to the client.  A region split's ratio is not saved: a region tree
+bare press there belongs to the client.  The same gesture on a **floating window** moves it,
+or resizes it when the press is on an edge or a corner; a floating window is drawn over the
+tiles, so it hears the press before a line behind it.  A region split's ratio is not saved: a region tree
 is configuration, so a restart rebuilds the division from the file (D150-D152).
 
 ```lisp
@@ -540,7 +548,7 @@ clamped to the range the layout accepts.  The commands a binding may call are `q
 region name is checked against the regions the file declares.  Everything else in the image is still reachable from the
 REPL, which is the same call without the binding in front of it.
 
-What exists today (D142-D157): the model, the commands and the configuration.  `(screens)`,
+What exists today (D142-D158): the model, the commands and the configuration.  `(screens)`,
 `(workspaces)`, `(overview)`, `(overview-frames)`, `(split-region ...)`,
 `(workspace-split-frame ...)`, `(workspace-focus-frame ...)`,
 `(workspace-add-window group client :frame frame :float t)`, `(workspace-tiled-frames ...)`,
@@ -551,10 +559,11 @@ What exists today (D142-D157): the model, the commands and the configuration.  `
 registry as a `(layout ...)` type, the `region`, `split`, `group` and `rule` sections that
 build and populate the tree, the pointer drag of a region split's line and of a group's lines
 under dwindle, master/stack and scrolling, the bindings that name a region, a group or a step
-(D150-D154), and the floating frame and the rules that fill it (D156, D157).  What does not: a
-way to move or resize a floating window, a way to name a client or an overview entry, so the
-drag and the overview's commands stay REPL calls, a dragged `master-count` (a count is
-discrete, not a line), a resize cursor over a boundary, the overview's rendering, `:reapply`,
+(D150-D154), the floating frame, the rules that fill it, and the drag that moves and resizes
+it (D156-D158).  What does not: a resize cursor over a boundary or a floating window's edge,
+a way to name a client or an overview entry, so the drag and the overview's commands stay REPL
+calls, a dragged `master-count` (a count is discrete, not a line), keyboard move and resize of
+a floating window, snapping it to a region edge, the overview's rendering, `:reapply`,
 a rule that names an output, a size or a layer surface, a state file that remembers a region
 tree -- structure belongs to the configuration, so a restart rebuilds it from the file -- and a
 session with two outputs walked on a real card.

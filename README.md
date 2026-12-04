@@ -155,7 +155,9 @@ What exists:
   sides follows because a split divides the area a layout is handed (D150); a layout also
   says where its own draggable lines are, so a dwindle split, a master/stack divider and a
   scrolling column's edge can be moved by hand, and each writes the group's own setting
-  rather than the region's layout object (D151, D152). A session is
+  rather than the region's layout object (D151, D152); the same Super-drag moves a floating
+  window and resizes it from an edge or corner, and a client's own `xdg_toplevel.move` or
+  `.resize` request ends as the same rectangle (D156, D158).  A session is
   headless, nested inside another compositor, or on a VT: `coppice:main` nests by default
   when WAYLAND_DISPLAY names a live compositor, and `--headless`/`--nested`/`--drm` choose
   explicitly. A new window joins the focused region's selected group and is tiled

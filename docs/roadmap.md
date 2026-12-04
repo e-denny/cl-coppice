@@ -559,6 +559,9 @@ Layouts
 - [x] a floating frame sits outside the group's tiled tree: it keeps its own cascaded
       rectangle, no policy divides the space for it, and it comes back out with the
       window it was made for (D156)
+- [x] a floating window opens at the size its client asked for, is moved by Super and the
+      left button, and is resized from an edge or corner; a client's own `xdg_toplevel.move`
+      or `.resize` ends as the same rectangle (D158)
 - [x] a dragged region boundary: Super and the left button on a split's line resizes the
       two sides as the pointer moves; the ratio is a proportion, so an output resize keeps
       it, and it is not saved because a region tree is configuration (D150)
@@ -570,7 +573,8 @@ Layouts
       alone (D148, D152)
 - [x] a keyboard command for a master ratio and a column width: a delta argument type,
       `adjust-master-ratio` and `resize-column`, both writing the group's own setting (D154)
-- [ ] a resize cursor over a boundary
+- [ ] a resize cursor over a boundary or a floating window's edge
+- [ ] snapping a floating window to a region edge, and keyboard move/resize
 - [ ] move/resize/swap/focus bindings
 - [x] per-group layout on top of the region's: a group carries its own rule, and a
       `(workspace-layout ...)` by group name reaches both sides of a split; group names and

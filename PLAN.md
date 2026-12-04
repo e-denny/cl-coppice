@@ -989,13 +989,15 @@ group's lines are (D151), and the per-group master ratio and column width it nee
 master/stack and scrolling could answer with their dividers (D152), and the binding dialect's
 keyword arguments (D153), and the region, group and delta argument types that put the split
 screen and the two dividers on keys too (D154), and scrolling's consume and expel (D155), and
-the floating frame that sits outside a group's tiled tree (D156), and the window rules that
-fill it -- app-id or title to region, group, layout and float, first match wins (D157): 113
-tests across the nine slices, 26 more in these two, suite at 828.  Not implemented: a tree
-named separately for each output (there is no `(output ...)` section yet), an argument type
-that names a client or an overview entry, a dragged `master-count`, a resize cursor over a
-boundary, moving or resizing a floating window, a rule that names an output, a size or a layer
-surface, `:reapply`, the overview's rendering, and remembering a region tree in the state file
+the floating frame that sits outside a group's tiled tree (D156), the window rules that fill
+it -- app-id or title to region, group, layout and float, first match wins (D157) -- and the
+Super-drag that moves and resizes a floating window, with a client's own move or resize
+request ending as the same rectangle (D158): 113 tests across the nine slices, 35 more in
+these three, suite at 837.  Not implemented: a tree named separately for each output (there
+is no `(output ...)` section yet), an argument type that names a client or an overview entry,
+a dragged `master-count`, a resize cursor over a boundary or a floating window's edge,
+keyboard move and resize, snapping, a rule that names an output, a size or a layer surface,
+`:reapply`, the overview's rendering, and remembering a region tree in the state file
 (structure belongs to the configuration, D143).
 
 **Exit gate — the daily-driver checklist** (a week of real use)
