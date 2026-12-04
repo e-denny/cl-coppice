@@ -573,7 +573,10 @@ Layouts
       alone (D148, D152)
 - [x] a keyboard command for a master ratio and a column width: a delta argument type,
       `adjust-master-ratio` and `resize-column`, both writing the group's own setting (D154)
-- [ ] a resize cursor over a boundary or a floating window's edge
+- [x] a resize cursor over a boundary or a floating window's edge: the shape is chosen from
+      the same hit test the press uses, shown while the modifier is held, and kept by a drag
+      in flight; the scene's cursor image is replaceable and can outrank a client's (D159)
+- [ ] a themed cursor and `cursor-shape-v1`, so a client can ask for its own arrow shape
 - [ ] snapping a floating window to a region edge, and keyboard move/resize
 - [ ] move/resize/swap/focus bindings
 - [x] per-group layout on top of the region's: a group carries its own rule, and a

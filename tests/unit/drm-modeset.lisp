@@ -3212,6 +3212,48 @@ scene's cursor.  No toplevel, because a cursor image is not a window."
         (ok (= 2 scale) "with the client's buffer scale")
         (ok (and (= 3 hotspot-x) (= 4 hotspot-y)) "and its hotspot")))))
 
+(deftest a-compositors-own-pointer-image-is-reported-with-its-hotspot
+  ;; A resize arrow is centred on the pointer, while the arrow points with its corner, so
+  ;; the plane must be told where the image's hotspot is rather than assuming 0,0 (D159).
+  (with-vt-frames (output compositor :width 200 :height 150)
+    (declare (ignore output))
+    (let* ((scene (headless:compositor-scene compositor))
+           (octets (make-array (* 4 16 16) :element-type '(unsigned-byte 8)
+                                          :initial-element 255)))
+      (cf.scene:set-scene-cursor-image scene octets 16 16 :hotspot-x 8 :hotspot-y 8)
+      (multiple-value-bind (kind image width height scale hotspot-x hotspot-y)
+          (vt::vt-cursor-image compositor)
+        (ok (eq :octets kind) "the compositor's own image is an octet vector")
+        (ok (eq octets image) "and it is the scene's own pixels")
+        (ok (and (= 16 width) (= 16 height)) "at the image's size")
+        (ok (= 1 scale) "in layout coordinates")
+        (ok (and (= 8 hotspot-x) (= 8 hotspot-y))
+            "with the image's own hotspot, which is what centres a resize arrow")))))
+
+(deftest a-compositors-pointer-image-wins-over-a-clients-while-it-overrides
+  (with-vt-frames (output compositor :width 200 :height 150)
+    (declare (ignore output))
+    (let* ((scene (headless:compositor-scene compositor))
+           (buffer (make-instance 'srv:shm-buffer
+                                  :pool (make-mapped-pool 24 24) :offset 0
+                                  :width 24 :height 24
+                                  :stride 96 :format 0))
+           (surface (cursor-image-surface compositor buffer))
+           (octets (make-array (* 4 16 16) :element-type '(unsigned-byte 8)
+                                          :initial-element 255)))
+      (declare (ignore surface))
+      (ok (eq :buffer (nth-value 0 (vt::vt-cursor-image compositor)))
+          "a client's image is what the plane shows while the compositor has nothing to say")
+      (cf.scene:set-scene-cursor-image scene octets 16 16 :hotspot-x 8 :hotspot-y 8)
+      (setf (cf.scene:scene-cursor-override-p scene) t)
+      (multiple-value-bind (kind image)
+          (vt::vt-cursor-image compositor)
+        (ok (eq :octets kind) "the compositor's shape wins while it overrides")
+        (ok (eq octets image) "and it is the compositor's pixels"))
+      (setf (cf.scene:scene-cursor-override-p scene) nil)
+      (ok (eq :buffer (nth-value 0 (vt::vt-cursor-image compositor)))
+          "and the client's image comes back when the override is over"))))
+
 (deftest a-cursor-dma-buf-is-imported-once-and-named-to-the-plane
   (with-vt-frames (output compositor :width 200 :height 150)
     (let* ((device (vt:vt-output-device output))

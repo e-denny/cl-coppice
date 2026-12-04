@@ -474,6 +474,16 @@ space, a visibility flag and a parent.
   the session's own arrow. A client's image is never a scene node (D40) but is drawn from the
   recording the seat keeps, and a nested session owns the picture inside its own window: it blanks
   its parent and draws the client's image, or its own arrow when there is none (D41).
+- **The compositor's own image can be replaced, and can outrank a client's** (D159).
+  `scene:set-scene-cursor-image` swaps the pixels of the scene's cursor node and sets the image's
+  own hotspot, which is what a compositor does when it draws a resize arrow chosen from what is
+  under the pointer; `scene-cursor-override-p` says the compositor's picture is the one to draw
+  even when the client installed one, which is what a gesture that belongs to the compositor
+  asks for. The VT cursor plane reads the same three facts, so a plane and the frame paint the
+  same pointer.
+- **A motion without a grab is a policy hook**: `(defmethod cf:on-pointer-motion ((c my-compositor))
+  ...)`, the motion counterpart of `on-pointer-button`, called before the seat learns who is under
+  the pointer. A grab owns its own motions, so a drag keeps saying what it is doing.
 - **A resize moves the edge it grabbed, and the dragged edge leads**: `cf.grab` records the edge
   opposite the dragged one and puts the node back so that edge stays still. The placement happens
   twice, on purpose: on every motion at *the size the drag asked for* (`place-anchored`), so the

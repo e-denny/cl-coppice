@@ -84,7 +84,10 @@ follows the clients.  WORKSPACE-COUNT must be positive.  Returns the output."
    ;; plist naming a match and a destination; ON-NEW-TOPLEVEL is what reads them, and
    ;; they live here rather than being reached through CONFIG so that placement never
    ;; depends on which configuration object is current.
-   (rules :initform nil :accessor compositor-rules))
+   (rules :initform nil :accessor compositor-rules)
+   ;; The pointer picture this compositor is drawing, as a shape keyword: :ARROW when it
+   ;; leaves the pointer to the client's image or to the scene's own arrow (CURSOR.lisp).
+   (cursor-shape :initform :arrow :accessor compositor-cursor-shape))
   (:documentation
    "A headless compositor whose placement policy is regions, groups and frames.
 

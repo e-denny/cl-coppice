@@ -440,7 +440,8 @@ superseded commits what it had done rather than losing it, so REASON is not cons
                 (commit-floating-rect compositor client
                                       (list (scene:node-x node) (scene:node-y node)
                                             (third rect) (fourth rect))))))))
-      (apply-layout compositor))))
+      (apply-layout compositor)
+      (update-cursor-shape compositor))))
 
 (defmethod cf.grab:grab-ended :after ((grab cf.grab:resize-grab) reason)
   "A client-requested resize of a floating window becomes the frame's rectangle.
@@ -458,7 +459,79 @@ next layout pass asks for.  A tiled window is put back by the layout pass as abo
                                 (list (scene:node-x node) (scene:node-y node)
                                       (cf.grab:resize-grab-requested-width grab)
                                       (cf.grab:resize-grab-requested-height grab)))))
-      (apply-layout compositor))))
+      (apply-layout compositor)
+      (update-cursor-shape compositor))))
+
+;;; ---------------------------------------------------------------------------
+;;; What the pointer looks like
+;;;
+;; A ring around a line or a window edge is a promise about the next press, so the picture
+;; is chosen from the same hit tests the press uses: no second idea of where a boundary is.
+;; ---------------------------------------------------------------------------
+
+(defun cursor-shape-at (compositor x y)
+  "The shape the pointer should have at (X, Y): the gesture under it, or :ARROW.
+
+A floating window is over the tiles, so its edges are asked first: a corner is a diagonal
+arrow, one edge its axis, and the body of the window the four-way move arrow.  A boundary
+line is a resize arrow on its axis.  Anything else is the arrow, because the press there
+belongs to the client."
+  (let ((floating (floating-frame-at compositor x y)))
+    (if floating
+        (cursor-shape-for-edges (floating-edges (getf floating :rect) x y))
+        (let ((boundary (boundary-at compositor x y)))
+          (if boundary
+              (cursor-shape-for-axis (getf boundary :axis))
+              :arrow)))))
+
+(defun update-cursor-shape (compositor)
+  "Show the shape the gesture under the pointer would use, and return it.
+
+The gesture needs the modifier (D150, D158), so a shape is shown only while it is held: a
+resize arrow without the modifier would promise a press that the client receives.  Nothing
+happens when nothing is under the pointer, which is the arrow."
+  (set-cursor-shape (if (drag-modifier-p compositor)
+                        (cursor-shape-at compositor
+                                         (cf:compositor-cursor-x compositor)
+                                         (cf:compositor-cursor-y compositor))
+                        :arrow)
+                    compositor))
+
+(defmethod cf:on-pointer-motion ((compositor coppice-compositor))
+  "A motion over a boundary or a floating edge shows what the press would do.
+
+The shape is decided before the seat hears the motion, so the picture and the hit test
+that a press would use are the same arithmetic.  The keys decide the modifier, and a
+modifier pressed while the pointer rests does not reach here: the shape changes on the
+next motion, which is the event a person produces before pressing anyway."
+  (update-cursor-shape compositor))
+
+(defmethod cf.grab:grab-motion :before ((grab boundary-grab) x y)
+  "A boundary drag keeps its arrow while the button is down, modifier or no modifier."
+  (declare (ignore x y))
+  (set-cursor-shape (cursor-shape-for-axis (getf (boundary-grab-boundary grab) :axis))
+                    (boundary-grab-compositor grab)))
+
+(defmethod cf.grab:grab-motion :before ((grab floating-grab) x y)
+  "A floating drag keeps the shape it started with: the move arrow or the corner's."
+  (declare (ignore x y))
+  (set-cursor-shape (if (eq (floating-grab-mode grab) :move)
+                        :move
+                        (cursor-shape-for-edges (floating-grab-edges grab)))
+                    (floating-grab-compositor grab)))
+
+(defmethod cf.grab:grab-ended :after ((grab boundary-grab) reason)
+  "When a boundary drag ends, the pointer goes back to what it is over now.
+
+The release is consumed by the grab, so ON-POINTER-BUTTON never sees it; this is where
+the arrow, or the shape the pointer would have without a drag, comes back."
+  (declare (ignore reason))
+  (update-cursor-shape (boundary-grab-compositor grab)))
+
+(defmethod cf.grab:grab-ended :after ((grab floating-grab) reason)
+  "A floating drag's release asks the pointer what it is over, like a boundary's."
+  (declare (ignore reason))
+  (update-cursor-shape (floating-grab-compositor grab)))
 
 (defmethod cf:on-pointer-button ((compositor coppice-compositor) button state)
   "Super and the left button drag a floating window or a boundary; everything else is the client's.
@@ -471,20 +544,25 @@ until then, which is why a client never sees a press it should not act on.  A pr
 is on neither, or without the modifier, takes the framework's path -- focus what is
 under the pointer and let the client hear the click.  A drag-and-drop in flight owns the
 pointer, so the press belongs to the drag that is carrying something."
-  (if (and (eq button :left) (eq state :pressed)
-           (not (srv:data-drag-active-p (cf:compositor-seat compositor)))
-           (drag-modifier-p compositor))
-      (let* ((x (cf:compositor-cursor-x compositor))
-             (y (cf:compositor-cursor-y compositor))
-             (floating (floating-frame-at compositor x y)))
-        (cond
-          (floating (begin-floating-grab compositor floating x y) t)
-          (t
-           (let ((boundary (boundary-at compositor x y)))
-             (if boundary
-                 (progn (begin-boundary-grab compositor boundary x y) t)
-                 (call-next-method))))))
-      (call-next-method)))
+  (prog1
+      (if (and (eq button :left) (eq state :pressed)
+               (not (srv:data-drag-active-p (cf:compositor-seat compositor)))
+               (drag-modifier-p compositor))
+          (let* ((x (cf:compositor-cursor-x compositor))
+                 (y (cf:compositor-cursor-y compositor))
+                 (floating (floating-frame-at compositor x y)))
+            (cond
+              (floating (begin-floating-grab compositor floating x y) t)
+              (t
+               (let ((boundary (boundary-at compositor x y)))
+                 (if boundary
+                     (progn (begin-boundary-grab compositor boundary x y) t)
+                     (call-next-method))))))
+          (call-next-method))
+    ;; A release ends the drag, so the picture goes back to what the pointer is over now;
+    ;; a press that started a drag keeps the shape it started with.
+    (when (eq state :released)
+      (update-cursor-shape compositor))))
 
 (defun end-grab (&optional (compositor *compositor*))
   "End the pointer interaction COMPOSITOR is in and return true when one ended.

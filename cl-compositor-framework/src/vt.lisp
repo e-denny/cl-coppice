@@ -1586,15 +1586,21 @@ pointer, as every refusal in this area does."
 
 Returns one of
   (values :buffer POINTER STRIDE WIDTH HEIGHT BUFFER-SCALE HOTSPOT-X HOTSPOT-Y)
-  (values :octets OCTETS WIDTH HEIGHT 1 0 0)
+  (values :octets OCTETS WIDTH HEIGHT 1 HOTSPOT-X HOTSPOT-Y)
   (values NIL)                                   -- nothing to show, or not showable.
 
 The two shapes are the two things a cursor can be: a client's shared-memory buffer,
-which is copied row by row straight out of its mapping, and the built-in arrow, which
-is ours and is an octet vector already.  A dma-buf cursor or a turned one answers NIL
-rather than being approximated: the software path draws those correctly."
+which is copied row by row straight out of its mapping, and the image the compositor
+owns, which is an octet vector already.  A dma-buf cursor or a turned one answers NIL
+rather than being approximated: the software path draws those correctly.
+
+The compositor's own image is preferred while the scene says it overrides the client's,
+which is how a resize arrow chosen from what is under the pointer reaches the plane too;
+its hotspot is the image's, so a centred shape stays centred.  A plane that drew a
+different picture from the frame would be a pointer that changes when the plane gives up."
   (let* ((scene (headless:compositor-scene compositor))
-         (surface (scene:scene-cursor-surface scene)))
+         (surface (scene:scene-cursor-surface scene))
+         (own-image (scene:scene-cursor-override-p scene)))
     (cond
       ;; Visibility first, for both shapes: the compositor says whether a pointer is
       ;; seen at all (a nested session's parent draws one), and a plane that
@@ -1602,6 +1608,7 @@ rather than being approximated: the software path draws those correctly."
       ;; pointer on the screen while the frame was told to paint none -- the "stuck
       ;; pointer" shape the mover exists to avoid.
       ((and (headless:compositor-cursor-visible-p compositor)
+            (not own-image)
             (scene:client-cursor-usable-p surface)
             (zerop (or (srv:surface-buffer-transform surface) 0)))
        (let ((buffer (srv:surface-current-buffer surface)))
@@ -1629,7 +1636,8 @@ rather than being approximated: the software path draws those correctly."
        (let ((cursor (scene:scene-cursor scene)))
          (values :octets (scene:image-node-octets cursor)
                  (scene:node-width cursor) (scene:node-height cursor)
-                 1 0 0)))
+                 1 (scene:scene-cursor-image-hotspot-x scene)
+                 (scene:scene-cursor-image-hotspot-y scene))))
       (t (values nil)))))
 
 (defun vt-output-cursor-mover (output compositor)
@@ -1749,7 +1757,7 @@ call would cons per motion (docs/memory-and-rendering.md §11)."
                                 scanout scratch device-width device-height))))))
                (:octets
                 ;; first = octets, second/third = width/height, fourth = scale,
-                ;; fifth/sixth = the hotspot (always 0,0 for the arrow).
+                ;; fifth/sixth = the image's hotspot (the middle of a resize arrow).
                 (place second third fourth fifth sixth
                        (lambda (device-width device-height)
                          (if (and (= device-width second) (= device-height third))

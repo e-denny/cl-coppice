@@ -780,7 +780,10 @@ framework's `desktop_view_at' (docs/framework.md §4), one layer deep."
 
 Pointer focus follows the *pointer*, not the keyboard: moving across a window sends
 it enter and motion without moving the keys, because a hover must not steal focus and
-a click must not require one."
+a click must not require one.  The compositor's policy hears the motion first
+(ON-POINTER-MOTION), so a pointer whose picture depends on what is under it is decided
+before the client is told anything."
+  (on-pointer-motion compositor)
   (let ((seat (compositor-seat compositor)))
     (multiple-value-bind (surface x y) (surface-under-cursor compositor)
       (cond
@@ -1257,6 +1260,22 @@ outside' really does mean 'there is no pointer any more'."
 ;; click-to-raise compositor has to raise before the client redraws.  So the decision
 ;; is a generic function dispatched on the compositor, like ON-NEW-TOPLEVEL, and a
 ;; policy is added by subclassing.
+
+(defgeneric on-pointer-motion (compositor)
+  (:documentation
+   "The pointer moved over COMPOSITOR while no grab is active.
+
+This is the motion counterpart of ON-POINTER-BUTTON: a policy that changes what the
+pointer looks like, or what a hover means, gets one call per motion rather than having
+to watch the seat.  The pointer's position is COMPOSITOR-CURSOR-X and -Y, and the seat
+has not been told who is under it yet, so a policy may still change the answer.  The
+default method does nothing.
+
+A motion that a grab owns does not come here: the grab decides, and a grab that owns
+the pointer's picture says so itself.")
+  (:method ((compositor headless-compositor))
+    (declare (ignore compositor))
+    nil))
 
 (defgeneric on-pointer-button (compositor button state)
   (:documentation

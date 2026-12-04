@@ -1537,3 +1537,100 @@ which is the link WL_COMPOSITOR.CREATE_SURFACE makes in a real session."
       (cf:inject-pointer-button compositor :left :released)
       (ok (equal '(0 0) (node-position surface))
           "but the layout owns a tile's place, so the pass puts it back"))))
+
+;;; ---------------------------------------------------------------------------
+;;; What the pointer looks like (D159)
+;;; ---------------------------------------------------------------------------
+;;
+;; The shapes themselves are images, so a test checks their size and hotspot; what matters
+;; more is which one is chosen, and that it is chosen only while the gesture it announces
+;; would actually happen.
+
+(deftest every-resize-shape-is-a-sixteen-pixel-image-centred-on-the-pointer
+  (dolist (shape '(:ew :ns :nwse :nesw :move))
+    (multiple-value-bind (octets width height hotspot-x hotspot-y)
+        (coppice:cursor-image shape)
+      (ok (= (* 4 16 16) (length octets))
+          (format nil "~S is 16 by 16 pixels of four bytes" shape))
+      (ok (and (= 16 width) (= 16 height)) (format nil "~S is 16 by 16" shape))
+      (ok (and (= 8 hotspot-x) (= 8 hotspot-y))
+          (format nil "~S is centred on the pointer" shape))
+      (ok (some #'plusp octets) (format nil "~S has opaque pixels" shape))))
+  (multiple-value-bind (octets width height hotspot-x hotspot-y)
+      (coppice:cursor-image :arrow)
+    (ok (and (= 16 width) (= 16 height) (= 0 hotspot-x) (= 0 hotspot-y))
+        "the arrow points with its corner, as the framework draws it")
+    (ok (some #'plusp octets) "and has opaque pixels")))
+
+(deftest two-different-shapes-are-two-different-pictures
+  (ok (not (equalp (coppice:cursor-image :ew) (coppice:cursor-image :ns)))
+      "the horizontal and vertical arrows differ")
+  (ok (not (equalp (coppice:cursor-image :nwse) (coppice:cursor-image :nesw)))
+      "and the two diagonals differ")
+  (ok (eq (nth-value 0 (coppice:cursor-image :ew))
+          (nth-value 0 (coppice:cursor-image :ew)))
+      "a shape is built once and kept"))
+
+(deftest the-pointer-shows-a-resize-arrow-over-a-boundary
+  (with-coppice (compositor :width 800 :height 600)
+    (apply-rule-config compositor "(region left :groups (\"1\"))
+(region right :groups (\"1\"))
+(split :row 1/2 left right)")
+    (let ((scene (cf:compositor-scene compositor)))
+      (cf:inject-key compositor "Super_L" :pressed)
+      (cf:inject-pointer-motion compositor 400 300)
+      (ok (eq :ew (coppice:compositor-cursor-shape compositor))
+          "a vertical line is a horizontal arrow")
+      (ok (eq t (scene:scene-cursor-override-p scene))
+          "the compositor's picture wins over a client's, because the gesture is its own")
+      (ok (equalp (nth-value 0 (coppice:cursor-image :ew))
+                  (scene:bitmap-node-octets (scene:scene-cursor scene)))
+          "and it is the shape the scene is drawing")
+      (cf:inject-key compositor "Super_L" :released)
+      (cf:inject-pointer-motion compositor 401 300)
+      (ok (eq :arrow (coppice:compositor-cursor-shape compositor))
+          "without the modifier the arrow is back, because the press would be the client's")
+      (ok (null (scene:scene-cursor-override-p scene))
+          "and a client's own cursor is drawn again"))))
+
+(deftest the-pointer-shows-a-shape-for-each-edge-and-corner-of-a-floating-window
+  (with-coppice (compositor :width 800 :height 600)
+    (apply-rule-config compositor "(rule :app-id \"dialog\" :float t)")
+    (launch-a-floating-window compositor)
+    (cf:inject-key compositor "Super_L" :pressed)
+    (flet ((shape-at (x y)
+             (cf:inject-pointer-motion compositor x y)
+             (coppice:compositor-cursor-shape compositor)))
+      (ok (eq :ew (shape-at 1 75)) "the left edge resizes horizontally")
+      (ok (eq :ew (shape-at 199 75)) "the right edge too")
+      (ok (eq :ns (shape-at 100 1)) "the top edge resizes vertically")
+      (ok (eq :ns (shape-at 100 149)) "the bottom edge too")
+      (ok (eq :nwse (shape-at 1 1)) "the top-left corner resizes both ways")
+      (ok (eq :nesw (shape-at 199 1)) "so does the top-right")
+      (ok (eq :move (shape-at 100 75)) "and the body of the window moves it")
+      (ok (eq :arrow (shape-at 600 500)) "the bare region has no gesture"))
+    (cf:inject-key compositor "Super_L" :released)))
+
+(deftest the-pointer-has-no-shape-without-the-modifier
+  (with-coppice (compositor :width 800 :height 600)
+    (apply-rule-config compositor "(rule :app-id \"dialog\" :float t)")
+    (launch-a-floating-window compositor)
+    (cf:inject-pointer-motion compositor 1 75)
+    (ok (eq :arrow (coppice:compositor-cursor-shape compositor))
+        "over a floating window's edge, without Super, the pointer is the client's")))
+
+(deftest a-drag-keeps-its-arrow-while-the-button-is-down
+  (with-coppice (compositor :width 800 :height 600)
+    (apply-rule-config compositor "(region left :groups (\"1\"))
+(region right :groups (\"1\"))
+(split :row 1/2 left right)")
+    (cf:inject-key compositor "Super_L" :pressed)
+    (cf:inject-pointer-motion compositor 400 300)
+    (cf:inject-pointer-button compositor :left :pressed)
+    (cf:inject-key compositor "Super_L" :released)
+    (cf:inject-pointer-motion compositor 450 300)
+    (ok (eq :ew (coppice:compositor-cursor-shape compositor))
+        "the grab owns the pointer, so its arrow stays even after the modifier is let go")
+    (cf:inject-pointer-button compositor :left :released)
+    (ok (eq :arrow (coppice:compositor-cursor-shape compositor))
+        "and the release asks the pointer what it is over now")))

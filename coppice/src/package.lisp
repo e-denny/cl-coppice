@@ -97,6 +97,10 @@ on a VT -- and START/STOP own the lifetime of both.")
    #:compositor-config
    #:compositor-config-bindings
    #:compositor-rules
+   #:compositor-cursor-shape
+   #:set-cursor-shape
+   #:cursor-image
+   #:cursor-shape-for-edges
    #:default-config-file
    #:parse-config
    #:check-config

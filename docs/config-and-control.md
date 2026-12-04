@@ -528,7 +528,10 @@ divide answers nothing, so a press on its boundary stays the client's.  The modi
 required because a split has no gap -- a line is the edge of a client's rectangle -- so a
 bare press there belongs to the client.  The same gesture on a **floating window** moves it,
 or resizes it when the press is on an edge or a corner; a floating window is drawn over the
-tiles, so it hears the press before a line behind it.  A region split's ratio is not saved: a region tree
+tiles, so it hears the press before a line behind it.  The pointer says so while Super is
+held: a double arrow on a line's axis, the diagonal at a floating window's corner, a
+four-way arrow on its body, and an arrow everywhere else -- a shape only while the gesture
+would happen, because without the modifier the press is the client's (D159).  A region split's ratio is not saved: a region tree
 is configuration, so a restart rebuilds the division from the file (D150-D152).
 
 ```lisp
@@ -560,9 +563,9 @@ registry as a `(layout ...)` type, the `region`, `split`, `group` and `rule` sec
 build and populate the tree, the pointer drag of a region split's line and of a group's lines
 under dwindle, master/stack and scrolling, the bindings that name a region, a group or a step
 (D150-D154), the floating frame, the rules that fill it, and the drag that moves and resizes
-it (D156-D158).  What does not: a resize cursor over a boundary or a floating window's edge,
-a way to name a client or an overview entry, so the drag and the overview's commands stay REPL
-calls, a dragged `master-count` (a count is discrete, not a line), keyboard move and resize of
+it (D156-D158).  What does not: a themed cursor or `cursor-shape-v1`, so
+a client cannot ask for an arrow of its own, a way to name a client or an overview entry, so
+the drag and the overview's commands stay REPL calls, a dragged `master-count` (a count is discrete, not a line), keyboard move and resize of
 a floating window, snapping it to a region edge, the overview's rendering, `:reapply`,
 a rule that names an output, a size or a layer surface, a state file that remembers a region
 tree -- structure belongs to the configuration, so a restart rebuilds it from the file -- and a

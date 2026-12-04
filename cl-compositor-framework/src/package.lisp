@@ -566,6 +566,9 @@ Policy stays outside: this package knows nothing about seats, toplevels or focus
    #:scene-clear-overlay
    #:scene-cursor
    #:scene-cursor-visible-p
+   #:scene-cursor-image-hotspot-x
+   #:scene-cursor-image-hotspot-y
+   #:scene-cursor-override-p
    #:scene-cursor-drawn-elsewhere-p
    #:scene-cursor-surface
    #:scene-cursor-hotspot-x
@@ -633,7 +636,8 @@ Policy stays outside: this package knows nothing about seats, toplevels or focus
    ;; The built-in cursor
    #:+cursor-width+
    #:+cursor-height+
-   #:make-cursor-image))
+   #:make-cursor-image
+   #:set-scene-cursor-image))
 
 (defpackage #:cf.grab
   (:use #:cl)
@@ -1353,6 +1357,7 @@ the INJECT-* calls stand in for an input device.")
    #:surface-under-cursor
    #:update-pointer
    #:on-pointer-button
+   #:on-pointer-motion
    #:window-node-p
    #:surface-scene-node
    #:surface-pointer-image-p
@@ -1667,6 +1672,7 @@ START-SWITCHER; ADVANCE-SWITCHER lets its own policy move the selection.")
                 #:surface-under-cursor
                 #:update-pointer
                 #:on-pointer-button
+                #:on-pointer-motion
                 #:window-node-p
                 #:surface-scene-node
                 #:compositor-grab
@@ -1829,6 +1835,7 @@ defines it.")
    #:surface-under-cursor
    #:update-pointer
    #:on-pointer-button
+   #:on-pointer-motion
    #:window-node-p
    #:surface-scene-node
    #:compositor-grab

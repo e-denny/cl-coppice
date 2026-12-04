@@ -89,7 +89,7 @@ there is nothing to see."))
 letterboxing when an output's aspect ratio and a fullscreen client's differ."))
 
 (defclass bitmap-node (scene-node)
-  ((octets :initarg :octets :reader bitmap-node-octets)
+  ((octets :initarg :octets :accessor bitmap-node-octets)
    ;; The bitmap's own pixel size, which is not always the size it is drawn: the
    ;; cursor is 16x16 pixels and is drawn 32x32 at scale 2, while a snapshot is
    ;; taken at the size it will be drawn, so the two agree.
@@ -335,6 +335,16 @@ override this method."
    (cursor-surface :initform nil :accessor scene-cursor-surface)
    (cursor-hotspot-x :initform 0 :accessor scene-cursor-hotspot-x)
    (cursor-hotspot-y :initform 0 :accessor scene-cursor-hotspot-y)
+   ;; The image the *compositor* owns and draws as the pointer -- the built-in arrow,
+   ;; or a resize arrow chosen from what is under the pointer -- and where its hotspot
+   ;; sits inside the image.  Separate from the client's hotspot above because the two
+   ;; pictures have different anchors: an arrow points with its corner, a resize arrow
+   ;; is centred on the pointer.  CURSOR-OVERRIDE-P says the compositor's image is the
+   ;; one to draw even when a client has installed one, which is what a gesture the
+   ;; compositor owns asks for (D159).
+   (cursor-image-hotspot-x :initform 0 :accessor scene-cursor-image-hotspot-x)
+   (cursor-image-hotspot-y :initform 0 :accessor scene-cursor-image-hotspot-y)
+   (cursor-override-p :initform nil :accessor scene-cursor-override-p)
    ;; Layout coordinate -> device pixel.  The tree, its positions, its sizes and
    ;; everything the compositor decides stay in layout coordinates; this is the
    ;; one number that turns them into the target's pixels.
@@ -367,6 +377,23 @@ other nodes.  Returns the scene."
                                 :height +cursor-height+)))
     (make-instance 'scene :width width :height height :scale scale
                           :root root :overlay overlay :cursor cursor)))
+
+(defun set-scene-cursor-image (scene octets width height &key hotspot-x hotspot-y)
+  "Make OCTETS, WIDTH x HEIGHT layout pixels, the pointer image SCENE draws itself.
+
+The compositor owns this image: it is what is drawn when no client has installed a
+cursor, and what is drawn instead of a client's while the scene's CURSOR-OVERRIDE-P is
+true.  HOTSPOT-X and HOTSPOT-Y default to 0, so an image drawn like the built-in arrow
+points with its top-left corner; a resize arrow gives the centre of its 16x16 box and
+therefore sits under the pointer.  Replacing the pixels in place is the whole operation
+because a cursor is composited last and has no children.  Returns SCENE."
+  (let ((cursor (scene-cursor scene)))
+    (setf (bitmap-node-octets cursor) octets
+          (node-width cursor) width
+          (node-height cursor) height
+          (scene-cursor-image-hotspot-x scene) (or hotspot-x 0)
+          (scene-cursor-image-hotspot-y scene) (or hotspot-y 0))
+    scene))
 
 (defun scene-region (scene index)
   "Return scratch region number INDEX for SCENE, created on first use and reused
@@ -791,7 +818,8 @@ resampled to some other size; it stays an arrow."
       ;; A backend that draws the pointer itself -- a cursor plane -- must not
       ;; get a second one painted into the frame under it, whichever kind it is.
       ((scene-cursor-drawn-elsewhere-p scene) nil)
-      ((client-cursor-usable-p surface)
+      ((and (not (scene-cursor-override-p scene))
+            (client-cursor-usable-p surface))
        (let* ((buffer (surface-current-buffer surface))
               (buffer-scale (max 1 (or (surface-buffer-scale surface) 1)))
               (transform (or (surface-buffer-transform surface) 0))
@@ -825,8 +853,8 @@ resampled to some other size; it stays an arrow."
        (%make-draw-item
         :node cursor
         :kind :image
-        :x (scale-coordinate (node-x cursor) scale)
-        :y (scale-coordinate (node-y cursor) scale)
+        :x (scale-coordinate (- (node-x cursor) (scene-cursor-image-hotspot-x scene)) scale)
+        :y (scale-coordinate (- (node-y cursor) (scene-cursor-image-hotspot-y scene)) scale)
         :width (scale-length (node-width cursor) scale)
         :height (scale-length (node-height cursor) scale)
         :octets (image-node-octets cursor)
