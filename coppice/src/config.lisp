@@ -252,10 +252,14 @@ have to edit the file rather than the type.")
     (:group
      :positional ((:region . region-name) (:name . group-name))
      :keys ((:layout . layout-form) ,@*layout-keys*))
+    (:output
+     :positional ((:name . output-name))
+     :keys ())
     (:rule
      :positional ()
      :keys ((:app-id . app-id)
             (:title . title-string)
+            (:output . output-name)
             (:region . region-name)
             (:workspace . group-name)
             (:float . boolean)
@@ -273,7 +277,14 @@ expected and, where possible, what was probably meant.  A (region ...) section d
 a leaf of the screen, a (split ...) joins two regions into a tree, a (group ...) names a
 group of a region and may give it its own layout, and a (rule ...) names a window by its
 application id or title and says where it goes; a region and a group take the same
-layout options a (layout ...) section does, because they end in the same object.")
+layout options a (layout ...) section does, because they end in the same object.
+
+An (output ...) section is the one whose body is more sections rather than keys: its one
+argument is the output's name and the rest of the form is a list of region, split and
+group sections, which are checked together as that output's tree.  The entry here says so
+-- one positional argument, no keys -- and PARSE-CONFIG is what reads the body, because a
+schema of positional arguments and keys cannot describe a section that contains sections
+(D162).")
 
 (defparameter *modifier-names*
   `(("ALT" . ,input:+modifier-mod1+)
@@ -493,6 +504,17 @@ was found, and FILE and LINE locate it for the report."
          (unless (and name (plusp (length name)))
            (wrong "a region name such as :left"))
          (string-downcase name)))
+      (output-name
+       (let ((name (name-string value)))
+         (unless (and name (plusp (length name)))
+           (config-fail (format nil "~A ~A must name an output, and ~S is not a name"
+                                key section value)
+                        :file file :line line
+                        :expected "an output name such as \"eDP-1\"" :got value))
+         ;; Kept as written: a connector name is a label, and the comparison that
+         ;; matters is case-insensitive, so downcasing here would only lose the
+         ;; spelling the person sees on the monitor.
+         (string-trim " " name)))
       (app-id
        (unless (and (stringp value) (plusp (length value)))
          (wrong "an application id such as \"firefox\""))
@@ -837,6 +859,11 @@ for anything the schema does not allow."
                                                               (symbol-name (first e)))
                                                             *schema*))))
                            (and close (format nil "did you mean (~A ...)?" close)))))
+    (when (string-equal section-name "output")
+      (config-fail
+       "an (output ...) block belongs at the top level, not inside another section"
+       :file file :line line :form form
+       :hint "its body is a list of regions, splits and groups, and only a top-level block has one"))
     (let* ((positionals (getf (rest entry) :positional))
            (given (rest form)))
       (when (< (length given) (length positionals))
@@ -918,6 +945,7 @@ for anything the schema does not allow."
                             :hint (closest-from workspace known-workspaces)))
              (list :kind :rule :line line
                    :app-id app-id :title title
+                   :output (getf options :output)
                    :region (getf options :region)
                    :workspace workspace
                    :float (getf options :float)
@@ -994,7 +1022,7 @@ person who wrote it."
     (:split (append (placed-region-names (getf tree :first))
                     (placed-region-names (getf tree :second))))))
 
-(defun check-region-forms (regions splits group-sections file)
+(defun check-region-forms (regions splits group-sections file &optional output)
   "Check the region, split and group sections together and return the tree they describe.
 
 REGIONS is the file's region descriptions, SPLITS its top-level split descriptions and
@@ -1002,9 +1030,14 @@ GROUP-SECTIONS its group descriptions.  A group section also adds its group to t
 region it names, so a file may declare a region's groups with :groups or one (group ...)
 at a time.  The split sections must form exactly one tree that places every declared
 region exactly once, because a region that nothing places has no rectangle and a region
-placed twice would be two regions with one name.  Returns two values: the tree
-description, or NIL when the file describes no regions, and an alist from a region name
-to ((group name . layout spec) ...) for the groups that named a layout."
+placed twice would be two regions with one name.
+
+OUTPUT, when given, is the name of the output these sections describe; it is part of the
+group-layout key, so (group main \"1\" :layout ...) means the group of MAIN on that output
+and does not collide with a region of the same name on another one.  Returns two values:
+the tree description, or NIL when the file describes no regions, and an alist from an
+(output name . region name) key to ((group name . layout spec) ...) for the groups that
+named a layout."
   (let ((group-layouts '())
         (tree nil))
     (when (and group-sections (null regions))
@@ -1030,12 +1063,13 @@ to ((group name . layout spec) ...) for the groups that named a layout."
                        :expected (region-names regions)
                        :hint (closest-from region-key (region-names regions))))
         (let* ((name (getf section :name))
-               (entry (assoc region-key group-layouts :test #'string-equal)))
+               (key (cons output region-key))
+               (entry (assoc key group-layouts :test #'equal)))
           (unless (member name (getf description :group-names) :test #'string-equal)
             (setf (getf description :group-names)
                   (append (getf description :group-names) (list name))))
           (unless entry
-            (setf entry (list region-key)
+            (setf entry (list key)
                   group-layouts (append group-layouts (list entry))))
           (when (getf section :spec)
             (setf (cdr entry) (append (cdr entry)
@@ -1094,6 +1128,11 @@ to ((group name . layout spec) ...) for the groups that named a layout."
                       :reader config-workspace-layouts)
    (regions :initarg :regions :initform nil :reader config-regions)
    (region-tree :initarg :region-tree :initform nil :reader config-region-tree)
+   ;; One entry per (output ...) block, in file order: the output's name, the region
+   ;; descriptions that block declares, the tree that places them and the group layouts
+   ;; it gives.  A file with no (output ...) blocks leaves this NIL and uses REGIONS and
+   ;; REGION-TREE for every output (D162).
+   (outputs :initarg :outputs :initform nil :reader config-outputs)
    (group-layouts :initarg :group-layouts :initform nil :reader config-group-layouts)
    (rules :initarg :rules :initform nil :reader config-rules)
    (bindings :initarg :bindings :initform nil :reader config-bindings)
@@ -1106,7 +1145,10 @@ for the built-in default.  WORKSPACE-LAYOUTS is an alist from workspace name to 
 layout specification.  REGIONS is the list of region descriptions in file order, each a
 plist of :NAME, :GROUPING, :LIFECYCLE, :MINIMUM, :GROUP-NAMES and :SPEC; REGION-TREE is
 the split tree that places them, whose leaves name the regions by :NAME; GROUP-LAYOUTS is
-an alist from a region name to ((group name . layout spec) ...).  RULES is the list of
+an alist from an (output name . region name) key to ((group name . layout spec) ...).
+OUTPUTS is the same three things per (output ...) block, each a plist of :NAME, :LINE,
+:REGIONS, :TREE and :GROUP-LAYOUTS: a file describes every output with one tree, or each
+output with its own, never both.  RULES is the list of
 window rules in file order, each a plist of :APP-ID, :TITLE, :REGION, :WORKSPACE,
 :FLOAT and :SPEC, where :APP-ID and :TITLE are what the rule matches and :SPEC is the
 layout it gives the destination group.  BINDINGS is a list of checked binding objects, in
@@ -1120,6 +1162,79 @@ file order.  Nothing here has touched a compositor: APPLY-CONFIG is the step tha
 (defun workspace-names (count)
   "The default names of COUNT workspaces, as strings: \"1\" through \"N\"."
   (loop for index below count collect (format nil "~D" (1+ index))))
+
+(defun output-block-p (form)
+  "True when FORM is an (output ...) section."
+  (and (config:proper-list-p form) (consp form) (symbolp (first form))
+       (string-equal (symbol-name (first form)) "OUTPUT")))
+
+(defun expand-outputs (forms lines file)
+  "The file's section forms, each with the output it belongs to, and the blocks there are.
+
+Returns two values: a list of (FORM LINE OUTPUT-NAME) for every form the file has, and
+the (output ...) blocks as (:NAME NAME :LINE LINE) plists in file order.  A top-level form
+has a NIL output name -- the tree that describes every output -- and a form inside an
+(output ...) block carries that block's name.
+
+The block's shape is checked here rather than in the schema, because it is the one section
+whose body is more sections: one name, and a body of region, split and group forms.  A
+layout, workspace-layout, rule or bind section inside a block is refused, because those
+are session-wide and one filed under an output would read as if it were not.  An inner
+form is reported at the line its block starts on, since the reader records a line for the
+forms the file has at the top level and not for the ones inside them."
+  (let ((sections '())
+        (blocks '()))
+    (loop for form in forms
+          for line in lines
+          do (if (not (output-block-p form))
+                 (push (list form line nil) sections)
+                 (let ((name (and (rest form) (name-string (second form)))))
+                   (unless (and name (plusp (length name)))
+                     (config-fail
+                      "an (output ...) section needs the name of the output it describes"
+                      :file file :line line :form form
+                      :expected "an output name, such as (output \"eDP-1\" ...)"
+                      :got (rest form)))
+                   (when (find name blocks :key (lambda (block) (getf block :name))
+                               :test #'string-equal)
+                     (config-fail (format nil "the output ~S is described twice" name)
+                                  :file file :line line :form form
+                                  :hint "one (output ...) section per output"))
+                   (let ((body (cddr form)))
+                     (unless body
+                       (config-fail (format nil "the (output ~S ...) block describes nothing" name)
+                                    :file file :line line :form form
+                                    :expected "region, split and group sections"))
+                     (dolist (inner body)
+                       (when (output-block-p inner)
+                         (config-fail "(output ...) blocks do not nest"
+                                      :file file :line line :form inner
+                                      :expected "one block per output"))
+                       (when (and (config:proper-list-p inner) (consp inner)
+                                  (symbolp (first inner))
+                                  (member (string-downcase (symbol-name (first inner)))
+                                          '("layout" "workspace-layout" "rule" "bind")
+                                          :test #'string=))
+                         (config-fail
+                          (format nil "a (~A ...) section does not belong inside an (output ...) block"
+                                  (string-downcase (symbol-name (first inner))))
+                          :file file :line line :form inner
+                          :expected "region, split and group sections"
+                          :hint "it is session-wide, so write it at the top level"))
+                       (push (list inner line name) sections)))
+                   (push (list :name name :line line) blocks))))
+    (values (nreverse sections) (nreverse blocks))))
+
+(defun add-section (alist output section)
+  "ALIST with SECTION appended to the list OUTPUT holds, in file order."
+  (let ((entry (assoc output alist :test #'equal)))
+    (if entry
+        (progn (setf (cdr entry) (append (cdr entry) (list section))) alist)
+        (append alist (list (list output section))))))
+
+(defun sections-of (alist output)
+  "The sections ALIST holds for OUTPUT, in file order."
+  (copy-list (cdr (assoc output alist :test #'equal))))
 
 (defun parse-config (path &key known-workspaces)
   "Read and check the configuration at PATH and return a CONFIG.
@@ -1144,88 +1259,126 @@ exactly once."
            (region-references '())
            (bindings '())
            (count 0))
-      (loop for form in forms
-            for line in lines
-            for section = (validate-form form line file known-workspaces)
-            do (incf count)
-               (ecase (getf section :kind)
-                 (:layout
-                  (when default-layout
-                    (config-fail "the default layout is configured more than once"
-                                 :file file :line line :form form))
-                  (setf default-layout (getf section :spec)))
-                 (:workspace-layout
-                  (let ((workspace (getf section :workspace)))
-                    (when (assoc workspace workspace-layouts :test #'string=)
-                      (config-fail (format nil "workspace ~S has two layouts" workspace)
+      (multiple-value-bind (sections blocks) (expand-outputs forms lines file)
+        (loop for (form line output) in sections
+              for section = (validate-form form line file known-workspaces)
+              do (incf count)
+                 (ecase (getf section :kind)
+                   (:layout
+                    (when default-layout
+                      (config-fail "the default layout is configured more than once"
                                    :file file :line line :form form))
-                    (push (cons workspace (getf section :spec)) workspace-layouts)))
-                 (:region
-                  (when (region-description regions (getf section :name))
-                    (config-fail
-                     (format nil "region ~S is declared twice" (getf section :name))
-                     :file file :line line :form form))
-                  (setf regions (append regions (list section))))
-                 (:split
-                  (setf splits (append splits (list section))))
-                 (:group
-                  (setf group-sections (append group-sections (list section))))
-                 (:rule
-                  (when (getf section :region)
-                    (push (cons (getf section :region) line) region-references))
-                  (when (find-if (lambda (rule)
-                                   (and (equal (getf section :app-id) (getf rule :app-id))
-                                        (equal (getf section :title) (getf rule :title))))
-                                 rules)
-                    (config-fail
-                     (format nil "a rule for ~:[~;app-id ~S ~]~:[~;title ~S ~]appears twice"
-                             (getf section :app-id) (getf section :app-id)
-                             (getf section :title) (getf section :title))
-                     :file file :line line :form form
-                     :hint "the first rule wins, so the second one would never apply"))
-                  (setf rules (append rules (list section))))
-                 (:bind
-                  (let ((named (getf (getf section :keys) :region)))
-                    (when named
-                      (push (cons named line) region-references)))
-                  (let ((key (getf section :key))
-                        (modifiers (getf section :modifiers)))
-                    (when (find-if (lambda (binding)
-                                     (and (string-equal key (config-binding-key binding))
-                                          (= modifiers (config-binding-modifiers binding))))
-                                   bindings)
-                      (config-fail (format nil "~S is bound more than once" key)
-                                   :file file :line line :form form))
-                    (let ((function (getf section :function))
-                          (arguments (copy-list (getf section :arguments)))
-                          (keys (copy-list (getf section :keys))))
-                      (push (make-config-binding
-                             key modifiers
-                             (lambda () (apply function (append arguments keys)))
-                             (getf section :description))
-                            bindings))))))
-      (multiple-value-bind (tree group-layouts)
-          (check-region-forms regions splits group-sections file)
-        ;; A binding or a rule may name a region because a region tree is configuration
-        ;; (D143), so the names it may use are the ones the file declares; with no region
-        ;; section there is nothing to check and a name resolves when it runs.
-        (dolist (reference region-references)
-          (when (and regions
-                     (not (region-description regions (car reference))))
-            (config-fail (format nil "there is no region named ~S" (car reference))
-                         :file file :line (cdr reference)
-                         :expected (region-names regions)
-                         :hint (closest-from (car reference) (region-names regions)))))
-        (make-instance 'config
-                       :path (pathname path)
-                       :default-layout default-layout
-                       :workspace-layouts (nreverse workspace-layouts)
-                       :regions regions
-                       :region-tree tree
-                       :group-layouts group-layouts
-                       :rules rules
-                       :bindings (nreverse bindings)
-                       :section-count count)))))
+                    (setf default-layout (getf section :spec)))
+                   (:workspace-layout
+                    (let ((workspace (getf section :workspace)))
+                      (when (assoc workspace workspace-layouts :test #'string=)
+                        (config-fail (format nil "workspace ~S has two layouts" workspace)
+                                     :file file :line line :form form))
+                      (push (cons workspace (getf section :spec)) workspace-layouts)))
+                   (:region
+                    (when (region-description (sections-of regions output)
+                                              (getf section :name))
+                      (config-fail
+                       (format nil "region ~S is declared twice~@[ on output ~S~]"
+                               (getf section :name) output)
+                       :file file :line line :form form))
+                    (setf regions (add-section regions output section)))
+                   (:split
+                    (setf splits (add-section splits output section)))
+                   (:group
+                    (setf group-sections (add-section group-sections output section)))
+                   (:rule
+                    (when (getf section :region)
+                      (push (cons (getf section :region) line) region-references))
+                    (when (find-if (lambda (rule)
+                                     (and (equal (getf section :app-id) (getf rule :app-id))
+                                          (equal (getf section :title) (getf rule :title))))
+                                   rules)
+                      (config-fail
+                       (format nil "a rule for ~:[~;app-id ~S ~]~:[~;title ~S ~]appears twice"
+                               (getf section :app-id) (getf section :app-id)
+                               (getf section :title) (getf section :title))
+                       :file file :line line :form form
+                       :hint "the first rule wins, so the second one would never apply"))
+                    (setf rules (append rules (list section))))
+                   (:bind
+                    (let ((named (getf (getf section :keys) :region)))
+                      (when named
+                        (push (cons named line) region-references)))
+                    (let ((key (getf section :key))
+                          (modifiers (getf section :modifiers)))
+                      (when (find-if (lambda (binding)
+                                       (and (string-equal key (config-binding-key binding))
+                                            (= modifiers (config-binding-modifiers binding))))
+                                     bindings)
+                        (config-fail (format nil "~S is bound more than once" key)
+                                     :file file :line line :form form))
+                      (let ((function (getf section :function))
+                            (arguments (copy-list (getf section :arguments)))
+                            (keys (copy-list (getf section :keys))))
+                        (push (make-config-binding
+                               key modifiers
+                               (lambda () (apply function (append arguments keys)))
+                               (getf section :description))
+                              bindings))))))
+        ;; An output is described one way: the whole file's one tree, or a block of its
+        ;; own.  A file that did both would leave the top-level tree describing outputs
+        ;; that have blocks, which is a sentence with two meanings.
+        (let ((global (or (first (sections-of regions nil))
+                          (first (sections-of splits nil))
+                          (first (sections-of group-sections nil)))))
+          (when (and blocks global)
+            (config-fail
+             "a file describes every output with region sections, or each output with (output ...) blocks, not both"
+             :file file :line (getf global :line)
+             :expected "one description for all outputs, or one block per output"
+             :hint (format nil "move the top-level sections inside an (output ~S ...) block"
+                           (getf (first blocks) :name)))))
+        (let ((output-descriptions
+                (loop for block in blocks
+                      for name = (getf block :name)
+                      collect (multiple-value-bind (tree layouts)
+                                  (check-region-forms (sections-of regions name)
+                                                      (sections-of splits name)
+                                                      (sections-of group-sections name)
+                                                      file name)
+                                (unless tree
+                                  (config-fail
+                                   (format nil "the (output ~S ...) block describes no region" name)
+                                   :file file :line (getf block :line)
+                                   :expected "a (region ...) section"))
+                                (list :name name :line (getf block :line)
+                                      :regions (sections-of regions name)
+                                      :tree tree
+                                      :group-layouts layouts)))))
+          (multiple-value-bind (tree group-layouts)
+              (check-region-forms (sections-of regions nil) (sections-of splits nil)
+                                  (sections-of group-sections nil) file nil)
+            ;; A binding or a rule may name a region because a region tree is configuration
+            ;; (D143), so the names it may use are the ones the file declares, on whichever
+            ;; output it declares them; with no region section there is nothing to check and
+            ;; a name resolves when it runs.
+            (let ((declared (append (sections-of regions nil)
+                                    (loop for description in output-descriptions
+                                          append (getf description :regions)))))
+              (dolist (reference region-references)
+                (when (and declared
+                           (not (region-description declared (car reference))))
+                  (config-fail (format nil "there is no region named ~S" (car reference))
+                               :file file :line (cdr reference)
+                               :expected (region-names declared)
+                               :hint (closest-from (car reference) (region-names declared))))))
+            (make-instance 'config
+                           :path (pathname path)
+                           :default-layout default-layout
+                           :workspace-layouts (nreverse workspace-layouts)
+                           :regions (sections-of regions nil)
+                           :region-tree tree
+                           :outputs output-descriptions
+                           :group-layouts group-layouts
+                           :rules rules
+                           :bindings (nreverse bindings)
+                           :section-count count)))))))
 
 (defun default-config-file (&key (config-home (uiop:getenv "XDG_CONFIG_HOME")))
   "The configuration file to use when none is named.
@@ -1258,8 +1411,30 @@ workspaces the session will create, for the referential check."
 ;;; ---------------------------------------------------------------------------
 
 (defun config-region (config name)
-  "The region description CONFIG declares for NAME, or NIL."
+  "The region description CONFIG declares for NAME in its one-tree form, or NIL."
   (and config name (region-description (config-regions config) name)))
+
+(defun config-output (config name)
+  "CONFIG's (output ...) description of the output called NAME, or NIL.
+
+NAMES are compared case-insensitively, because an output name comes from a backend -- a
+connector label -- and a configuration should not have to match its capitalisation."
+  (and config name
+       (find name (config-outputs config)
+             :key (lambda (description) (getf description :name))
+             :test #'string-equal)))
+
+(defun config-output-region (config output name)
+  "The region description CONFIG declares for NAME on OUTPUT, or NIL.
+
+OUTPUT is an output object, and NAME a region's name.  A file that describes every output
+with one tree answers from that tree; a file with (output ...) blocks answers from the
+block for OUTPUT's name, so two outputs may each have a region called \"main\" and mean
+different things by it."
+  (let ((description (and config (config-output config (output-name output)))))
+    (if description
+        (and name (region-description (getf description :regions) name))
+        (config-region config name))))
 
 (defun config-workspace-layout-spec (config group)
   "The layout a (workspace-layout ...) section of CONFIG gives a group called GROUP's name.
@@ -1271,11 +1446,20 @@ gets the same rule on both sides."
        (cdr (assoc (workspace-name group) (config-workspace-layouts config)
                    :test #'string=))))
 
-(defun config-group-layout-spec (config region group)
-  "The layout a (group ...) section of CONFIG gives GROUP of REGION, or NIL."
-  (let ((entry (and config (region-name region)
-                    (assoc (region-name region) (config-group-layouts config)
-                           :test #'string-equal))))
+(defun config-group-layout-spec (config output region group)
+  "The layout a (group ...) section of CONFIG gives GROUP of REGION on OUTPUT, or NIL.
+
+The key is the output and the region together: a file with an (output ...) block per
+output may name a region \"main\" in both, and a (group main \"1\" :layout ...) inside one
+block is about that output's main, not the other's.  A file with one tree for every
+output keys its group layouts with a NIL output, which is what the second lookup looks
+for."
+  (let ((entry
+          (and config (region-name region)
+               (or (assoc (cons (output-name output) (region-name region))
+                          (config-group-layouts config) :test #'equal)
+                   (assoc (cons nil (region-name region))
+                          (config-group-layouts config) :test #'equal)))))
     (and entry
          (cdr (assoc (workspace-name group) (cdr entry) :test #'string-equal)))))
 
@@ -1319,38 +1503,77 @@ between frames is a layout's business (D143).  Returns the region or split at th
                                   collect (list client (region-name leaf)
                                                 (workspace-name group))))))
 
+(defun default-region-tree (output)
+  "One region covering OUTPUT, holding the groups OUTPUT's primary region has now.
+
+This is the tree an output gets when a file describes other outputs with (output ...)
+blocks and not this one: the same one-region screen a session with no configuration file
+starts on, with the groups and the group lifecycle the output already had.  A reload
+therefore keeps the group names and the count rather than resetting a screen because it was
+not in the file, which is what makes a per-output file safe to write for one machine and
+carry to another."
+  (let* ((old (output-primary-region output))
+         (names (and old (map 'list #'workspace-name (region-groups old)))))
+    (make-region :name nil
+                 :x 0 :y 0
+                 :width (output-width output) :height (output-height output)
+                 :grouping (and old (region-grouping old))
+                 :lifecycle (and old (region-lifecycle old))
+                 :minimum (and old (region-minimum old))
+                 :group-names (copy-list names))))
+
+(defun output-region-tree (config output)
+  "The tree CONFIG gives OUTPUT, as a tree description and the regions that name its leaves.
+
+Three answers, in order: the output's own (output ...) block; the file's one tree, when it
+describes every output; and NIL NIL, which INSTALL-REGION-TREE fills with the default
+one-region tree, for an output the file does not name."
+  (let ((description (and config (config-output config (output-name output)))))
+    (cond
+      (description (values (getf description :tree) (getf description :regions)))
+      ((and config (config-region-tree config))
+       (values (config-region-tree config) (config-regions config)))
+      (t (values nil nil)))))
+
 (defun install-region-tree (compositor config)
   "Divide COMPOSITOR's outputs the way CONFIG describes, and return the new trees.
 
-Each output gets its own region objects built from the same description and sized to
-that output, because a region belongs to one output and a region tree is the
-configuration of a screen's area, not of the session.  A client that was in the old tree
-moves to the group of the same name in the region of the same name, or to the primary
-region's selected group when there is no such group; nothing is closed.  A configuration
-applied at startup meets an empty tree, so this is the reload case made safe rather than
-a step a launch depends on."
+Each output gets its own region objects, sized to that output, because a region belongs to
+one output and a region tree is the configuration of a screen's area, not of the session.
+A file with an (output ...) block per output gives each the tree that block describes; a
+file with one tree gives it to every output; and an output the file does not name keeps a
+one-region screen with the groups it has (DEFAULT-REGION-TREE), so a configuration written
+for a docked machine still starts on a laptop.
+
+A client that was in the old tree moves to the group of the same name in the region of the
+same name, or to the primary region's selected group when there is no such group; nothing
+is closed.  A configuration applied at startup meets an empty tree, so this is the reload
+case made safe rather than a step a launch depends on."
   (let ((trees '()))
     (dolist (output (compositor-outputs compositor))
       (let* ((old (first (output-regions output)))
-             (clients (and old (region-tree-clients old)))
-             (tree (make-region-tree (config-region-tree config)
-                                     (config-regions config)
-                                     0 0 (output-width output) (output-height output))))
-        (setf (output-regions output) (list tree))
-        (dolist (leaf (region-leaves tree))
-          (setf (region-output leaf) output))
-        (dolist (move clients)
-          (destructuring-bind (client region-name group-name) move
-            (let* ((leaf (or (and region-name
-                                  (find region-name (region-leaves tree)
-                                        :key #'region-name :test #'string-equal))
-                             (output-primary-region output)))
-                   (group (or (and leaf (region-group leaf group-name))
-                              (and leaf (region-selection leaf)))))
-              (when group
-                (assign-client :client client :region leaf :group group
-                               :focus nil :compositor compositor)))))
-        (push tree trees)))
+             (clients (and old (region-tree-clients old))))
+        (multiple-value-bind (description regions) (output-region-tree config output)
+          (let ((tree (if description
+                          (make-region-tree description regions
+                                            0 0 (output-width output)
+                                            (output-height output))
+                          (default-region-tree output))))
+            (setf (output-regions output) (list tree))
+            (dolist (leaf (region-leaves tree))
+              (setf (region-output leaf) output))
+            (dolist (move clients)
+              (destructuring-bind (client region-name group-name) move
+                (let* ((leaf (or (and region-name
+                                      (find region-name (region-leaves tree)
+                                            :key #'region-name :test #'string-equal))
+                                 (output-primary-region output)))
+                       (group (or (and leaf (region-group leaf group-name))
+                                  (and leaf (region-selection leaf)))))
+                  (when group
+                    (assign-client :client client :region leaf :group group
+                                   :focus nil :compositor compositor)))))
+            (push tree trees)))))
     (nreverse trees)))
 
 (defun apply-config (compositor config)
@@ -1358,8 +1581,9 @@ a step a launch depends on."
 
 The compositor's default bindings are reinstalled first, then the configuration's
 bindings are added on top, so removing a configuration binding restores the default it
-overrode.  A file that describes a region tree divides every output the way it says
-(INSTALL-REGION-TREE).  Every group then gets the layout the most specific section names:
+overrode.  A file that describes a region tree divides the outputs the way it says: one
+tree for every output, or an (output ...) block per output, with a one-region screen for
+any output the file does not name (INSTALL-REGION-TREE).  Every group then gets the layout the most specific section names:
 a (group ...) for that group, else a (workspace-layout ...) for its name, else the
 :layout of the (region ...) it belongs to, else the configured default, else the built-in
 one.  The windows are laid out again and a frame is requested.  The configuration's
@@ -1375,16 +1599,17 @@ them."
     (cf:remove-keybinding compositor (car binding) :modifiers (cdr binding)))
   (setf (compositor-config-bindings compositor) nil)
   (install-keybindings compositor)
-  (when (and config (config-region-tree config))
+  (when (and config (or (config-region-tree config) (config-outputs config)))
     (install-region-tree compositor config))
   (let ((default (and config (config-default-layout config))))
     (dolist (output (compositor-outputs compositor))
       (dolist (region (region-leaves (first (output-regions output))))
-        (let ((description (and config (config-region config (region-name region)))))
+        (let ((description (and config (config-output-region config output
+                                                             (region-name region)))))
           (dolist (group (coerce (region-groups region) 'list))
             (setf (workspace-layout group)
                   (layout-from-spec
-                   (or (and config (config-group-layout-spec config region group))
+                   (or (and config (config-group-layout-spec config output region group))
                        (and config (config-workspace-layout-spec config group))
                        (and description (getf description :spec))
                        default

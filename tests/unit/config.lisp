@@ -378,7 +378,8 @@ When HINT is given, the condition's hint must contain it."
          (entry (first (coppice:config-group-layouts config))))
     (ok (equal '("1" "2" "web") (getf region :group-names))
         "a group section declares the group it configures")
-    (ok (string= "main" (first entry)))
+    (ok (equal (cons nil "main") (first entry))
+        "the key is the output and the region; a file with one tree has no output name")
     (ok (equal '(:type :master-stack :master-count 2 :gaps 0 :margin 0)
                (cdr (assoc "web" (rest entry) :test #'string=)))
         "the group keeps its own layout spec")))
@@ -750,3 +751,60 @@ When HINT is given, the condition's hint must contain it."
         (coppice:apply-config compositor nil)
         (ok (null (coppice:compositor-rules compositor))
             "and a nil configuration removes them")))))
+
+;;; ---------------------------------------------------------------------------
+;;; Per-output region trees (D162)
+;;;
+;;; An (output ...) block is the one section whose body is more sections, so it is checked
+;;; in two places: its shape by the expander, and its regions, splits and groups together
+;;; as that output's one tree.
+
+(deftest a-file-describes-each-output-with-a-block
+  (let* ((config (parse-text "(output \"eDP-1\"
+  (region main :groups (\"1\" \"2\"))
+  (region aux :groups (\"1\"))
+  (split :row 0.7 main aux))
+(output \"HDMI-A-1\" (region main :groups (\"1\")))"))
+         (blocks (coppice:config-outputs config))
+         (laptop (first blocks)))
+    (ok (= 2 (length blocks)) "one description per output")
+    (ok (equal '("eDP-1" "HDMI-A-1")
+               (mapcar (lambda (block) (getf block :name)) blocks))
+        "in file order")
+    (ok (null (coppice:config-region-tree config))
+        "there is no one tree for every output")
+    (ok (equal '("main" "aux")
+               (mapcar (lambda (region) (getf region :name))
+                       (getf (coppice:config-output config "eDP-1") :regions)))
+        "each block has the regions it declares")
+    (ok (eq :row (getf (getf laptop :tree) :direction))
+        "and the split that places them")))
+
+(deftest an-output-block-needs-a-name-a-body-and-one-section-per-output
+  (check-fails "(output (region main))")
+  (check-fails "(output \"eDP-1\")")
+  (check-fails "(output \"eDP-1\" (region main)) (output \"eDP-1\" (region aux))"
+               :hint "one (output ...) section per output"))
+
+(deftest an-output-block-holds-sections-and-not-session-options
+  (check-fails "(output \"eDP-1\" (rule :app-id \"mpv\"))" :hint "session-wide")
+  (check-fails "(output \"eDP-1\" (layout :default :master-count 2))" :hint "session-wide")
+  (check-fails "(output \"eDP-1\" (bind \"Super+o\" (quit)))" :hint "session-wide")
+  (check-fails "(output \"eDP-1\" (output \"HDMI-A-1\" (region main)))"))
+
+(deftest a-file-describes-outputs-either-way-not-both
+  (let ((condition (check-fails "(region main) (output \"eDP-1\" (region main))")))
+    (ok (search "not both" (coppice:config-error-detail condition) :test #'char-equal)
+        "the file is told it has said two things")))
+
+(deftest a-split-inside-a-block-places-that-output-s-regions
+  (ok (parse-text "(output \"eDP-1\" (region main) (region aux) (split :row 1/2 main aux))"))
+  (let ((condition (check-fails "(output \"eDP-1\" (region main) (region aux) (split :row 1/2 main other))")))
+    (ok (member "aux" (coppice:config-error-expected condition) :test #'string=)
+        "the split may only name the regions its own block declares")))
+
+(deftest a-rule-may-name-an-output
+  (let ((config (parse-text "(rule :app-id \"mpv\" :output \"HDMI-A-1\")")))
+    (ok (string= "HDMI-A-1" (getf (first (coppice:config-rules config)) :output))
+        "an output name travels with the rule"))
+  (check-fails "(rule :app-id \"mpv\" :output)"))

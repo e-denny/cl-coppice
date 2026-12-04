@@ -79,6 +79,9 @@ on a VT -- and START/STOP own the lifetime of both.")
    #:config-workspace-layouts
    #:config-regions
    #:config-region-tree
+   #:config-outputs
+   #:config-output
+   #:config-output-region
    #:config-group-layouts
    #:config-rules
    #:config-bindings
@@ -115,6 +118,7 @@ on a VT -- and START/STOP own the lifetime of both.")
    #:compositor-outputs
    #:focused-output
    #:output-name
+   #:output-named
    #:output-width
    #:output-height
    #:output-regions

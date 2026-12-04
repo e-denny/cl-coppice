@@ -90,6 +90,7 @@ that crashed on an unanswerable switch request would lose the screen for good."
                    width height (scale 1) (workspace-count 9)
                    (grouping :desktops) (lifecycle :fixed) (minimum 1)
                    (background #xFF000000)
+                   (output-name "output-1")
                    display-name
                    runtime-dir
                    parent-path
@@ -108,6 +109,12 @@ default when they are NIL.  WORKSPACE-COUNT is how many groups the output starts
 grouping model (:DESKTOPS or :TAGS), and LIFECYCLE with MINIMUM says whether that set is
 fixed or grown and pruned as clients come and go (D142, D147).
 BACKGROUND is the premultiplied 0xAARRGGBB colour the frame is cleared to.
+
+OUTPUT-NAME is what the output is called, which is what a configuration's (output ...)
+section and a rule's :OUTPUT key match, and what the state file remembers a group under.
+A :DRM session names the output after the connector it programmed whatever OUTPUT-NAME
+says, because that is the name a person and a configuration know the screen by; the
+other modes have no connector, so they keep the default.
 
 DISPLAY-NAME and RUNTIME-DIR name the socket clients connect to.  A nested session
 needs a parent, taken from PARENT-PATH or WAYLAND_DISPLAY.  PUMP is the nested
@@ -136,6 +143,7 @@ is missing, the seat is refused, or the screen cannot be programmed."
                           :width (or width 1280) :height (or height 800)
                           :scale scale :workspace-count workspace-count
                           :grouping grouping :lifecycle lifecycle :minimum minimum
+                          :output-name output-name
                           :background background
                           :display-name (or display-name "coppice-1")
                           :runtime-dir runtime-dir
@@ -165,6 +173,7 @@ is missing, the seat is refused, or the screen cannot be programmed."
                                    :workspace-count workspace-count
                                    :grouping grouping :lifecycle lifecycle
                                    :minimum minimum
+                                   :name output-name
                                    :state-file state-path)
                (make-instance 'session :mode :nested
                                       :compositor (nested:nested-compositor backend)
@@ -199,6 +208,8 @@ is missing, the seat is refused, or the screen cannot be programmed."
                         :width layout-width :height layout-height
                         :scale scale :workspace-count workspace-count
                         :grouping grouping :lifecycle lifecycle :minimum minimum
+                        :output-name (or (vt:vt-output-connector-name output)
+                                         output-name)
                         :background background
                         :scanout-formats (vt:vt-output-scannable-formats output)
                         :scanout-device (drm:drm-device-number card)

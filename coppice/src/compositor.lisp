@@ -103,16 +103,18 @@ second output or a split screen is another object, not a rewrite."))
 
 (defun initialize-coppice (compositor &key width height (workspace-count 9)
                                           (grouping :desktops) (lifecycle :fixed)
-                                          (minimum 1) state-file)
+                                          (minimum 1) state-file (name "output-1"))
   "Give COMPOSITOR its output, regions, groups, bindings and remembered state.
 
 COMPOSITOR is a COPPICE-COMPOSITOR made by the framework, either directly or by a
 backend such as the nested one, which creates the compositor itself.  WIDTH, HEIGHT,
-WORKSPACE-COUNT and STATE-FILE have the same meaning as in MAKE-COPPICE.  When
+WORKSPACE-COUNT and STATE-FILE have the same meaning as in MAKE-COPPICE, and NAME is
+what the output is called -- a backend that knows the connector it programmed passes it,
+because that is the name a configuration and the state file use.  When
 STATE-FILE is non-NIL and holds a state this build understands, each output shows the
 group it was showing when the file was written.  Makes COMPOSITOR *COMPOSITOR* and
 returns it."
-  (let ((output (make-coppice-output :name "output-1" :width width :height height
+  (let ((output (make-coppice-output :name name :width width :height height
                                      :workspace-count workspace-count
                                      :grouping grouping
                                      :lifecycle lifecycle
@@ -127,6 +129,7 @@ returns it."
 
 (defun make-coppice (&key (width 1280) (height 800) (scale 1) (workspace-count 9)
                           (grouping :desktops) (lifecycle :fixed) (minimum 1)
+                          (output-name "output-1")
                           (background #xFF000000)
                           (display-name "coppice-1")
                           (runtime-dir (uiop:getenv "XDG_RUNTIME_DIR"))
@@ -164,7 +167,8 @@ the compositor."
     :main-device main-device
     :compositor-class 'coppice-compositor)
    :width width :height height :workspace-count workspace-count
-   :grouping grouping :lifecycle lifecycle :minimum minimum :state-file state-file))
+   :grouping grouping :lifecycle lifecycle :minimum minimum :state-file state-file
+   :name output-name))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Queries
@@ -232,11 +236,17 @@ one."
 A rule that names a region sends the window there even when another region has the
 focus, which is the point of writing a rule; a name the current tree does not have is
 ignored, so a rule that outlives a configuration change places the window where it
-would have gone anyway rather than failing the launch.  A rule that names a workspace
-uses that group of the destination region, and falls back to the group the region is
-showing when the name is not there."
-  (let* ((region (or (and rule (getf rule :region)
-                         (region-named (getf rule :region) compositor))
+would have gone anyway rather than failing the launch.  A rule that names an output sends
+the window to that output: the region is then that output's, so a :REGION name is looked
+up there rather than on whichever output happens to have the focus.  An output name the
+session does not have is ignored for the same reason a region name is.  A rule that names
+a workspace uses that group of the destination region, and falls back to the group the
+region is showing when the name is not there."
+  (let* ((output (and rule (getf rule :output)
+                      (output-named (getf rule :output) compositor)))
+         (region (or (and rule (getf rule :region)
+                         (region-named (getf rule :region) compositor output))
+                    (and output (output-primary-region output))
                     (current-region compositor)))
          (named (and rule (getf rule :workspace)))
          (group (or (and region named (region-group region named))
@@ -296,14 +306,30 @@ right half, because the focused window is there."
                      return region))
         (output-primary-region output))))
 
-(defun region-named (name &optional (compositor *compositor*))
+(defun region-named (name &optional (compositor *compositor*) output)
   "The leaf region of COMPOSITOR called NAME, or NIL.
 
 A region's name is what a configuration calls it; a region made by a command has none.
 Names are compared case-insensitively and the search covers every output, so a binding
-can name a side of a split without knowing which output it is on."
+can name a side of a split without knowing which output it is on.  OUTPUT, when given,
+narrows the search to that output, which is what makes (region-named \"main\" c hdmi)
+answer HDMI's main rather than the first main there is."
   (and name
-       (find name (screens compositor) :key #'region-name :test #'string-equal)))
+       (find name (if output
+                      (region-leaves (first (output-regions output)))
+                      (screens compositor))
+             :key #'region-name :test #'string-equal)))
+
+(defun output-named (name &optional (compositor *compositor*))
+  "COMPOSITOR's output called NAME, or NIL.
+
+An output's name comes from the backend -- a DRM session names it after the connector it
+programmed, and a headless or nested session calls it \"output-1\" -- and it is what a
+configuration's (output ...) section and a rule's :OUTPUT key mean.  Compared
+case-insensitively, because a connector name is a label rather than a symbol."
+  (and name
+       (find name (compositor-outputs compositor)
+             :key #'output-name :test #'string-equal)))
 
 (defun region-designator (region &optional (compositor *compositor*))
   "REGION as a region object: the object itself, or the name of a leaf.

@@ -2055,3 +2055,155 @@ which is the link WL_COMPOSITOR.CREATE_SURFACE makes in a real session."
     (cf:render-frame compositor)
     (ok (not (= #xFF101010 (cf:frame-pixel compositor 2 220)))
         "hiding it gives the screen back")))
+
+;;; ---------------------------------------------------------------------------
+;;; Per-output region trees (D162)
+;;;
+;; A session here has one output, because a headless compositor has one screen; a second
+;; output is a COPPICE-OUTPUT added to the session's list, which is what a docked machine
+;; adds.  Its regions are model objects with no scene of their own, so these tests read
+;; the model -- which leaf is where, which group a window joined -- and not pixels.
+
+(defun add-second-output (compositor &key (name "HDMI-A-1") (width 800) (height 600)
+                                       (workspace-count 3))
+  "Give COMPOSITOR a second output with the default one-region tree, and return it."
+  (let ((output (coppice:make-coppice-output :name name :width width :height height
+                                             :workspace-count workspace-count)))
+    (setf (coppice:compositor-outputs compositor)
+          (append (coppice:compositor-outputs compositor) (list output)))
+    output))
+
+(defun region-leaf-names (output)
+  (mapcar #'coppice:region-name (coppice:region-leaves
+                                 (first (coppice:output-regions output)))))
+
+(deftest a-file-describes-each-output-on-its-own
+  (with-coppice (compositor :width 800 :height 600)
+    (let ((second (add-second-output compositor)))
+      (apply-rule-config
+       compositor
+       "(output \"output-1\"
+  (region main :groups (\"1\" \"2\"))
+  (region aux :groups (\"1\"))
+  (split :row 0.5 main aux))
+(output \"HDMI-A-1\"
+  (region main :groups (\"1\" \"2\" \"3\") :layout :scrolling))")
+      (let ((first (first (coppice:compositor-outputs compositor))))
+        (ok (equal '("main" "aux") (region-leaf-names first))
+            "the first output has the split its block describes")
+        (ok (equal '("main") (region-leaf-names second))
+            "the second has the one region its block describes")
+        (ok (typep (coppice:workspace-effective-layout
+                    (coppice:region-selection
+                     (first (coppice:region-leaves
+                             (first (coppice:output-regions second))))))
+                   'coppice:scrolling)
+            "with the layout its block names")
+        (ok (= 3 (length (coppice:region-groups
+                          (first (coppice:region-leaves
+                                  (first (coppice:output-regions second)))))))
+            "and the groups it names")))))
+
+(deftest an-output-the-file-does-not-name-keeps-one-region
+  (with-coppice (compositor :width 800 :height 600)
+    (let ((second (add-second-output compositor :workspace-count 4)))
+      ;; first a file that splits both outputs, so the second one has a tree to lose
+      (apply-rule-config
+       compositor
+       "(output \"output-1\"
+  (region main :groups (\"1\"))
+  (region aux :groups (\"1\"))
+  (split :row 0.5 main aux))
+(output \"HDMI-A-1\"
+  (region main :groups (\"1\" \"2\" \"3\" \"4\"))
+  (region aux :groups (\"1\"))
+  (split :column 0.5 main aux))")
+      (ok (equal '("main" "aux") (region-leaf-names second))
+          "the second output starts split in two")
+      (apply-rule-config
+       compositor
+       "(output \"output-1\"
+  (region main :groups (\"1\"))
+  (region aux :groups (\"1\"))
+  (split :column 0.25 main aux))")
+      (ok (equal '(nil) (region-leaf-names second))
+          "a file that does not name it leaves it one unnamed region")
+      (ok (= 4 (length (coppice:region-groups
+                        (first (coppice:region-leaves
+                                (first (coppice:output-regions second)))))))
+          "with the groups it already had"))))
+
+(deftest a-file-with-no-output-section-describes-every-output
+  (with-coppice (compositor :width 800 :height 600)
+    (let ((second (add-second-output compositor)))
+      (apply-rule-config compositor "(region left :groups (\"1\"))
+(region right :groups (\"1\"))
+(split :row 0.5 left right)")
+      (ok (equal '("left" "right")
+                 (region-leaf-names (first (coppice:compositor-outputs compositor))))
+          "the one tree divides the first output")
+      (ok (equal '("left" "right") (region-leaf-names second))
+          "and the second, as it always did"))))
+
+(deftest a-rule-sends-a-window-to-the-output-it-names
+  (with-coppice (compositor :width 800 :height 600)
+    (let ((second (add-second-output compositor)))
+      (apply-rule-config
+       compositor
+       "(output \"output-1\" (region main :groups (\"1\")))
+(output \"HDMI-A-1\" (region main :groups (\"1\")))
+(rule :app-id \"video\" :output \"HDMI-A-1\")")
+      (multiple-value-bind (window) (fake-window compositor :app-id "video")
+        (let ((hdmi-main (first (coppice:region-leaves
+                                 (first (coppice:output-regions second))))))
+          (ok (coppice:workspace-frame-of (coppice:region-selection hdmi-main) window)
+              "the window joined a group of the output the rule names")
+          (ok (eq second (coppice:region-output hdmi-main))
+              "which is the output's own region"))))))
+
+(deftest a-rule-names-a-region-on-the-output-it-names
+  (with-coppice (compositor :width 800 :height 600)
+    (let ((second (add-second-output compositor)))
+      (apply-rule-config
+       compositor
+       "(output \"output-1\"
+  (region left :groups (\"1\"))
+  (region right :groups (\"1\"))
+  (split :row 0.5 left right))
+(output \"HDMI-A-1\"
+  (region left :groups (\"1\"))
+  (region right :groups (\"1\"))
+  (split :row 0.5 left right))
+(rule :app-id \"video\" :output \"HDMI-A-1\" :region \"right\")")
+      (multiple-value-bind (window) (fake-window compositor :app-id "video")
+        (let ((hdmi-right (find "right" (coppice:region-leaves
+                                         (first (coppice:output-regions second)))
+                                :key #'coppice:region-name :test #'string=)))
+          (ok (coppice:workspace-frame-of (coppice:region-selection hdmi-right) window)
+              "the region name is looked up on the named output")
+          (ok (= 1 (length (coppice:region-clients hdmi-right)))
+              "and only there"))))))
+
+(deftest a-rule-that-names-an-output-nobody-has-goes-where-it-would-have
+  (with-coppice (compositor :width 800 :height 600)
+    (apply-rule-config compositor "(rule :app-id \"video\" :output \"DP-9\")")
+    (multiple-value-bind (window) (fake-window compositor :app-id "video")
+      (ok (coppice:workspace-frame-of (coppice:current-workspace compositor) window)
+          "an output name the session does not have is ignored, like a region name"))))
+
+(deftest a-session-names-its-output
+  (let* ((directory (make-test-directory))
+         (session (coppice:start :mode :headless :width 320 :height 240
+                                 :workspace-count 2
+                                 :display-name "coppice-output-name-test"
+                                 :runtime-dir directory :state-file nil
+                                 :config-path nil
+                                 :output-name "eDP-1")))
+    (unwind-protect
+         (ok (string= "eDP-1"
+                      (coppice:output-name
+                       (first (coppice:compositor-outputs
+                               (coppice:session-compositor session)))))
+             "the output is called what the session was told")
+      (coppice:stop session)
+      (ignore-errors (uiop:delete-directory-tree (pathname directory) :validate t)))))
