@@ -329,6 +329,12 @@ FOCUS defaults to true and gives the client the keyboard.  Returns CLIENT."
       (cf:focus-surface compositor (and (live-window-p client) client)))
     (setf (focused-output compositor)
           (or (region-output region) (focused-output compositor)))
+    ;; A move empties the group it left as surely as a close does, so a dynamic region
+    ;; prunes first and only then keeps an empty group ahead -- the other order would
+    ;; prune away the group that was just created for the next launch.
+    (dolist (output (compositor-outputs compositor))
+      (dolist (leaf (region-leaves (first (output-regions output))))
+        (region-prune-groups leaf)))
     (region-ensure-empty-ahead region)
     (apply-layout compositor)
     client))

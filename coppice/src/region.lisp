@@ -308,13 +308,39 @@ which is exactly the single-display rule seen from the region's side."
   "The smallest number REGION does not have a group called, as a string.
 
 Numeric names are what an output's groups are called by default, so a group created on
-demand is also a number a binding can reach.  A group named something else does not
-disturb the count: a region with \"1\", \"2\" and \"code\" answers \"3\"."
+demand is also a number a binding can reach.  The smallest free number is used, so a set
+that was 1 through 9 stays 1 through 9 as groups come and go -- the number is a slot, not
+a name a group keeps once it is gone.  A group named something else does not disturb the
+count: a region with \"1\", \"2\" and \"code\" answers \"3\"."
   (let ((used (map 'list #'workspace-name (region-groups region))))
     (loop for index from 1
           for name = (format nil "~D" index)
           unless (member name used :test #'string=)
             return name)))
+
+(defun group-name-number (name)
+  "NAME read as a positive integer, or NIL when it is not one."
+  (handler-case (let ((number (parse-integer name :junk-allowed nil)))
+                  (and (plusp number) number))
+    (error () nil)))
+
+(defun region-group-slot (region name)
+  "Where a group called NAME belongs in REGION's order.
+
+Groups keep the order a user expects from their names: a number goes before the first
+group that is not numbered below it, so a region created as 1, 3 and then given 2 reads
+1, 2, 3 and a number added to 1, 2, code reads 1, 2, 3, code; a name that is not a number
+goes at the end, where the tags and the hand-named groups live.  This is what keeps SWITCH-GROUP-BY's next and previous meaning the
+neighbours a person sees."
+  (let ((number (group-name-number name))
+        (groups (region-groups region)))
+    (if (null number)
+        (length groups)
+        (or (loop for index from 0 below (length groups)
+                  for other = (group-name-number (workspace-name (aref groups index)))
+                  when (or (null other) (> other number))
+                    return index)
+            (length groups)))))
 
 (defun region-add-group (region &key name layout select)
   "Add a group to REGION and return it.
@@ -322,14 +348,20 @@ disturb the count: a region with \"1\", \"2\" and \"code\" answers \"3\"."
 NAME defaults to the smallest unused number (REGION-NEXT-GROUP-NAME), LAYOUT to the
 region's own, and SELECT says whether the new group becomes the shown one -- false by
 default, because a group created ahead of a launch must not steal the screen from the
-group the user is in.  Returns the group."
-  (let ((name (or name (region-next-group-name region)))
-        (group nil))
-    (setf group (make-instance 'workspace
-                               :name (if (stringp name) name (string name))
+group the user is in.  The group is placed by REGION-GROUP-SLOT, so numbered groups stay
+in numeric order however often groups come and go.  Returns the group."
+  (let* ((name (if (null name)
+                   (region-next-group-name region)
+                   (if (stringp name) name (string name))))
+         (group (make-instance 'workspace
+                               :name name
                                :layout (or layout (region-layout region))))
+         (slot (region-group-slot region name)))
     (setf (region-groups region)
-          (concatenate 'vector (region-groups region) (vector group)))
+          (concatenate 'vector
+                       (subseq (region-groups region) 0 slot)
+                       (vector group)
+                       (subseq (region-groups region) slot)))
     (setf (workspace-region group) region)
     (when select
       (region-select region group))

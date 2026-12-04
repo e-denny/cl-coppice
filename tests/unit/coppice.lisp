@@ -743,15 +743,20 @@ WL_COMPOSITOR.CREATE_SURFACE makes in a real session."
             "the group ahead is empty, waiting")))))
 
 (deftest closing-the-last-client-of-a-dynamic-group-removes-it
-  (with-coppice (compositor :width 800 :height 600 :workspace-count 2
+  (with-coppice (compositor :width 800 :height 600 :workspace-count 1
                             :lifecycle :dynamic :minimum 1)
-    (let* ((region (coppice:current-region compositor))
-           (two (coppice:region-group region "2")))
+    (let ((region (coppice:current-region compositor)))
       (multiple-value-bind (surface) (fake-window compositor)
-        (coppice:assign-client :client surface :region region :group two
-                               :compositor compositor)
-        (ok (member surface (coppice:workspace-windows two) :test #'eq)
-            "the client is in the second group")
+        ;; Move the client to the group that was created ahead: the group it leaves is
+        ;; empty and is not on screen, so a dynamic region drops it.
+        (coppice:move-client surface region (coppice:region-group region "2")
+                             :compositor compositor)
+        (ok (equal '("1" "2") (coppice:region-group-names region))
+            "the emptied group is gone and a fresh empty one is ahead")
+        (ok (member surface
+                    (coppice:workspace-windows (coppice:region-group region "2"))
+                    :test #'eq)
+            "the client is in the group it moved to")
         (coppice:switch-workspace (coppice:region-group region "1") compositor)
         (setf (srv:surface-mapped-p surface) nil)
         (ok (coppice:prune-workspaces compositor)
@@ -773,3 +778,23 @@ WL_COMPOSITOR.CREATE_SURFACE makes in a real session."
         (coppice:prune-workspaces compositor)
         (ok (= 2 (coppice:region-group-count region))
             "a fixed region keeps the group it was made with even when empty")))))
+
+(deftest moving-the-last-client-out-of-a-dynamic-group-removes-it
+  (with-coppice (compositor :width 800 :height 600 :workspace-count 1
+                            :lifecycle :dynamic :minimum 1)
+    (let* ((region (coppice:current-region compositor))
+           (one (coppice:region-group region "1")))
+      (multiple-value-bind (surface) (fake-window compositor)
+        (ok (= 2 (coppice:region-group-count region))
+            "the launch left an empty group ahead")
+        (coppice:move-client surface region (coppice:region-group region "2")
+                             :compositor compositor)
+        (ok (notany (lambda (group) (eq group one))
+                    (coerce (coppice:region-groups region) 'list))
+            "the group it emptied is gone")
+        (ok (member surface
+                    (coppice:workspace-windows (coppice:region-group region "2"))
+                    :test #'eq)
+            "the client is where it was dragged")
+        (ok (= 2 (coppice:region-group-count region))
+            "a fresh empty group is waiting ahead of the one that is showing")))))

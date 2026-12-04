@@ -498,7 +498,17 @@
   (let* ((region (coppice:make-region :group-names '("1" "2" "code")))
          (group (coppice:region-add-group region)))
     (ok (string= "3" (coppice:workspace-name group))
-        "a free number is the name a created group gets")))
+        "a free number is the name a created group gets")
+    (ok (equal '("1" "2" "3" "code") (coppice:region-group-names region))
+        "and a number lands before the hand-named groups")))
+
+(deftest a-created-group-lands-in-number-order
+  (let* ((region (coppice:make-region :group-names '("1" "3")))
+         (group (coppice:region-add-group region)))
+    (ok (string= "2" (coppice:workspace-name group))
+        "the hole in the numbering is what a new group is called")
+    (ok (equal '("1" "2" "3") (coppice:region-group-names region))
+        "and it is inserted where the number belongs, not appended")))
 
 (defun phase-1-remove-ok-p (region group)
   "Remove GROUP from REGION and report whether it went."
