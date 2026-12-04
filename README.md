@@ -148,8 +148,9 @@ What exists:
   membership changes; `(overview)` reports every client of every group of every region
   with the layout's own rectangle, selectable, draggable between layouts and closable; and
   Super with the left button drags the line between two regions, which every layout on both
-  sides follows because a split divides the area a layout is handed (D150). A
-  session is
+  sides follows because a split divides the area a layout is handed (D150); a layout also
+  says where its own draggable lines are, so a dwindle arrangement's splits can be moved by
+  hand (D151). A session is
   headless, nested inside another compositor, or on a VT: `coppice:main` nests by default
   when WAYLAND_DISPLAY names a live compositor, and `--headless`/`--nested`/`--drm` choose
   explicitly. A new window joins the focused region's selected group and is tiled,
