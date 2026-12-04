@@ -259,6 +259,7 @@ on a VT -- and START/STOP own the lifetime of both.")
    #:layout-rectangles
    #:layout-insertion
    #:layout-display
+   #:layout-boundaries
    #:layout-types
    #:layout-documentation
    #:register-layout

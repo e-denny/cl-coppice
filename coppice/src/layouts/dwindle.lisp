@@ -58,6 +58,45 @@ margin applies once, at the region's edge, and the gap is taken at each split."
                                    second-width second-height))))))
       (walk (workspace-frames group) x y width height))))
 
+(defmethod layout-boundaries ((layout dwindle) group x y width height)
+  "The lines between DWINDLE's frames, in the coordinates the frames will get.
+
+The walk is the one LAYOUT-FRAME-RECTS makes, because the line a pointer sees has to
+be the line the frames were drawn at: the margin is applied once at the region's edge,
+each split takes its gap, and a nested split's rectangle comes from the splits above it.
+With a gap, the line sits in the middle of it, and a drag maps the pointer's position
+across the split's space to the ratio, so the two agree to within half a gap."
+  (multiple-value-bind (x y width height)
+      (inset-rect x y width height (layout-margin layout))
+    (let ((gap (layout-gap layout))
+          (lines '()))
+      (labels ((walk (node node-x node-y node-width node-height)
+                 (unless (typep node 'frame)
+                   (multiple-value-bind (first-x first-y first-width first-height
+                                         second-x second-y second-width second-height)
+                       (split-rects node-x node-y node-width node-height
+                                    (split-direction node) (split-ratio node) gap)
+                     (ecase (split-direction node)
+                       (:row
+                        (push (list :kind :frame-split :target node :axis :x
+                                    :origin node-x
+                                    :extent (max 1 (- node-width gap))
+                                    :position (+ first-x first-width (floor gap 2))
+                                    :start node-y :length node-height)
+                              lines))
+                       (:column
+                        (push (list :kind :frame-split :target node :axis :y
+                                    :origin node-y
+                                    :extent (max 1 (- node-height gap))
+                                    :position (+ first-y first-height (floor gap 2))
+                                    :start node-x :length node-width)
+                              lines)))
+                     (walk (split-first node) first-x first-y first-width first-height)
+                     (walk (split-second node) second-x second-y
+                           second-width second-height)))))
+        (walk (workspace-frames group) x y width height))
+      (nreverse lines))))
+
 (defun dwindle-split-direction (container frame)
   "The direction a new frame splits off FRAME with, alternating from FRAME's parent.
 

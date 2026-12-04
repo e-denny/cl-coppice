@@ -77,6 +77,27 @@ what a monocle layout means.  The default is :FRAME."))
 (defmethod layout-display ((layout layout))
   :frame)
 
+(defgeneric layout-boundaries (layout group x y width height)
+  (:documentation
+   "The lines of this group's arrangement a pointer may drag, each as a plist.
+
+X, Y, WIDTH and HEIGHT are the region the group is laid out in.  A boundary is
+(:KIND :FRAME-SPLIT :TARGET SPLIT :AXIS :X|:Y :ORIGIN N :EXTENT N :POSITION N :START N
+:LENGTH N): the kind and target say what a drag writes, AXIS which coordinate it moves
+on, ORIGIN and EXTENT are the span whose fraction is the value a drag produces,
+POSITION is where the line is now, and START and LENGTH are the line's own extent along
+the other axis, which is what makes a press mean one line rather than another.  The
+drawing code and the drag both read the model through this, so a policy that arranges
+by position and has no lines of its own simply answers NIL -- which is the default.
+
+This is the fourth question a layout answers (D151).  It exists because a frame split
+is not a division of the screen: whether it means anything is the policy's answer, and
+only a policy that divides by the frame tree can say where its draggable lines are."))
+
+(defmethod layout-boundaries ((layout layout) group x y width height)
+  (declare (ignore group x y width height))
+  nil)
+
 ;;; ---------------------------------------------------------------------------
 ;;; Geometry helpers, for policies to build on
 ;;; ---------------------------------------------------------------------------
