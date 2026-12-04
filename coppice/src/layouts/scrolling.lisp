@@ -119,6 +119,25 @@ group is a picture of the strip, not of the visible part of it."
                                         column-width tile-height)))
             do (incf column-x (+ column-width gap))))))
 
+(defmethod layout-boundaries ((layout scrolling) group x y width height)
+  "The right edge of the focused column, when another column is divided off by it.
+
+A strip with one column is not divided, so it has no line: the region's edge is not a
+boundary between windows.  The focused column starts at the region's left inset -- the
+strip is scrolled so the focus is at the edge -- so its right edge is the first line a
+pointer can mean, and dragging it writes the group's :COLUMN-WIDTH setting in pixels,
+which is the value ADJUST-COLUMN-WIDTH writes too."
+  (multiple-value-bind (x y width height)
+      (inset-rect x y width height (layout-margin layout))
+    (let* ((columns (scrolling-columns (workspace-frames group)))
+           (gap (layout-gap layout))
+           (column-width (scrolling-column-size layout group columns width)))
+      (when (> (length columns) 1)
+        (list (list :kind :column-width :target group :axis :x
+                    :origin x :extent width
+                    :position (+ x column-width (floor gap 2))
+                    :start y :length height))))))
+
 (defun adjust-column-width (group delta &optional (layout nil))
   "Widen (positive DELTA) or narrow (negative) GROUP's columns by DELTA pixels.
 

@@ -44,22 +44,41 @@ size.  GAP and MARGIN default to 0 and must not be negative.  Returns the layout
                  :gap gap
                  :margin margin))
 
-(defun master-stack-rects (layout x y width height count)
+(defun master-stack-master-count (layout group)
+  "How many masters GROUP's master column holds: its own setting, else the layout's.
+
+A region's layout object is shared by its groups (D148), so a count a user changed for
+one group is stored on the group; the layout's value is what a group inherits when it
+has said nothing."
+  (or (workspace-layout-setting group :master-count) (master-count layout)))
+
+(defun master-stack-master-ratio (layout group)
+  "GROUP's master column share: its own setting, else the layout's.
+
+The same reason as MASTER-STACK-MASTER-COUNT: a ratio dragged in one group must not
+move the divider in every other group of the region."
+  (or (workspace-layout-setting group :master-ratio) (master-ratio layout)))
+
+(defun master-stack-rects (layout x y width height count
+                           &key (ratio (master-ratio layout))
+                                (masters (master-count layout)))
   "COUNT rectangles in the master and stack columns inside X, Y, WIDTH, HEIGHT.
 
-This is the arithmetic behind both LAYOUT-RECTANGLES and LAYOUT-FRAME-RECTS, written
-once so a count and a frame list cannot disagree."
+RATIO is the master column's share and MASTERS how many windows it holds; both default
+to the layout's own and are passed explicitly when a group has its own (D152).  This is
+the arithmetic behind both LAYOUT-RECTANGLES and LAYOUT-FRAME-RECTS, written once so a
+count and a frame list cannot disagree."
   (when (plusp count)
     (multiple-value-bind (x y width height)
         (inset-rect x y width height (layout-margin layout))
       (let* ((gap (layout-gap layout))
-             (masters (min (master-count layout) count))
+             (masters (min masters count))
              (stacked (- count masters))
              (columns (if (plusp stacked) 2 1))
              (inner-width (max 1 (- width (* gap (1- columns)))))
              (master-width (if (= columns 2)
                                (max 1 (min (1- inner-width)
-                                           (floor (* inner-width (master-ratio layout)))))
+                                           (floor (* inner-width ratio))))
                                inner-width))
              (stack-width (if (= columns 2) (- inner-width master-width) 0))
              (rectangles '()))
@@ -94,7 +113,35 @@ launching anything."
   (let ((frames (container-frames (workspace-frames group))))
     (pair-frames-with-rects
      frames
-     (master-stack-rects layout x y width height (length frames)))))
+     (master-stack-rects layout x y width height (length frames)
+                         :ratio (master-stack-master-ratio layout group)
+                         :masters (master-stack-master-count layout group)))))
+
+(defmethod layout-boundaries ((layout master-stack) group x y width height)
+  "The column boundary, when there is a stack to divide off.
+
+With no stack the master column takes the whole width and there is no line: the edge of
+the region is not a division between two windows.  The position is computed with the
+same arithmetic LAYOUT-FRAME-RECTS uses -- the group's own ratio and count included --
+so the line is where the master column actually ends, and with a gap it sits in the
+middle of the gap.  Dragging it writes the group's :MASTER-RATIO setting, not the
+layout's, so it changes this group only (D152)."
+  (let* ((frames (container-frames (workspace-frames group)))
+         (count (length frames))
+         (masters (min (master-stack-master-count layout group) count)))
+    (when (> count masters)
+      (multiple-value-bind (x y width height)
+          (inset-rect x y width height (layout-margin layout))
+        (let* ((gap (layout-gap layout))
+               (inner-width (max 1 (- width gap)))
+               (master-width
+                 (max 1 (min (1- inner-width)
+                             (floor (* inner-width
+                                       (master-stack-master-ratio layout group)))))))
+          (list (list :kind :master-ratio :target group :axis :x
+                      :origin x :extent inner-width
+                      :position (+ x master-width (floor gap 2))
+                      :start y :length height)))))))
 
 (define-layout :master (options)
   "Masters on the left, a stack on the right (:MASTER and :MASTER-STACK)."

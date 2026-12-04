@@ -3,21 +3,27 @@
 ;;;;
 ;;;; Dragging a line the arrangement is divided by.
 ;;;;
-;;;; Two things are draggable, and they are the two the model can answer for:
+;;;; What a drag writes is one of four things, and each answers a question the model can
+;;;; ask rather than one this file guesses:
 ;;;;
 ;;;;   A REGION SPLIT divides the screen, so every layout respects it: change its ratio
 ;;;;   and each side's layout divides the smaller rectangle by its own rule.
 ;;;;
 ;;;;   A FRAME SPLIT is an arrangement inside one group, so the policy says where its
 ;;;;   lines are -- LAYOUT-BOUNDARIES (D151).  Dwindle's lines are its tree's splits;
-;;;;   master and stack tile by position and answer NIL, which is why dragging a line
-;;;;   that policy would ignore is not offered.
+;;;;   a policy that arranges by position answers NIL, because dragging a line it would
+;;;;   ignore is a control that does nothing.
 ;;;;
-;;;; Enumerating both through the same description keeps one hit test and one grab: a
-;;;; boundary is a line (its axis, its position, its own extent) and a ratio to write
-;;;; (the span it divides and what object owns the value).  A region split's span is
-;;;; its rectangle; a frame split's is the space its parent gave it, which is the same
-;;;; arithmetic the layout used to draw it.
+;;;;   A MASTER RATIO and a COLUMN WIDTH are also inside one group, and the policy that
+;;;;   divides by them answers with them (D152).  Both are written as the group's own
+;;;;   settings, never as the layout's: a region shares its layout object among its
+;;;;   groups, so dragging the divider in one group must not move it in every group.
+;;;;
+;;;; Enumerating all of them through the same description keeps one hit test and one
+;;;; grab: a boundary is a line (its axis, its position, its own extent) and a value to
+;;;; write (the span it divides and what object owns the value).  A region split's span
+;;;; is its rectangle; the others' are the spaces the layout drew, with the same
+;;;; arithmetic the layout used to draw them.
 ;;;;
 ;;;; The gesture is Super and the left button within a few pixels of a line.  A
 ;;;; modifier is required because a line is the edge of a client's rectangle rather
@@ -130,21 +136,39 @@ sliver rather than turning a side inside out."
     (max 0.05 (min 0.95 (coerce ratio 'single-float)))))
 
 (defun resize-boundary (boundary coordinate)
-  "Move BOUNDARY to COORDINATE and return the ratio it now has.
+  "Move BOUNDARY to COORDINATE and return the value it now has.
 
-A region split is resized after its ratio changes, because its children's rectangles are
-derived from it.  A frame split only records the ratio: the layout recomputes every
-rectangle from the tree, so there is nothing to derive here."
-  (let ((ratio (boundary-ratio boundary coordinate))
-        (target (getf boundary :target)))
+The value is a ratio for the things that divide space by a share -- a region split, a
+frame split, a master column -- and pixels for a scrolling column, which is a width.
+A region split is resized after its ratio changes, because its children's rectangles
+are derived from it; a frame split only records the ratio and the layout recomputes; a
+master ratio and a column width are written as the group's own settings, so the other
+groups of the region keep theirs (D148, D152)."
+  (let ((target (getf boundary :target)))
     (ecase (getf boundary :kind)
       (:region-split
-       (setf (region-split-ratio target) ratio)
-       (region-resize target (region-x target) (region-y target)
-                      (region-width target) (region-height target)))
+       (let ((ratio (boundary-ratio boundary coordinate)))
+         (setf (region-split-ratio target) ratio)
+         (region-resize target (region-x target) (region-y target)
+                        (region-width target) (region-height target))
+         ratio))
       (:frame-split
-       (setf (split-ratio target) ratio)))
-    ratio))
+       (let ((ratio (boundary-ratio boundary coordinate)))
+         (setf (split-ratio target) ratio)
+         ratio))
+      (:master-ratio
+       ;; A master column narrower than a tenth or wider than nine tenths is what the
+       ;; constructor refuses, so a drag stops at the same place a configuration does.
+       (let ((ratio (max 0.1 (min 0.9 (boundary-ratio boundary coordinate)))))
+         (setf (workspace-layout-setting target :master-ratio) ratio)
+         ratio))
+      (:column-width
+       (let* ((region (workspace-region target))
+              (region-width (if region (region-width region) 1280))
+              (width (max (floor region-width 10)
+                          (min region-width (- coordinate (getf boundary :origin))))))
+         (setf (workspace-layout-setting target :column-width) width)
+         width)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; The grab
@@ -158,14 +182,15 @@ rectangle from the tree, so there is nothing to derive here."
    ;; the line five pixels on the first motion.
    (offset :initarg :offset :reader boundary-grab-offset))
   (:documentation
-   "A drag of one boundary: a region split's line or a frame split's.
+   "A drag of one boundary: a region split's line, a frame split's, or a group setting's.
 
 The grab holds the boundary description, the compositor, and the pointer's offset from
-the line.  Every motion writes the new ratio through RESIZE-BOUNDARY and lays the screen
+the line.  Every motion writes the new value through RESIZE-BOUNDARY and lays the screen
 out again, so the window keeps up with the mouse; there is nothing to commit when the
-button is released, because the ratio *is* the state.  A region split's ratio is not
-written to the state file (a region tree is configuration, D143) and a frame split's
-lives in the group's frame tree, which is the group's own arrangement."))
+button is released, because the value *is* the state.  A region split's ratio is not
+written to the state file (a region tree is configuration, D143); a frame split's lives
+in the group's frame tree, and a master ratio or column width in the group's layout
+settings -- both the group's own arrangement, not the region's."))
 
 (defmethod cf.grab:grab-motion ((grab boundary-grab) x y)
   "Move the boundary GRAB holds to the pointer, and lay the screen out again."
