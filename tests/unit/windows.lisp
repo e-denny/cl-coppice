@@ -299,3 +299,245 @@
         "a group with no region lays out in the default rectangle")
     (ok (typep (coppice:workspace-effective-layout group) 'coppice:master-stack)
         "and falls back to master and stack")))
+
+;;; ---------------------------------------------------------------------------
+;;; The layout registry
+;;; ---------------------------------------------------------------------------
+
+(deftest every-built-in-policy-is-registered
+  (dolist (name '(:master :master-stack :dwindle :floating :scrolling :monocle
+                  :stacking :tabbed))
+    (ok (member name (coppice:layout-types))
+        (format nil "~S is a policy the image knows" name)))
+  (dolist (name '(:monocle :scrolling :stacking :floating))
+    (ok (typep (coppice:make-layout name '()) 'coppice:layout)
+        (format nil "~S builds a layout" name)))
+  (ok (stringp (coppice:layout-documentation :scrolling))
+      "a policy carries the documentation its file gave it")
+  (ok (handler-case (progn (coppice:make-layout :no-such-layout '()) nil)
+        (error () t))
+      "an unknown policy is refused, and the error names the known ones"))
+
+(defclass full-region (coppice:layout)
+  ()
+  (:documentation "A test policy: every frame gets the whole region."))
+
+(defmethod coppice:layout-frame-rects ((layout full-region) group x y width height)
+  (coppice:pair-frames-with-rects
+   (coppice:container-frames (coppice:workspace-frames group))
+   (loop repeat (coppice:container-frame-count (coppice:workspace-frames group))
+         collect (list x y width height))))
+
+(coppice:define-layout :full-region (options)
+  "Every frame fills the region; a test's own policy, registered at load."
+  (declare (ignore options))
+  (make-instance 'full-region))
+
+(deftest a-user-policy-registers-itself
+  (ok (member :full-region (coppice:layout-types))
+      "a policy a file registers is in the registry")
+  (let ((layout (coppice:make-layout :full-region '())))
+    (ok (typep layout 'full-region)
+        "and the registry builds it")
+    (let ((group (coppice:make-workspace :name "1" :layout layout)))
+      (coppice:workspace-add-window group 'a)
+      (coppice:workspace-add-window group 'b)
+      (ok (equal (list (list 0 0 800 600) (list 0 0 800 600))
+                 (mapcar #'rest (coppice:workspace-frame-rects group 0 0 800 600)))
+          "and its geometry is the geometry it implements"))))
+
+;;; ---------------------------------------------------------------------------
+;;; Monocle, stacking and scrolling
+;;; ---------------------------------------------------------------------------
+
+(defun three-window-group (layout)
+  "A group holding clients A, B and C, focused on C, arranged by LAYOUT."
+  (let ((group (coppice:make-workspace :name "1" :layout layout)))
+    (dolist (client '(a b c))
+      (coppice:workspace-add-window group client))
+    group))
+
+(deftest monocle-fills-the-region-and-shows-one-window
+  (let* ((group (three-window-group (coppice:make-monocle-layout)))
+         (rects (coppice:workspace-frame-rects group 0 0 800 600)))
+    (ok (equal (list (list 0 0 800 600) (list 0 0 800 600) (list 0 0 800 600))
+               (mapcar #'rest rects))
+        "every frame is where the monocle draws")
+    (ok (equal (list 'c) (coppice:workspace-visible-clients group))
+        "only the focused frame's client is displayed")
+    (coppice:workspace-focus-window group 'a)
+    (ok (equal (list 'a) (coppice:workspace-visible-clients group))
+        "and moving the focus moves the monocle")))
+
+(deftest stacking-puts-every-window-on-screen-in-a-pile
+  (let* ((group (three-window-group (coppice:make-stacking-layout :step 20)))
+         (rects (mapcar #'rest (coppice:workspace-frame-rects group 0 0 800 600))))
+    (ok (equal (list 0 20 40) (mapcar #'second rects))
+        "each frame is pushed down by one more step")
+    (ok (every (lambda (rect) (= 800 (third rect))) rects)
+        "every frame is the region's width")
+    (ok (equal (list 'a 'b 'c) (coppice:workspace-visible-clients group))
+        "every client is displayed, which is what makes it a stack")
+    (ok (= 560 (fourth (third rects)))
+        "and each frame is shortened by its offset, so the pile stays inside the region")))
+
+(deftest a-stack-step-cannot-push-a-frame-off-the-region
+  (let* ((group (three-window-group (coppice:make-stacking-layout :step 400)))
+         (rects (mapcar #'rest (coppice:workspace-frame-rects group 0 0 800 600))))
+    (ok (< (second (third rects)) 600)
+        "the last frame still starts inside the region")))
+
+(deftest scrolling-lays-columns-out-as-a-strip
+  (let* ((group (three-window-group (coppice:make-scrolling-layout)))
+         (rects (mapcar #'rest (coppice:workspace-frame-rects group 0 0 1000 600))))
+    (ok (equal (list -1000 -500 0) (mapcar #'first rects))
+        "the focused column is at the region's left edge and the others are before it")
+    (ok (every (lambda (rect) (= 500 (third rect))) rects)
+        "each column is the layout's share of the region's width")
+    (ok (equal (list 'a 'b 'c) (coppice:workspace-visible-clients group))
+        "each column displays its frame's client, so three columns show three windows")))
+
+(deftest a-single-scrolling-column-uses-the-whole-region
+  (let ((group (coppice:make-workspace :name "1"
+                                       :layout (coppice:make-scrolling-layout))))
+    (coppice:workspace-add-window group 'only)
+    (ok (equal (list (list 0 0 1000 600))
+               (mapcar #'rest (coppice:workspace-frame-rects group 0 0 1000 600)))
+        "one window is not half a screen scrolled to the edge")))
+
+(deftest scrolling-columns-stack-frames-vertically
+  (let ((group (coppice:make-workspace :name "1"
+                                       :layout (coppice:make-scrolling-layout))))
+    (coppice:workspace-add-window group 'a)
+    ;; Split the column vertically and put B in its lower half: one column, two frames.
+    (coppice:workspace-split-frame group :direction :column)
+    (let ((frames (coppice:container-frames (coppice:workspace-frames group))))
+      (coppice:workspace-add-window group 'b :frame (second frames)))
+    (let ((rects (mapcar #'rest (coppice:workspace-frame-rects group 0 0 1000 600))))
+      (ok (= 1 (length (coppice:scrolling-columns (coppice:workspace-frames group))))
+          "a column split is one column")
+      (ok (equal (list 0 300) (mapcar #'second rects))
+          "and its frames stack from the top, each half the height"))))
+
+(deftest a-column-width-belongs-to-the-group
+  (let* ((region (coppice:make-region :width 1000 :height 600
+                                      :layout (coppice:make-scrolling-layout)
+                                      :workspace-count 2))
+         (one (coppice:region-group region "1"))
+         (two (coppice:region-group region "2")))
+    (coppice:workspace-add-window one 'a)
+    (coppice:workspace-add-window one 'a2)
+    (coppice:workspace-add-window two 'b)
+    (ok (= 700 (coppice:adjust-column-width one 200))
+        "widening the group's column answers the new width")
+    (ok (equal (list (list -700 0 700 600) (list 0 0 700 600))
+               (mapcar #'rest (coppice:workspace-frame-rects one 0 0 1000 600)))
+        "and the layout uses it, scrolled so the focused column is at the edge")
+    (ok (equal (list (list 0 0 1000 600))
+               (mapcar #'rest (coppice:workspace-frame-rects two 0 0 1000 600)))
+        "while the region's other group keeps its own width")))
+
+;;; ---------------------------------------------------------------------------
+;;; Group lifecycle
+;;; ---------------------------------------------------------------------------
+
+(deftest a-fixed-region-keeps-its-empty-groups
+  (let* ((region (coppice:make-region :workspace-count 3))
+         (two (coppice:region-group region "2")))
+    (coppice:workspace-add-window two 'a)
+    (coppice:workspace-remove-window two 'a)
+    (ok (zerop (coppice:region-prune-groups region))
+        "a fixed region removes nothing")
+    (ok (= 3 (coppice:region-group-count region))
+        "and keeps every group it was made with")))
+
+(deftest a-dynamic-region-removes-a-group-that-lost-its-last-client
+  (let* ((region (coppice:make-region :workspace-count 3 :lifecycle :dynamic
+                                      :minimum 2))
+         (two (coppice:region-group region "2")))
+    (coppice:workspace-add-window two 'a)
+    (coppice:workspace-remove-window two 'a)
+    (ok (= 1 (coppice:region-prune-groups region))
+        "the empty group that is not selected goes")
+    (ok (= 2 (coppice:region-group-count region))
+        "and the region is at its minimum")))
+
+(deftest a-dynamic-region-never-prunes-below-its-minimum
+  (let* ((region (coppice:make-region :workspace-count 3 :lifecycle :dynamic
+                                      :minimum 3)))
+    (ok (zerop (coppice:region-prune-groups region))
+        "three empty groups against a minimum of three removes none")
+    (ok (= 3 (coppice:region-group-count region))
+        "so a session can start with empty groups on purpose")))
+
+(deftest a-dynamic-region-keeps-the-group-being-shown
+  (let* ((region (coppice:make-region :workspace-count 3 :lifecycle :dynamic
+                                      :minimum 1))
+         (one (coppice:region-group region "1")))
+    (coppice:region-select region one)
+    (coppice:workspace-add-window one 'a)
+    (coppice:workspace-remove-window one 'a)
+    (coppice:region-prune-groups region)
+    (ok (member one (coerce (coppice:region-groups region) 'list) :test #'eq)
+        "the selected group is where the user is, so it stays")))
+
+(deftest a-dynamic-region-keeps-an-empty-group-ahead
+  (let* ((region (coppice:make-region :workspace-count 1 :lifecycle :dynamic
+                                      :minimum 1))
+         (one (coppice:region-group region "1")))
+    (coppice:workspace-add-window one 'a)
+    (let ((ahead (coppice:region-ensure-empty-ahead region)))
+      (ok (and ahead (null (coppice:workspace-windows ahead)))
+          "a group with nothing in it is waiting after the selected one")
+      (ok (= 2 (coppice:region-group-count region))
+          "and the region grew by one")
+      (ok (eq one (coppice:region-selection region))
+          "without taking the screen from the user"))))
+
+(deftest a-new-group-is-named-with-the-first-free-number
+  (let* ((region (coppice:make-region :group-names '("1" "2" "code")))
+         (group (coppice:region-add-group region)))
+    (ok (string= "3" (coppice:workspace-name group))
+        "a free number is the name a created group gets")))
+
+(defun phase-1-remove-ok-p (region group)
+  "Remove GROUP from REGION and report whether it went."
+  (and (coppice:region-remove-group region group) t))
+
+(deftest removing-a-group-refuses-to-lose-windows-or-the-last-group
+  (let* ((region (coppice:make-region :workspace-count 2))
+         (one (coppice:region-group region "1"))
+         (two (coppice:region-group region "2")))
+    (coppice:workspace-add-window two 'a)
+    (ok (handler-case (progn (coppice:region-remove-group region two) nil)
+          (error () t))
+        "a group that still holds a client is refused")
+    (ok (phase-1-remove-ok-p region one)
+        "an empty group can be removed")
+    (ok (handler-case (progn (coppice:region-remove-group region
+                                                            (coppice:region-selection region))
+                             nil)
+          (error () t))
+        "and the last group cannot")))
+
+(deftest switching-past-the-end-grows-a-dynamic-region
+  (let* ((region (coppice:make-region :workspace-count 2 :lifecycle :dynamic
+                                      :minimum 1))
+         (two (coppice:region-group region "2")))
+    (coppice:workspace-add-window two 'a)
+    (coppice:region-select region two)
+    (let ((next (coppice:switch-group-by region 1)))
+      (ok (= 3 (coppice:region-group-count region))
+          "the region grew a group rather than wrapping")
+      (ok (eq next (aref (coppice:region-groups region) 2))
+          "and the answer is the new group"))))
+
+(deftest switching-past-the-end-wraps-a-fixed-region
+  (let* ((region (coppice:make-region :workspace-count 2))
+         (two (coppice:region-group region "2")))
+    (coppice:region-select region two)
+    (let ((next (coppice:switch-group-by region 1)))
+      (ok (= 2 (coppice:region-group-count region))
+          "a fixed region does not grow")
+      (ok (eq next (coppice:region-group region "1"))
+          "it wraps to the first group"))))

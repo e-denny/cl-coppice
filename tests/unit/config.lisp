@@ -160,7 +160,7 @@ When HINT is given, the condition's hint must contain it."
     (ok (equal '(:type :master :master-count 2 :master-ratio 0.5 :gaps 4 :margin 0)
                (coppice:config-default-layout config))
         "the default layout keeps the type and the values the file gave")
-    (ok (equal '(("2" :type :master :master-count 1 :master-ratio 0.55 :gaps 0 :margin 0))
+    (ok (equal '(("2" :type :master :master-count 1 :gaps 0 :margin 0))
                (coppice:config-workspace-layouts config))
         "the workspace layout is keyed by the workspace's name")
     (ok (= 1 (length (coppice:config-bindings config)))

@@ -88,6 +88,7 @@ that crashed on an unanswerable switch request would lose the screen for good."
 
 (defun start (&key (mode :headless)
                    width height (scale 1) (workspace-count 9)
+                   (grouping :desktops) (lifecycle :fixed) (minimum 1)
                    (background #xFF000000)
                    display-name
                    runtime-dir
@@ -103,7 +104,9 @@ that crashed on an unanswerable switch request would lose the screen for good."
 
 MODE is :HEADLESS (the default), :NESTED or :DRM.  WIDTH and HEIGHT are the output's
 layout size and SCALE is device pixels per layout coordinate; each mode supplies a
-default when they are NIL.  WORKSPACE-COUNT is how many workspaces the output gets.
+default when they are NIL.  WORKSPACE-COUNT is how many groups the output starts with, GROUPING is the output's
+grouping model (:DESKTOPS or :TAGS), and LIFECYCLE with MINIMUM says whether that set is
+fixed or grown and pruned as clients come and go (D142, D147).
 BACKGROUND is the premultiplied 0xAARRGGBB colour the frame is cleared to.
 
 DISPLAY-NAME and RUNTIME-DIR name the socket clients connect to.  A nested session
@@ -132,6 +135,7 @@ is missing, the seat is refused, or the screen cannot be programmed."
        (let ((compositor (make-coppice
                           :width (or width 1280) :height (or height 800)
                           :scale scale :workspace-count workspace-count
+                          :grouping grouping :lifecycle lifecycle :minimum minimum
                           :background background
                           :display-name (or display-name "coppice-1")
                           :runtime-dir runtime-dir
@@ -159,6 +163,8 @@ is missing, the seat is refused, or the screen cannot be programmed."
                (initialize-coppice (nested:nested-compositor backend)
                                    :width (or width 1280) :height (or height 800)
                                    :workspace-count workspace-count
+                                   :grouping grouping :lifecycle lifecycle
+                                   :minimum minimum
                                    :state-file state-path)
                (make-instance 'session :mode :nested
                                       :compositor (nested:nested-compositor backend)
@@ -192,6 +198,7 @@ is missing, the seat is refused, or the screen cannot be programmed."
                        (make-coppice
                         :width layout-width :height layout-height
                         :scale scale :workspace-count workspace-count
+                        :grouping grouping :lifecycle lifecycle :minimum minimum
                         :background background
                         :scanout-formats (vt:vt-output-scannable-formats output)
                         :scanout-device (drm:drm-device-number card)

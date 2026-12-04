@@ -36,7 +36,8 @@
     path))
 
 (defmacro with-coppice ((compositor &key (width 1000) (height 600)
-                                      (workspace-count 3)) &body body)
+                                      (workspace-count 3) grouping lifecycle minimum)
+                        &body body)
   "A headless coppice session on a private socket, with a quiet server.
 
 The session's state file is off, so a test never writes to the person's state.  The
@@ -51,6 +52,9 @@ teardown's business."
                               :mode :headless
                               :width ,width :height ,height
                               :workspace-count ,workspace-count
+                              :grouping (or ,grouping :desktops)
+                              :lifecycle (or ,lifecycle :fixed)
+                              :minimum (or ,minimum 1)
                               :display-name "coppice-test-0"
                               :runtime-dir ,directory
                               :state-file nil
@@ -719,3 +723,53 @@ WL_COMPOSITOR.CREATE_SURFACE makes in a real session."
         (coppice:switch-workspace (coppice:region-group region "1") compositor)
         (ok (scene:node-visible-p (cf:surface-scene-node surface))
             "and shown again when its group comes back")))))
+
+;;; ---------------------------------------------------------------------------
+;;; Group lifecycle on a live compositor (D147)
+;;; ---------------------------------------------------------------------------
+
+(deftest a-launch-into-the-last-dynamic-group-keeps-one-empty-ahead
+  (with-coppice (compositor :width 800 :height 600 :workspace-count 1
+                            :lifecycle :dynamic :minimum 1)
+    (let ((region (coppice:current-region compositor)))
+      (multiple-value-bind (surface) (fake-window compositor)
+        (ok (member surface
+                    (coppice:workspace-windows (coppice:region-group region "1"))
+                    :test #'eq)
+            "the launch went into the group that was selected")
+        (ok (= 2 (coppice:region-group-count region))
+            "and the region put an empty group after it")
+        (ok (null (coppice:workspace-windows (coppice:region-group region "2")))
+            "the group ahead is empty, waiting")))))
+
+(deftest closing-the-last-client-of-a-dynamic-group-removes-it
+  (with-coppice (compositor :width 800 :height 600 :workspace-count 2
+                            :lifecycle :dynamic :minimum 1)
+    (let* ((region (coppice:current-region compositor))
+           (two (coppice:region-group region "2")))
+      (multiple-value-bind (surface) (fake-window compositor)
+        (coppice:assign-client :client surface :region region :group two
+                               :compositor compositor)
+        (ok (member surface (coppice:workspace-windows two) :test #'eq)
+            "the client is in the second group")
+        (coppice:switch-workspace (coppice:region-group region "1") compositor)
+        (setf (srv:surface-mapped-p surface) nil)
+        (ok (coppice:prune-workspaces compositor)
+            "the closed window is noticed")
+        (ok (= 1 (coppice:region-group-count region))
+            "and a dynamic region is back to its minimum")
+        (ok (null (coppice:region-group region "2"))
+            "the group that lost its last client is gone")))))
+
+(deftest a-fixed-region-keeps-a-group-that-lost-its-last-client
+  (with-coppice (compositor :width 800 :height 600 :workspace-count 2)
+    (let* ((region (coppice:current-region compositor))
+           (two (coppice:region-group region "2")))
+      (multiple-value-bind (surface) (fake-window compositor)
+        (coppice:assign-client :client surface :region region :group two
+                               :compositor compositor)
+        (coppice:switch-workspace (coppice:region-group region "1") compositor)
+        (setf (srv:surface-mapped-p surface) nil)
+        (coppice:prune-workspaces compositor)
+        (ok (= 2 (coppice:region-group-count region))
+            "a fixed region keeps the group it was made with even when empty")))))

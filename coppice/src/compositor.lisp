@@ -44,18 +44,25 @@ covering the screen, or a split of several -- and the first leaf is the primary 
 which is where a window goes when nothing else is asked for."))
 
 (defun make-coppice-output (&key (name "output-1") (width 1280) (height 800)
-                                 (workspace-count 9) (grouping :desktops) layout)
+                                 (workspace-count 9) (grouping :desktops)
+                                 (lifecycle :fixed) (minimum 1) layout)
   "An output named NAME, WIDTH by HEIGHT, with WORKSPACE-COUNT groups.
 
 The output has one region covering it, holding WORKSPACE-COUNT groups named \"1\"
 through the count, each with the region's LAYOUT.  GROUPING is :DESKTOPS by default,
 so the output behaves as a conventional set of virtual desktops; :TAGS makes the
-groups tags a client may belong to several of.  WORKSPACE-COUNT must be positive.
-Returns the output."
+groups tags a client may belong to several of.  LIFECYCLE is :FIXED (the default:
+every group stays, empty or not) or :DYNAMIC (a group is created when a launch needs
+one and removed once its last client has gone, down to MINIMUM groups).  The two ways
+to start with empty groups are the same knob: a :fixed region with a count pre-defines
+that many, a :dynamic region with that count as its minimum does the same and then
+follows the clients.  WORKSPACE-COUNT must be positive.  Returns the output."
   (unless (and (integerp workspace-count) (plusp workspace-count))
     (error "WORKSPACE-COUNT must be a positive integer, not ~S" workspace-count))
   (let ((region (make-region :x 0 :y 0 :width width :height height
                              :grouping grouping
+                             :lifecycle lifecycle
+                             :minimum minimum
                              :layout (or layout (make-master-stack-layout))
                              :workspace-count workspace-count)))
     (let ((output (make-instance 'coppice-output
@@ -83,7 +90,8 @@ one output; the model here already separates output, region, group and frame so 
 second output or a split screen is another object, not a rewrite."))
 
 (defun initialize-coppice (compositor &key width height (workspace-count 9)
-                                          (grouping :desktops) state-file)
+                                          (grouping :desktops) (lifecycle :fixed)
+                                          (minimum 1) state-file)
   "Give COMPOSITOR its output, regions, groups, bindings and remembered state.
 
 COMPOSITOR is a COPPICE-COMPOSITOR made by the framework, either directly or by a
@@ -94,7 +102,9 @@ group it was showing when the file was written.  Makes COMPOSITOR *COMPOSITOR* a
 returns it."
   (let ((output (make-coppice-output :name "output-1" :width width :height height
                                      :workspace-count workspace-count
-                                     :grouping grouping)))
+                                     :grouping grouping
+                                     :lifecycle lifecycle
+                                     :minimum minimum)))
     (setf (compositor-outputs compositor) (list output)
           (focused-output compositor) output
           (compositor-state-file compositor) state-file)
@@ -104,7 +114,7 @@ returns it."
     (setf *compositor* compositor)))
 
 (defun make-coppice (&key (width 1280) (height 800) (scale 1) (workspace-count 9)
-                          (grouping :desktops)
+                          (grouping :desktops) (lifecycle :fixed) (minimum 1)
                           (background #xFF000000)
                           (display-name "coppice-1")
                           (runtime-dir (uiop:getenv "XDG_RUNTIME_DIR"))
@@ -142,7 +152,7 @@ the compositor."
     :main-device main-device
     :compositor-class 'coppice-compositor)
    :width width :height height :workspace-count workspace-count
-   :grouping grouping :state-file state-file))
+   :grouping grouping :lifecycle lifecycle :minimum minimum :state-file state-file))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Queries
@@ -319,6 +329,7 @@ FOCUS defaults to true and gives the client the keyboard.  Returns CLIENT."
       (cf:focus-surface compositor (and (live-window-p client) client)))
     (setf (focused-output compositor)
           (or (region-output region) (focused-output compositor)))
+    (region-ensure-empty-ahead region)
     (apply-layout compositor)
     client))
 
@@ -520,6 +531,25 @@ when it changed, so the caller can lay the output out again."
           (apply-layout compositor)
           t)))))
 
+(defun switch-group-by (region step)
+  "The group STEP groups after REGION's selection, creating one at the end if needed.
+
+STEP is 1 or -1 and wraps at both ends, so two keys visit every group without a
+separate first or last command.  A :DYNAMIC region that is asked to step past a last group
+that holds clients grows one instead of wrapping, because the point of a dynamic region
+is that the group after the last one exists as soon as it is wanted; stepping past an
+empty last group wraps, since the empty group *is* the one that was wanted.  A :FIXED
+region always wraps, because its groups were decided when it was made.  Returns the group and selects nothing."
+  (let* ((groups (region-groups region))
+         (count (length groups))
+         (index (or (region-group-index region (region-selection region)) 0))
+         (target (mod (+ index step) count)))
+    (when (and (= step 1) (= index (1- count)) (= target 0)
+               (eq (region-lifecycle region) :dynamic)
+               (workspace-windows (region-selection region)))
+      (return-from switch-group-by (region-add-group region)))
+    (aref groups target)))
+
 (defun switch-workspace (target &optional (compositor *compositor*) region)
   "Show TARGET on REGION of COMPOSITOR and return the group.
 
@@ -531,11 +561,14 @@ index that does not exist, because a binding or a script that asks for group 12 
 nine-group region has made a mistake worth hearing about."
   (let* ((region (or region (current-region compositor)))
          (old (region-selection region))
-         (new (etypecase target
+         (new (typecase target
                 (workspace target)
                 (integer (or (and (<= 0 target (1- (length (region-groups region))))
                                   (aref (region-groups region) target))
                              (error "no group at index ~D in ~S" target region)))
+                (keyword (ecase target
+                           (:next (switch-group-by region 1))
+                           (:previous (switch-group-by region -1))))
                 (string (or (region-group region target)
                             (error "no group named ~S in ~S" target region)))
                 (symbol (or (region-group region (string target))
@@ -700,7 +733,9 @@ removed."
           (dolist (window (copy-list (workspace-windows workspace)))
             (unless (live-window-p window)
               (workspace-remove-window workspace window)
-              (setf removed t))))))
+              (setf removed t))))
+        (when (plusp (region-prune-groups region))
+          (setf removed t))))
     removed))
 
 ;;; ---------------------------------------------------------------------------

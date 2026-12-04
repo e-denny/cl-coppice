@@ -13,6 +13,17 @@ and a control surface that is just the running Lisp image."
                (:file "src/frame")
                (:file "src/workspace")
                (:file "src/region")
+               ;; One file per layout policy.  Each registers itself with DEFINE-LAYOUT,
+               ;; so a configuration names a policy and this file list is the only place
+               ;; the built-in ones are enumerated.
+               (:module "src/layouts"
+                :serial t
+                :components ((:file "master-stack")
+                             (:file "dwindle")
+                             (:file "floating")
+                             (:file "scrolling")
+                             (:file "monocle")
+                             (:file "stacking")))
                (:file "src/state")
                (:file "src/compositor")
                (:file "src/config")

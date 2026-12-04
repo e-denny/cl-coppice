@@ -43,16 +43,22 @@ on one output."))
 
 (defclass region (region-node)
   ((grouping :initarg :grouping :initform :desktops :accessor region-grouping)
+   (lifecycle :initarg :lifecycle :initform :fixed :accessor region-lifecycle)
+   (minimum :initarg :minimum :initform 1 :accessor region-minimum)
    (groups :initarg :groups :initform #() :accessor region-groups)
    (selection :initform nil :accessor region-selection)
    (layout :initarg :layout :initform nil :accessor region-layout))
   (:documentation
    "A part of a screen that shows one of its groups at a time.
 
-GROUPING is :DESKTOPS or :TAGS (see the file commentary).  GROUPS is a vector of
-WORKSPACE objects, oldest first as the user named them; SELECTION is the one being
-shown.  LAYOUT is the rule that divides the region among the selected group's frames,
-or NIL when each group brings its own."))
+GROUPING is :DESKTOPS or :TAGS (see the file commentary).  LIFECYCLE says where the
+group set comes from: :FIXED pre-defines it and keeps every group even when empty (the
+count is the count), while :DYNAMIC creates a group when a launch needs one and removes
+a group that has lost its last client.  MINIMUM is how few groups a dynamic region will
+prune down to, so a session can start with empty groups on purpose and still get the
+create-on-demand behaviour.  GROUPS is a vector of WORKSPACE objects, oldest first as
+the user named them; SELECTION is the one being shown.  LAYOUT is the rule that divides
+the region among the selected group's frames, or NIL when each group brings its own."))
 
 (defclass region-split (region-node)
   ((direction :initarg :direction :initform :row :accessor region-split-direction)
@@ -94,25 +100,35 @@ the user wants.  The split's own rectangle is the one its parent gave it."))
           'vector))
 
 (defun make-region (&key (x 0) (y 0) (width 1280) (height 800)
-                         (grouping :desktops) layout
+                         (grouping :desktops) (lifecycle :fixed) (minimum 1) layout
                          group-names (workspace-count 9))
   "A leaf region at X, Y, WIDTH by HEIGHT, with its own grouping and groups.
 
-GROUPING is :DESKTOPS (the default) or :TAGS.  GROUP-NAMES, when given, names the
-groups and decides how many there are; otherwise WORKSPACE-COUNT groups are made,
-named \"1\" through the count, as an output's workspaces are.  LAYOUT is the region's
-own rule and NIL lets each group bring its own.  The first group is selected.
-Returns the region."
+GROUPING is :DESKTOPS (the default) or :TAGS.  LIFECYCLE is :FIXED (the default) or
+:DYNAMIC, and MINIMUM is how few groups a dynamic region will prune down to.  The two
+ways to start a session with empty groups are the same knob seen from either end: a
+:fixed region with a workspace count pre-defines that many, and a :dynamic region with
+the same count as its minimum starts with them and still creates and removes groups as
+clients come and go.  GROUP-NAMES, when given, names the groups and decides how many
+there are; otherwise WORKSPACE-COUNT groups are made, named \"1\" through the count.
+LAYOUT is the region's own rule and NIL lets each group bring its own.  The first group
+is selected.  Returns the region."
   (unless (member grouping '(:desktops :tags))
     (error "GROUPING must be :DESKTOPS or :TAGS, not ~S" grouping))
+  (unless (member lifecycle '(:fixed :dynamic))
+    (error "LIFECYCLE must be :FIXED or :DYNAMIC, not ~S" lifecycle))
   (unless (and (integerp workspace-count) (plusp workspace-count))
     (error "WORKSPACE-COUNT must be a positive integer, not ~S" workspace-count))
+  (unless (and (integerp minimum) (<= 1 minimum workspace-count))
+    (error "MINIMUM must be between 1 and WORKSPACE-COUNT (~D), not ~S"
+           workspace-count minimum))
   (let* ((names (or group-names
                     (loop for index below workspace-count
                           collect (format nil "~D" (1+ index)))))
          (region (make-instance 'region
                                 :x x :y y :width width :height height
-                                :grouping grouping :layout layout
+                                :grouping grouping :lifecycle lifecycle
+                                :minimum minimum :layout layout
                                 :groups (make-groups names :layout layout))))
     (setf (region-selection region) (aref (region-groups region) 0))
     (dolist (group (coerce (region-groups region) 'list))
@@ -197,6 +213,8 @@ model, and LAYOUT its layout.  Signals an error when REGION is not a leaf of NOD
                                      :width (region-width node)
                                      :height (region-height node)
                                      :grouping (or grouping (region-grouping node))
+                                     :lifecycle (region-lifecycle node)
+                                     :minimum (region-minimum node)
                                      :layout (or layout (region-layout node))
                                      :group-names (region-group-names node))))
                         (when groups
@@ -271,12 +289,119 @@ which is exactly the single-display rule seen from the region's side."
       (loop for group across (region-groups region)
             append (workspace-windows group))
       (let ((selection (region-selection region)))
-        (and selection (remove nil (workspace-shown-windows selection))))))
+        (and selection (workspace-visible-clients selection)))))
 
 (defun region-all-groups (node)
   "Every group of every leaf of NODE, in order."
   (loop for leaf in (region-leaves node)
         append (coerce (region-groups leaf) 'list)))
+
+;;; ---------------------------------------------------------------------------
+;;; Growing and shrinking the group set (D147)
+;;; ---------------------------------------------------------------------------
+
+(defun region-group-count (region)
+  "How many groups REGION has now."
+  (length (region-groups region)))
+
+(defun region-next-group-name (region)
+  "The smallest number REGION does not have a group called, as a string.
+
+Numeric names are what an output's groups are called by default, so a group created on
+demand is also a number a binding can reach.  A group named something else does not
+disturb the count: a region with \"1\", \"2\" and \"code\" answers \"3\"."
+  (let ((used (map 'list #'workspace-name (region-groups region))))
+    (loop for index from 1
+          for name = (format nil "~D" index)
+          unless (member name used :test #'string=)
+            return name)))
+
+(defun region-add-group (region &key name layout select)
+  "Add a group to REGION and return it.
+
+NAME defaults to the smallest unused number (REGION-NEXT-GROUP-NAME), LAYOUT to the
+region's own, and SELECT says whether the new group becomes the shown one -- false by
+default, because a group created ahead of a launch must not steal the screen from the
+group the user is in.  Returns the group."
+  (let ((name (or name (region-next-group-name region)))
+        (group nil))
+    (setf group (make-instance 'workspace
+                               :name (if (stringp name) name (string name))
+                               :layout (or layout (region-layout region))))
+    (setf (region-groups region)
+          (concatenate 'vector (region-groups region) (vector group)))
+    (setf (workspace-region group) region)
+    (when select
+      (region-select region group))
+    group))
+
+(defun region-remove-group (region group)
+  "Remove GROUP from REGION and return it, or NIL when it was not there.
+
+A region always keeps one group, and a group that still holds clients is refused: a
+removal that silently dropped windows would be a worse answer than an error, and the
+caller that means it can move them first and remove the group after.  When the removed
+group was the selected one, the group before it takes the selection, or the first one
+when it was the first."
+  (let ((index (region-group-index region group)))
+    (when index
+      (when (= 1 (region-group-count region))
+        (error "a region keeps at least one group; ~S is the last one"
+               (workspace-name group)))
+      (when (workspace-windows group)
+        (error "the group ~S still holds ~D client~:P; move them before removing it"
+               (workspace-name group) (length (workspace-windows group))))
+      (setf (region-groups region)
+            (concatenate 'vector
+                         (subseq (region-groups region) 0 index)
+                         (subseq (region-groups region) (1+ index))))
+      (setf (workspace-region group) nil)
+      (when (eq group (region-selection region))
+        (setf (region-selection region)
+              (aref (region-groups region) (max 0 (1- index)))))
+      group)))
+
+(defun region-prune-groups (region)
+  "Remove the empty groups a :DYNAMIC region no longer needs, and return the count.
+
+Only :FIXED territory is untouched.  A group is removed when it is empty, is not the
+selected one -- a user sitting in an empty group is not surprised by it disappearing --
+and the region would still have at least MINIMUM groups without it.  A region therefore
+never shrinks below its minimum, never loses the group being shown, and never loses its
+last group.  Returns how many groups were removed."
+  (if (eq (region-lifecycle region) :dynamic)
+      (let ((removed 0)
+            (minimum (region-minimum region)))
+        (dolist (group (coerce (region-groups region) 'list))
+          (when (and (> (region-group-count region) minimum)
+                     (not (eq group (region-selection region)))
+                     (null (workspace-windows group)))
+            (when (region-remove-group region group)
+              (incf removed))))
+        removed)
+      0))
+
+(defun region-ensure-empty-ahead (region)
+  "In a :DYNAMIC region, make sure there is an empty group after the selected one.
+
+This is the create-on-demand half: a launch into the region fills the group the user is
+in, and the region puts an empty group after it, so the next launch or the next
+\"switch right\" has somewhere to go without the user asking for a group first.  :FIXED
+regions do nothing here -- their groups were decided when they were made.  Returns the
+empty group, whether it was created or already there, or NIL when nothing was needed."
+  (when (eq (region-lifecycle region) :dynamic)
+    (let* ((groups (coerce (region-groups region) 'list))
+           (selection (region-selection region))
+           (index (or (position selection groups :test #'eq) 0))
+           (after (nthcdr (1+ index) groups)))
+      (or (find-if (lambda (group) (null (workspace-windows group))) after)
+          (when (and selection (workspace-windows selection))
+            (region-add-group region))))))
+
+(defun region-live-groups (region)
+  "The groups of REGION that hold at least one client, in order."
+  (remove-if (lambda (group) (null (workspace-windows group)))
+             (coerce (region-groups region) 'list)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Laying a region out

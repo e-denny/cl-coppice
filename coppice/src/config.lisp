@@ -199,20 +199,29 @@ Signals CONFIG-ERROR for a missing file and for any reader error."
 ;;; The schema
 ;;; ---------------------------------------------------------------------------
 
-(defparameter *layout-types* '(:master :master-stack :dwindle :floating)
-  "The layout types a configuration may name.
+(defun layout-type-p (value)
+  "True when VALUE names a layout this image has registered.
 
-:MASTER and :MASTER-STACK are the same layout; both spellings are accepted so that a
-config file can say whichever reads better.  :DWINDLE follows the frame tree's own
-splits and :FLOATING leaves each frame where the user put it; the master options
-(:master-count, :master-ratio) mean nothing to those two and are ignored.")
+The registry is the answer rather than a list in this file: each policy registers itself
+when its source loads (LAYOUT.lisp and src/layouts/), and a policy a user defines with
+DEFINE-LAYOUT is therefore nameable in a configuration with no change here."
+  (and (keywordp value) (member value (layout-types)) t))
 
 (defparameter *layout-keys*
   '((:master-count . positive-integer)
     (:master-ratio . ratio)
     (:gaps . non-negative-integer)
-    (:margin . non-negative-integer))
-  "The options a layout section accepts, and the type each value must have.")
+    (:margin . non-negative-integer)
+    (:column-width . positive-integer)
+    (:step . non-negative-integer))
+  "The options a layout section accepts, and the type each value must have.
+
+The list is shared by every policy, and a policy reads the keys it knows: :MASTER-COUNT
+and :MASTER-RATIO for master and stack, :COLUMN-WIDTH for scrolling, :STEP for stacking,
+:GAPS and :MARGIN for all of them.  A key a policy does not read is accepted and
+forgotten, because a schema that grew a key per policy would refuse a file that names a
+key its chosen layout does not use -- and a user switching between two policies would
+have to edit the file rather than the type.")
 
 (defparameter *schema*
   `((:layout
@@ -344,14 +353,16 @@ was found, and FILE and LINE locate it for the report."
                       :hint "write (layout :default :master ...)"))
        value)
       (layout-type
-       (unless (member value *layout-types*)
+       (unless (layout-type-p value)
          (config-fail (format nil "unknown layout type ~S" value)
                       :file file :line line
-                      :expected "one of :master or :master-stack" :got value
+                      :expected (format nil "one of ~{~S~^, ~}" (layout-types))
+                      :got value
                       :hint (let ((close (closest-name (string value)
-                                                       (mapcar #'string *layout-types*))))
-                              (and close (format nil "did you mean :~A?" (string-downcase close))))))
-       (if (eq value :master-stack) :master value))
+                                                       (mapcar #'string (layout-types)))))
+                              (and close (format nil "did you mean :~A?"
+                                                 (string-downcase close))))))
+       value)
       (workspace-name
        (unless (and (stringp value) (plusp (length value)))
          (wrong "a non-empty workspace name"))
@@ -459,6 +470,20 @@ and a repeated key are CONFIG-ERRORS; an unknown key names the closest known one
              (check-value type value section-name key file line)))
   options)
 
+(defun layout-spec (type options)
+  "The plist a layout section describes: its TYPE and the options the file gave.
+
+:GAPS and :MARGIN are always present (0 when the file was silent) because every policy
+reads them; the rest are passed through as written, so a policy reads :MASTER-COUNT or
+:COLUMN-WIDTH or :STEP and ignores what it does not use.  LAYOUT-FROM-SPEC hands the
+plist to the registry, which is why adding a policy needs no change here."
+  (let ((spec (copy-list options)))
+    (unless (member :gaps spec)
+      (setf spec (append spec (list :gaps 0))))
+    (unless (member :margin spec)
+      (setf spec (append spec (list :margin 0))))
+    (list* :type type spec)))
+
 (defun validate-form (form line file known-workspaces)
   "Check one configuration FORM and return the section it describes.
 
@@ -493,11 +518,7 @@ does not allow."
         (ecase (intern (string-upcase section-name) :keyword)
           (:layout
            (list :kind :layout :line line
-                 :spec (list :type (second argument-values)
-                             :master-count (getf options :master-count 1)
-                             :master-ratio (getf options :master-ratio 0.55)
-                             :gaps (getf options :gaps 0)
-                             :margin (getf options :margin 0))))
+                 :spec (layout-spec (second argument-values) options)))
           (:workspace-layout
            (let ((workspace (first argument-values)))
              (when (and known-workspaces
@@ -508,11 +529,7 @@ does not allow."
                             :got workspace))
              (list :kind :workspace-layout :line line
                  :workspace workspace
-                 :spec (list :type (second argument-values)
-                             :master-count (getf options :master-count 1)
-                             :master-ratio (getf options :master-ratio 0.55)
-                             :gaps (getf options :gaps 0)
-                             :margin (getf options :margin 0)))))
+                 :spec (layout-spec (second argument-values) options))))
           (:bind
            (multiple-value-bind (modifiers key-name)
                (check-key-spec (first argument-values) file line)
@@ -631,20 +648,10 @@ workspaces the session will create, for the referential check."
 (defun layout-from-spec (spec)
   "The layout SPEC describes, as an object.
 
-SPEC is a plist of layout options whose :TYPE is one of *LAYOUT-TYPES*.  A MASTER or
-MASTER-STACK spec becomes master and stack with its count and ratio; DWINDLE and
-FLOATING take only the gaps and the margin, because neither has a master column."
-  (ecase (getf spec :type :master)
-    ((:master :master-stack)
-     (make-master-stack-layout
-      :master-count (getf spec :master-count 1)
-      :master-ratio (getf spec :master-ratio 0.55)
-      :gap (getf spec :gaps 0)
-      :margin (getf spec :margin 0)))
-    (:dwindle
-     (make-dwindle-layout :gap (getf spec :gaps 0) :margin (getf spec :margin 0)))
-    (:floating
-     (make-floating-layout :gap (getf spec :gaps 0) :margin (getf spec :margin 0)))))
+SPEC is a plist whose :TYPE a policy registered itself under and whose other keys are
+that policy's options.  There is no case analysis here: the registry constructs the
+layout, so a built-in policy and a user's are built by the same call."
+  (make-layout (or (getf spec :type) :master) spec))
 
 (defun apply-config (compositor config)
   "Apply CONFIG to COMPOSITOR and return COMPOSITOR.

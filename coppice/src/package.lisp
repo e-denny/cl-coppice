@@ -131,11 +131,15 @@ on a VT -- and START/STOP own the lifetime of both.")
    #:workspace-rotate-frame
    #:workspace-tab-count
    #:workspace-frame-rects
+   #:workspace-visible-clients
+   #:workspace-layout-state
+   #:workspace-layout-setting
    #:workspace-add-window
    #:workspace-remove-window
    #:workspace-focus-window
    #:workspace-focus-frame
    #:switch-workspace
+   #:switch-group-by
    #:apply-layout
    #:prune-workspaces
    #:sync-output-size
@@ -195,6 +199,15 @@ on a VT -- and START/STOP own the lifetime of both.")
    #:region-selected-p
    #:region-clients
    #:region-all-groups
+   #:region-lifecycle
+   #:region-minimum
+   #:region-group-count
+   #:region-next-group-name
+   #:region-add-group
+   #:region-remove-group
+   #:region-prune-groups
+   #:region-ensure-empty-ahead
+   #:region-live-groups
    #:region-apply-layout
    #:region-show
    #:region-leaves
@@ -232,23 +245,54 @@ on a VT -- and START/STOP own the lifetime of both.")
    #:split-ratio
    #:split-first
    #:split-second
-   ;; layouts
+   ;; layouts: the protocol and the registry
    #:layout
+   #:layout-name
+   #:layout-gap
+   #:layout-margin
+   #:layout-frame-rects
+   #:layout-rectangles
+   #:layout-insertion
+   #:layout-display
+   #:layout-types
+   #:layout-documentation
+   #:register-layout
+   #:define-layout
+   #:make-layout
+   ;; layouts: geometry a policy builds on
+   #:inset-rect
+   #:split-rects
+   #:tile-sizes
+   #:cascade-rect
+   #:clamp-frame-rect
+   #:pair-frames-with-rects
+   #:place-window
+   ;; layouts: master and stack
    #:master-stack
    #:make-master-stack-layout
    #:master-count
    #:master-ratio
-   #:layout-gap
-   #:layout-margin
-   #:layout-rectangles
-   #:layout-frame-rects
-   #:layout-insertion
+   ;; layouts: dwindle
    #:dwindle
    #:make-dwindle-layout
+   #:dwindle-split-direction
+   ;; layouts: floating
    #:floating
    #:make-floating-layout
-   #:dwindle-split-direction
-   #:cascade-rect
-   #:clamp-frame-rect
-   #:split-rects
-   #:place-window))
+   ;; layouts: scrolling
+   #:scrolling
+   #:make-scrolling-layout
+   #:scrolling-column-width
+   #:scrolling-share
+   #:scrolling-columns
+   #:scrolling-column-of
+   #:scrolling-focus-column
+   #:scrolling-column-size
+   #:adjust-column-width
+   ;; layouts: monocle
+   #:monocle
+   #:make-monocle-layout
+   ;; layouts: stacking (sway/ion3)
+   #:stacking
+   #:make-stacking-layout
+   #:stacking-step))

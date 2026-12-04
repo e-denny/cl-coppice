@@ -25,6 +25,7 @@
    (frames :initform (make-frame) :accessor workspace-frames)
    (focused :initform nil :accessor workspace-focused)
    (target-frame :initform nil :accessor workspace-target-frame)
+   (layout-state :initform nil :accessor workspace-layout-state)
    (region :initform nil :accessor workspace-region))
   (:documentation
    "One named set of clients arranged together in one region.
@@ -34,8 +35,11 @@ this group's own rule for dividing the region, or NIL to use the region's.
 FRAMES is the tree of containers: its leaves are frames, and a frame holds 0..n
 clients with one shown.  FOCUSED is the client that had the keyboard when the group
 was last shown, or NIL.  TARGET-FRAME is the frame a new client should join, set by
-focusing an empty frame, or NIL to let the layout decide.  REGION is the region this
-group belongs to, or NIL for a group that has not been given one."))
+focusing an empty frame, or NIL to let the layout decide.  LAYOUT-STATE is a plist a
+layout may keep per-group settings in -- a scrolling group's column width, for instance
+-- because a region's layout object is shared by its groups and a policy's per-group
+state cannot live on it.  REGION is the region this group belongs to, or NIL for a group
+that has not been given one."))
 
 ;; The two questions a group asks about the region it lives in.  They are declared
 ;; here because this file asks them, and answered by REGION.lisp, which is where a
@@ -75,6 +79,19 @@ same geometry."
       (let ((region (workspace-region workspace)))
         (and region (region-layout region)))
       (make-master-stack-layout)))
+
+(defun workspace-layout-setting (workspace key &optional default)
+  "WORKSPACE's per-group setting called KEY, or DEFAULT.
+
+A layout's own slots are shared by every group of a region, because a region has one
+layout object; a policy's per-group state -- a scrolling group's column width, the
+frame a stack was last scrolled to -- goes here instead, under the keyword the policy
+names."
+  (getf (workspace-layout-state workspace) key default))
+
+(defun (setf workspace-layout-setting) (value workspace key)
+  "Store VALUE as WORKSPACE's per-group setting KEY and return VALUE."
+  (setf (getf (workspace-layout-state workspace) key) value))
 
 ;;; ---------------------------------------------------------------------------
 ;;; The clients of a group
@@ -165,6 +182,12 @@ focused client; pass NIL to add without taking the keyboard."
                  (workspace-insert-frame workspace new-frame
                                          :target (container-last-frame tree)
                                          :direction :row))
+                (:scroll
+                 ;; A scrolling strip takes the newcomer as a column at the right, which
+                 ;; is a :ROW split with the whole existing strip on one side; the
+                 ;; layout flattens nested row splits, so it reads as one more column.
+                 (setf (workspace-frames workspace)
+                       (make-frame-split tree new-frame :direction :row)))
                 (:split
                  (workspace-insert-frame
                   workspace new-frame
@@ -315,6 +338,25 @@ Returns WINDOW."
         (srv:request-toplevel-size toplevel width height))))
   window)
 
+(defun workspace-visible-clients (workspace)
+  "The clients WORKSPACE's layout puts on the screen, in layout order.
+
+The layout decides how many: :FRAME shows one client per frame (the frame's tab),
+:STACK shows every client of every frame, and :SINGLE shows only the focused frame's
+tab.  A group whose focused client is gone falls back to its first frame, because a
+monocle with nothing to monocle has to show something.  Returns the clients, and may
+return duplicates only if a client is in two frames of one group, which the model does
+not allow."
+  (let ((layout (workspace-effective-layout workspace)))
+    (case (layout-display layout)
+      (:stack (remove nil (workspace-windows workspace)))
+      (:single
+       (let* ((focus (workspace-focused workspace))
+              (frame (or (and focus (workspace-frame-of workspace focus))
+                         (container-first-frame (workspace-frames workspace)))))
+         (remove nil (list (and frame (frame-shown-client frame))))))
+      (t (remove nil (workspace-shown-windows workspace))))))
+
 (defun workspace-frame-rects (workspace x y width height)
   "The rectangle every frame of WORKSPACE gets inside X, Y, WIDTH, HEIGHT.
 
@@ -322,20 +364,21 @@ Returns a list of (FRAME FRAME-X FRAME-Y FRAME-WIDTH FRAME-HEIGHT), frames in la
 order, empty ones included.  Nothing is applied, which is what lets one function draw
 the screen and another draw an overview of groups that are not on screen."
   (layout-frame-rects (workspace-effective-layout workspace)
-                      (workspace-frames workspace)
-                      x y width height))
+                      workspace x y width height))
 
 (defun apply-workspace-layout (workspace x y width height)
   "Place WORKSPACE's frames in X, Y, WIDTH, HEIGHT and return the rectangles.
 
-Each frame's shown client moves to the frame's rectangle and is asked for its size;
-the other clients of a tabbed frame are hidden, so a group displays exactly one client
-per frame.  Empty frames place nothing and still take their share of the space.
-Returns the frame rectangles, as WORKSPACE-FRAME-RECTS gives them."
-  (let ((rects (workspace-frame-rects workspace x y width height)))
+Every client moves to its frame's rectangle and is asked for its size; whether it is
+shown is the layout's answer (WORKSPACE-VISIBLE-CLIENTS), so a tabbed frame shows one
+client, a stacking layout shows the pile, and a monocle shows the focused frame.  Empty
+frames place nothing and still take their share of the space.  Returns the frame
+rectangles, as WORKSPACE-FRAME-RECTS gives them."
+  (let ((rects (workspace-frame-rects workspace x y width height))
+        (visible (workspace-visible-clients workspace)))
     (dolist (rect rects)
       (destructuring-bind (frame frame-x frame-y frame-width frame-height) rect
         (dolist (client (frame-stack frame))
           (place-window client frame-x frame-y frame-width frame-height
-                        :visible (eq client (frame-shown-client frame))))))
+                        :visible (and (member client visible :test #'eq) t)))))
     rects))
