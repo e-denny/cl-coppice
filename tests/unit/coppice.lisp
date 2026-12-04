@@ -111,13 +111,14 @@ reads them back is the renderer's, not this file's."
             (srv::shm-pool-mapping-length pool) size)
       buffer)))
 
-(defun fake-window (compositor &key (width 200) (height 150))
+(defun fake-window (compositor &key (width 200) (height 150) app-id title)
   "A mapped toplevel given to COMPOSITOR's placement policy.
 
 Returns (values surface node toplevel shell).  The surface carries a buffer of WIDTH
 by HEIGHT, an xdg_surface and a toplevel, and the recording classes are what a client
-would have read.  The surface's owner points back at COMPOSITOR, which is the link
-WL_COMPOSITOR.CREATE_SURFACE makes in a real session."
+would have read.  APP-ID and TITLE are what the client says it is and calls itself,
+which is what a window rule matches.  The surface's owner points back at COMPOSITOR,
+which is the link WL_COMPOSITOR.CREATE_SURFACE makes in a real session."
   (let* ((display (cf:compositor-display compositor))
          (client (make-instance 'srv:client :id 99 :display display :fd -1))
          (surface (make-instance 'cf:cf-surface
@@ -138,7 +139,9 @@ WL_COMPOSITOR.CREATE_SURFACE makes in a real session."
           (srv:surface-shell-surface surface) shell
           (srv:xdg-surface-role-name shell) :toplevel
           (srv:xdg-surface-role shell) toplevel
-          (srv:xdg-toplevel-shell-surface toplevel) shell)
+          (srv:xdg-toplevel-shell-surface toplevel) shell
+          (srv:xdg-toplevel-app-id toplevel) app-id
+          (srv:xdg-toplevel-title toplevel) title)
     (let ((node (cf:on-new-toplevel compositor surface)))
       (values surface node toplevel shell))))
 
@@ -1210,3 +1213,169 @@ WL_COMPOSITOR.CREATE_SURFACE makes in a real session."
           "and the focused frame is expelled again")
       (ok (= 2 (length (coppice:scrolling-columns (coppice:workspace-frames group))))
           "back to two columns"))))
+
+;;; ---------------------------------------------------------------------------
+;;; Window rules, and a window that floats over its group
+;;; ---------------------------------------------------------------------------
+;;
+;; A rule is matched when a window maps and decides where it goes.  The tests use the
+;; same faked toplevels as the placement tests, with the app id and title a real client
+;; would set, because a rule that matches nothing is invisible and a rule that matches
+;; the wrong window is the failure worth catching.
+
+(defun apply-rule-config (compositor text &key (known-workspaces '("1" "2" "3")))
+  "Parse TEXT as a configuration file and apply it to COMPOSITOR; return the CONFIG."
+  (let* ((directory (make-test-directory))
+         (path (merge-pathnames "init.lisp" directory)))
+    (unwind-protect
+         (progn
+           (with-open-file (stream path :direction :output :if-exists :supersede
+                                        :if-does-not-exist :create)
+             (write-string text stream))
+           (let ((config (coppice:parse-config path
+                                               :known-workspaces known-workspaces)))
+             (coppice:apply-config compositor config)
+             config))
+      (ignore-errors (uiop:delete-directory-tree (pathname directory) :validate t)))))
+
+(defun current-group-name (compositor)
+  "The name of the group the focused region is showing."
+  (and (coppice:current-workspace compositor)
+       (coppice:workspace-name (coppice:current-workspace compositor))))
+
+(deftest a-rule-sends-a-window-to-the-region-and-group-it-names
+  (with-coppice (compositor :width 800 :height 600)
+    (apply-rule-config compositor
+                       "(region left :groups (\"main\"))
+(region right :groups (\"chat\"))
+(split :row 1/2 left right)
+(rule :app-id \"chatty\" :region right :workspace \"chat\")")
+    (let ((left (first (coppice:screens compositor)))
+          (right (second (coppice:screens compositor))))
+      (ok (eq left (coppice:current-region compositor))
+          "the left region has the keyboard before the launch")
+      (multiple-value-bind (surface) (fake-window compositor :app-id "chatty")
+        (ok (eq right (coppice:current-region compositor))
+            "the rule moved the window to the region it names")
+        (ok (equal (list surface)
+                   (coppice:workspace-windows (coppice:region-group right "chat")))
+            "and into that region's named group")
+        (ok (null (coppice:workspace-windows (coppice:region-group left "main")))
+            "while the region that had the focus stayed empty")))))
+
+(deftest a-rule-names-the-group-a-window-joins
+  (with-coppice (compositor :width 800 :height 600 :workspace-count 3)
+    (apply-rule-config compositor "(rule :app-id \"editor\" :workspace \"2\")")
+    (multiple-value-bind (surface) (fake-window compositor :app-id "editor")
+      (ok (string= "2" (current-group-name compositor))
+          "the group the rule names is shown")
+      (ok (member surface
+                  (coppice:workspace-windows
+                   (coppice:workspace-named "2" compositor))
+                  :test #'eq)
+          "and holds the window"))))
+
+(deftest the-first-matching-rule-wins
+  (with-coppice (compositor :width 800 :height 600 :workspace-count 3)
+    (apply-rule-config compositor
+                       "(rule :app-id \"editor\" :workspace \"2\")
+(rule :title \"Save\" :workspace \"3\")")
+    (fake-window compositor :app-id "editor" :title "Save")
+    (ok (string= "2" (current-group-name compositor))
+        "a window both rules name goes where the earlier one says")))
+
+(deftest a-window-no-rule-names-goes-where-it-always-did
+  (with-coppice (compositor :width 800 :height 600 :workspace-count 3)
+    (apply-rule-config compositor "(rule :app-id \"other\" :workspace \"3\")")
+    (fake-window compositor :app-id "editor")
+    (ok (string= "1" (current-group-name compositor))
+        "a window no rule names lands in the group that had the focus")))
+
+(deftest a-rule-can-float-a-window-over-the-group
+  (with-coppice (compositor :width 800 :height 600 :workspace-count 2)
+    (apply-rule-config compositor "(rule :app-id \"dialog\" :float t)")
+    (fake-window compositor :app-id "editor")
+    (multiple-value-bind (surface) (fake-window compositor :app-id "dialog")
+      (let* ((group (coppice:current-workspace compositor))
+             (floating (coppice:workspace-floating-frames group)))
+        (ok (= 1 (length floating)) "the rule made one floating frame")
+        (ok (eq surface (coppice:frame-shown-client (first floating)))
+            "holding the window the rule named")
+        (ok (= 1 (length (coppice:workspace-tiled-frames group)))
+            "beside the one tile the group already had")
+        (ok (equal '(32 32) (node-position surface))
+            "cascaded over the tile rather than given a share of it")
+        (ok (scene:node-visible-p (cf:surface-scene-node surface))
+            "and on screen")))))
+
+(deftest a-rule-gives-its-layout-to-the-destination-group
+  (with-coppice (compositor :width 800 :height 600 :workspace-count 2)
+    (apply-rule-config compositor
+                       "(rule :app-id \"pic\" :workspace \"2\" :layout (:dwindle))")
+    (multiple-value-bind (surface) (fake-window compositor :app-id "pic")
+      (let ((group (coppice:workspace-named "2" compositor)))
+        (ok (eq :dwindle (coppice:layout-name (coppice:workspace-layout group)))
+            "the group the rule names got the rule's layout")
+        (ok (member surface (coppice:workspace-windows group) :test #'eq)
+            "and the window is arranged by it")))))
+
+(deftest a-rule-that-names-no-known-region-still-places-the-window
+  (with-coppice (compositor :width 800 :height 600 :workspace-count 3)
+    (apply-rule-config compositor
+                       "(rule :app-id \"lost\" :region \"nowhere\" :workspace \"2\")")
+    (fake-window compositor :app-id "lost")
+    (ok (string= "2" (current-group-name compositor))
+        "the group part of the rule still applies to the focused region")))
+
+(deftest applying-a-configuration-replaces-the-rules
+  (with-coppice (compositor :width 800 :height 600 :workspace-count 3)
+    (apply-rule-config compositor "(rule :app-id \"editor\" :workspace \"2\")")
+    (ok (= 1 (length (coppice:compositor-rules compositor)))
+        "the applied rule is remembered on the compositor")
+    (coppice:apply-config compositor nil)
+    (ok (null (coppice:compositor-rules compositor))
+        "a configuration with no rules leaves none behind")
+    (fake-window compositor :app-id "editor")
+    (ok (string= "1" (current-group-name compositor))
+        "so the window goes where it did before the rule existed")))
+
+(deftest a-client-moved-between-frames-keeps-one-slot
+  (with-coppice (compositor :width 800 :height 600)
+    (let ((group (coppice:current-workspace compositor))
+          (region (coppice:current-region compositor)))
+      (multiple-value-bind (first) (fake-window compositor)
+        (multiple-value-bind (second) (fake-window compositor)
+          (let ((first-frame (coppice:workspace-frame-of group first))
+                (second-frame (coppice:workspace-frame-of group second)))
+            (ok (not (eq first-frame second-frame)) "two windows, two frames")
+            (coppice:assign-client :client first :region region :group group
+                                   :frame second-frame :compositor compositor)
+            (ok (eq second-frame (coppice:workspace-frame-of group first))
+                "the moved window is in the frame it was dropped in")
+            (ok (null (coppice:frame-stack first-frame))
+                "the frame it left is empty")
+            (ok (null (member first-frame
+                              (coppice:container-frames
+                               (coppice:workspace-frames group))
+                              :test #'eq))
+                "and it is not left behind in the tree")))))))
+
+(deftest a-client-can-be-dropped-into-a-floating-frame
+  (with-coppice (compositor :width 800 :height 600)
+    (apply-rule-config compositor "(rule :app-id \"dialog\" :float t)")
+    (let ((group (coppice:current-workspace compositor))
+          (region (coppice:current-region compositor)))
+      (multiple-value-bind (tiled) (fake-window compositor :app-id "editor")
+        (multiple-value-bind (dialog) (fake-window compositor :app-id "dialog")
+          (let ((floating (first (coppice:workspace-floating-frames group))))
+            (ok (eq dialog (coppice:frame-shown-client floating))
+                "the floating frame holds the window that floated")
+            (coppice:assign-client :client tiled :region region :group group
+                                   :frame floating :compositor compositor)
+            (ok (equal (list dialog tiled) (coppice:frame-stack floating))
+                "a client dropped on it joins as a tab")
+            (ok (null (coppice:container-frame-of
+                       (coppice:workspace-frames group) tiled))
+                "and leaves the tiled tree")
+            (ok (= 1 (length (coppice:workspace-tiled-frames group)))
+                "which keeps its one empty frame for the next launch")))))))

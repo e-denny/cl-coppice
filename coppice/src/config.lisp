@@ -252,6 +252,15 @@ have to edit the file rather than the type.")
     (:group
      :positional ((:region . region-name) (:name . group-name))
      :keys ((:layout . layout-form) ,@*layout-keys*))
+    (:rule
+     :positional ()
+     :keys ((:app-id . app-id)
+            (:title . title-string)
+            (:region . region-name)
+            (:workspace . group-name)
+            (:float . boolean)
+            (:layout . layout-form)
+            ,@*layout-keys*))
     (:bind
      :positional ((:key . key-spec) (:action . command-form))
      :keys ()))
@@ -261,9 +270,10 @@ A section is a proper list whose head names it, followed by exactly the position
 arguments its entry lists, followed by a keyword/value plist whose keys are all in its
 :KEYS.  An unknown section, an unknown key or a wrong type is an error naming what was
 expected and, where possible, what was probably meant.  A (region ...) section describes
-a leaf of the screen, a (split ...) joins two regions into a tree, and a (group ...)
-names a group of a region and may give it its own layout; a region and a group take the
-same layout options a (layout ...) section does, because they end in the same object.")
+a leaf of the screen, a (split ...) joins two regions into a tree, a (group ...) names a
+group of a region and may give it its own layout, and a (rule ...) names a window by its
+application id or title and says where it goes; a region and a group take the same
+layout options a (layout ...) section does, because they end in the same object.")
 
 (defparameter *modifier-names*
   `(("ALT" . ,input:+modifier-mod1+)
@@ -476,6 +486,18 @@ was found, and FILE and LINE locate it for the report."
          (unless (and name (plusp (length name)))
            (wrong "a region name such as :left"))
          (string-downcase name)))
+      (app-id
+       (unless (and (stringp value) (plusp (length value)))
+         (wrong "an application id such as \"firefox\""))
+       value)
+      (title-string
+       (unless (and (stringp value) (plusp (length value)))
+         (wrong "a title such as \"Picture-in-Picture\""))
+       value)
+      (boolean
+       (unless (or (eq value t) (null value))
+         (wrong "t or nil"))
+       value)
       (group-name
        (let ((name (name-string value)))
          (unless (and name (plusp (length name)))
@@ -773,10 +795,10 @@ is the line the whole top-level form started on, which is what the reader report
   "Check one configuration FORM and return the section it describes.
 
 The result is a plist whose :KIND is :LAYOUT, :WORKSPACE-LAYOUT, :REGION, :SPLIT,
-:GROUP or :BIND, with the validated values under keys of their own.  A :SPLIT describes
-a tree whose leaves are region names, so the sections may appear in any order and the
-references are resolved once the whole file has been read.  Signals CONFIG-ERROR for
-anything the schema does not allow."
+:GROUP, :RULE or :BIND, with the validated values under keys of their own.  A :SPLIT
+describes a tree whose leaves are region names, so the sections may appear in any order
+and the references are resolved once the whole file has been read.  Signals CONFIG-ERROR
+for anything the schema does not allow."
   (unless (and (config:proper-list-p form) (consp form) (symbolp (first form)))
     (config-fail "a configuration form must start with a section name"
                  :file file :line line :form form))
@@ -853,6 +875,30 @@ anything the schema does not allow."
                  :name (second argument-values)
                  :spec (merged-layout-spec (getf options :layout) options
                                            section-name file line)))
+          (:rule
+           (let ((app-id (getf options :app-id))
+                 (title (getf options :title))
+                 (workspace (getf options :workspace)))
+             (unless (or app-id title)
+               (config-fail "a rule needs :app-id or :title to say which window it means"
+                            :file file :line line :form form
+                            :expected "at least one of :app-id, :title"
+                            :got (list :app-id app-id :title title)
+                            :hint "a rule that names no window would take every launch"))
+             (when (and workspace known-workspaces
+                        (not (member workspace known-workspaces :test #'string=)))
+               (config-fail (format nil "there is no workspace named ~S" workspace)
+                            :file file :line line
+                            :expected (format nil "one of ~{~S~^, ~}" known-workspaces)
+                            :got workspace
+                            :hint (closest-from workspace known-workspaces)))
+             (list :kind :rule :line line
+                   :app-id app-id :title title
+                   :region (getf options :region)
+                   :workspace workspace
+                   :float (getf options :float)
+                   :spec (merged-layout-spec (getf options :layout) options
+                                             section-name file line))))
           (:bind
            (multiple-value-bind (modifiers key-name)
                (check-key-spec (first argument-values) file line)
@@ -1025,6 +1071,7 @@ to ((group name . layout spec) ...) for the groups that named a layout."
    (regions :initarg :regions :initform nil :reader config-regions)
    (region-tree :initarg :region-tree :initform nil :reader config-region-tree)
    (group-layouts :initarg :group-layouts :initform nil :reader config-group-layouts)
+   (rules :initarg :rules :initform nil :reader config-rules)
    (bindings :initarg :bindings :initform nil :reader config-bindings)
    (section-count :initarg :section-count :initform 0 :reader config-section-count))
   (:documentation
@@ -1035,9 +1082,11 @@ for the built-in default.  WORKSPACE-LAYOUTS is an alist from workspace name to 
 layout specification.  REGIONS is the list of region descriptions in file order, each a
 plist of :NAME, :GROUPING, :LIFECYCLE, :MINIMUM, :GROUP-NAMES and :SPEC; REGION-TREE is
 the split tree that places them, whose leaves name the regions by :NAME; GROUP-LAYOUTS is
-an alist from a region name to ((group name . layout spec) ...).  BINDINGS is a list of
-checked binding objects, in file order.  Nothing here has touched a compositor:
-APPLY-CONFIG is the step that does."))
+an alist from a region name to ((group name . layout spec) ...).  RULES is the list of
+window rules in file order, each a plist of :APP-ID, :TITLE, :REGION, :WORKSPACE,
+:FLOAT and :SPEC, where :APP-ID and :TITLE are what the rule matches and :SPEC is the
+layout it gives the destination group.  BINDINGS is a list of checked binding objects, in
+file order.  Nothing here has touched a compositor: APPLY-CONFIG is the step that does."))
 
 (defstruct (config-binding (:constructor make-config-binding
                               (key modifiers function description)))
@@ -1067,6 +1116,7 @@ exactly once."
            (regions '())
            (splits '())
            (group-sections '())
+           (rules '())
            (region-references '())
            (bindings '())
            (count 0))
@@ -1096,6 +1146,20 @@ exactly once."
                   (setf splits (append splits (list section))))
                  (:group
                   (setf group-sections (append group-sections (list section))))
+                 (:rule
+                  (when (getf section :region)
+                    (push (cons (getf section :region) line) region-references))
+                  (when (find-if (lambda (rule)
+                                   (and (equal (getf section :app-id) (getf rule :app-id))
+                                        (equal (getf section :title) (getf rule :title))))
+                                 rules)
+                    (config-fail
+                     (format nil "a rule for ~:[~;app-id ~S ~]~:[~;title ~S ~]appears twice"
+                             (getf section :app-id) (getf section :app-id)
+                             (getf section :title) (getf section :title))
+                     :file file :line line :form form
+                     :hint "the first rule wins, so the second one would never apply"))
+                  (setf rules (append rules (list section))))
                  (:bind
                   (let ((named (getf (getf section :keys) :region)))
                     (when named
@@ -1118,8 +1182,8 @@ exactly once."
                             bindings))))))
       (multiple-value-bind (tree group-layouts)
           (check-region-forms regions splits group-sections file)
-        ;; A binding may name a region because a region tree is configuration (D143),
-        ;; so the names it may use are the ones the file declares; with no region
+        ;; A binding or a rule may name a region because a region tree is configuration
+        ;; (D143), so the names it may use are the ones the file declares; with no region
         ;; section there is nothing to check and a name resolves when it runs.
         (dolist (reference region-references)
           (when (and regions
@@ -1135,6 +1199,7 @@ exactly once."
                        :regions regions
                        :region-tree tree
                        :group-layouts group-layouts
+                       :rules rules
                        :bindings (nreverse bindings)
                        :section-count count)))))
 
@@ -1167,14 +1232,6 @@ workspaces the session will create, for the referential check."
 ;;; ---------------------------------------------------------------------------
 ;;; Applying
 ;;; ---------------------------------------------------------------------------
-
-(defun layout-from-spec (spec)
-  "The layout SPEC describes, as an object.
-
-SPEC is a plist whose :TYPE a policy registered itself under and whose other keys are
-that policy's options.  There is no case analysis here: the registry constructs the
-layout, so a built-in policy and a user's are built by the same call."
-  (make-layout (or (getf spec :type) :master) spec))
 
 (defun config-region (config name)
   "The region description CONFIG declares for NAME, or NIL."
@@ -1281,7 +1338,10 @@ overrode.  A file that describes a region tree divides every output the way it s
 (INSTALL-REGION-TREE).  Every group then gets the layout the most specific section names:
 a (group ...) for that group, else a (workspace-layout ...) for its name, else the
 :layout of the (region ...) it belongs to, else the configured default, else the built-in
-one.  The windows are laid out again and a frame is requested.  CONFIG may be NIL, which
+one.  The windows are laid out again and a frame is requested.  The configuration's
+window rules are stored on the compositor, where ON-NEW-TOPLEVEL reads them: a rule is
+about where a new window goes, so applying a configuration does not move the windows
+already on screen.  CONFIG may be NIL, which
 restores the default bindings and layouts; it does not take a region tree away, because
 the tree is structure and structure belongs to the file (D143) -- going back to one
 region means applying a file that says so.  The bindings this function installed are
@@ -1313,7 +1373,8 @@ them."
                          :description (config-binding-description binding))
       (push (cons (config-binding-key binding) (config-binding-modifiers binding))
             (compositor-config-bindings compositor))))
-  (setf (compositor-config compositor) config)
+  (setf (compositor-config compositor) config
+        (compositor-rules compositor) (and config (config-rules config)))
   (apply-layout compositor)
   compositor)
 

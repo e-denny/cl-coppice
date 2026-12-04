@@ -626,3 +626,104 @@ When HINT is given, the condition's hint must contain it."
               "the named side switched to group 2")
           (ok (string= "1" (coppice:workspace-name (coppice:region-selection left)))
               "and the other side did not"))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Window rules
+;;; ---------------------------------------------------------------------------
+;;
+;; A rule is checked like any other section: a window to match, a place to send it,
+;; and a suggestion for whatever was misspelled.  What the rule does when a window
+;; maps is tests/unit/coppice.lisp's business.
+
+(deftest a-rule-names-a-window-and-where-it-goes
+  (let ((config (parse-text "(rule :app-id \"firefox\" :workspace \"2\")
+(rule :title \"Picture-in-Picture\" :workspace \"3\" :float t)")))
+    (ok (= 2 (length (coppice:config-rules config)))
+        "both rules are remembered in file order")
+    (let ((rule (first (coppice:config-rules config))))
+      (ok (equal "firefox" (getf rule :app-id)) "the first names an application")
+      (ok (equal "2" (getf rule :workspace)) "and a group")
+      (ok (null (getf rule :float)) "and does not float")
+      (ok (null (getf rule :spec)) "and gives the group no layout"))
+    (let ((rule (second (coppice:config-rules config))))
+      (ok (equal "Picture-in-Picture" (getf rule :title)) "the second names a title")
+      (ok (eq t (getf rule :float)) "and asks for a floating window"))))
+
+(deftest a-rule-needs-a-window-to-match
+  (let ((condition (check-fails "(rule :workspace \"2\")")))
+    (ok (search "every launch" (coppice:config-error-hint condition))
+        "the hint says what a rule with no matcher would do")))
+
+(deftest a-rule-matches-on-a-non-empty-string
+  (check-fails "(rule :app-id 42)")
+  (check-fails "(rule :app-id \"\")")
+  (check-fails "(rule :title nil)"))
+
+(deftest a-rule-float-is-t-or-nil
+  (ok (parse-text "(rule :app-id \"x\" :float nil)")
+      "nil is an explicit way to ask for a tile")
+  (let ((condition (check-fails "(rule :app-id \"x\" :float 1)")))
+    (ok (equal "t or nil" (coppice:config-error-expected condition))
+        "the error says what a boolean looks like")))
+
+(deftest a-rule-names-a-workspace-that-exists
+  (check-fails "(rule :app-id \"x\" :workspace \"9\")"
+               :known-workspaces '("1" "2" "3")
+               :hint "did you mean 1?")
+  (ok (parse-text "(region main :groups (\"code\" \"web\"))
+(rule :app-id \"x\" :region main :workspace \"web\")")
+      "a group the file declares is a name a rule may use"))
+
+(deftest a-rule-names-a-region-the-file-declares
+  (check-fails "(region left)
+(region right)
+(split :row 1/2 left right)
+(rule :app-id \"x\" :region lef)"
+               :hint "did you mean left?"))
+
+(deftest a-rule-layout-options-need-a-layout-type
+  (check-fails "(rule :app-id \"x\" :gaps 4)" :hint "write :layout")
+  (let ((rule (first (coppice:config-rules
+                      (parse-text "(rule :app-id \"x\" :layout :master :master-count 2)")))))
+    (ok (eq :master (getf (getf rule :spec) :type))
+        "a rule's layout may be written as a type with options")
+    (ok (= 2 (getf (getf rule :spec) :master-count))
+        "and the options reach the spec"))
+  (let ((rule (first (coppice:config-rules
+                      (parse-text "(rule :app-id \"x\" :layout (:master :master-ratio 0.7))")))))
+    (ok (= 0.7 (getf (getf rule :spec) :master-ratio))
+        "the form spelling works too")))
+
+(deftest the-same-rule-appears-once
+  (check-fails "(rule :app-id \"x\" :workspace \"2\")
+(rule :app-id \"x\" :workspace \"3\")"
+               :hint "the first rule wins")
+  (ok (parse-text "(rule :app-id \"x\" :title \"a\" :workspace \"2\")
+(rule :app-id \"x\" :title \"b\" :workspace \"2\")")
+      "two rules may share an app id when their titles differ"))
+
+(deftest an-unknown-rule-key-suggests-the-right-one
+  (check-fails "(rule :app-id \"x\" :workspac \"2\")" :hint "did you mean :workspace?")
+  (check-fails "(rule :app-id \"x\" :title \"a\" :flot t)" :hint "did you mean :float?"))
+
+(deftest a-rule-check-config-accepts
+  (with-directory (directory)
+    (let ((good (write-config directory
+                              "(rule :app-id \"firefox\" :workspace \"2\" :layout :master)
+(rule :title \"Picture-in-Picture\" :float t)"
+                              :name "rules-good.lisp")))
+      (ok (= 0 (coppice:main (list "--check-config" (namestring good))))
+          "a file of rules checks clean"))))
+
+(deftest applying-a-configuration-remembers-its-rules
+  (with-compositor (compositor)
+    (with-directory (directory)
+      (let* ((path (write-config directory
+                                 "(rule :app-id \"firefox\" :workspace \"2\")"))
+             (config (coppice:parse-config path :known-workspaces '("1" "2" "3"))))
+        (coppice:apply-config compositor config)
+        (ok (= 1 (length (coppice:compositor-rules compositor)))
+            "the rules are stored where placement reads them")
+        (coppice:apply-config compositor nil)
+        (ok (null (coppice:compositor-rules compositor))
+            "and a nil configuration removes them")))))

@@ -42,7 +42,8 @@ STACK is the clients in the frame, oldest first; each is a mapped toplevel.  SHO
 the index of the visible one, so a frame with two or more clients is a tab group.  An
 empty STACK is an empty frame: a slot the user made on purpose and has not filled.
 RECT is the frame's own rectangle, set by a FLOATING layout and ignored by the others;
-it is also where a split remembers where the user put a frame."))
+it is also where a split remembers where the user put a frame, and the rectangle a
+floating frame keeps because no layout divides the space for it."))
 
 (defclass frame-split (container)
   ((direction :initarg :direction :initform :row :accessor split-direction)

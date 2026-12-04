@@ -254,6 +254,16 @@ config that asks for a layout the image does not have has made a mistake worth h
       (error "no layout named ~S; this image has ~{~S~^, ~}" type (layout-types)))
     (funcall (car entry) options)))
 
+(defun layout-from-spec (spec)
+  "The layout SPEC describes, as an object.
+
+SPEC is a plist whose :TYPE a policy registered itself under and whose other keys are
+that policy's options; a spec with no :TYPE asks for MASTER.  There is no case analysis
+here: the registry constructs the layout, so a built-in policy and a user's are built by
+the same call.  This is the step from what a configuration file said to the object a
+group runs."
+  (make-layout (or (getf spec :type) :master) spec))
+
 ;;; ---------------------------------------------------------------------------
 ;;; The count-based arithmetic the layouts are tested on
 ;;; ---------------------------------------------------------------------------

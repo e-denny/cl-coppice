@@ -79,7 +79,12 @@ follows the clients.  WORKSPACE-COUNT must be positive.  Returns the output."
    ;; (KEY . MODIFIERS) pairs this compositor's config layer installed.  Both exist so
    ;; that applying a new configuration removes exactly what the old one added.
    (config :initform nil :accessor compositor-config)
-   (config-bindings :initform nil :accessor compositor-config-bindings))
+   (config-bindings :initform nil :accessor compositor-config-bindings)
+   ;; The window rules the applied configuration declares, in file order.  A rule is a
+   ;; plist naming a match and a destination; ON-NEW-TOPLEVEL is what reads them, and
+   ;; they live here rather than being reached through CONFIG so that placement never
+   ;; depends on which configuration object is current.
+   (rules :initform nil :accessor compositor-rules))
   (:documentation
    "A headless compositor whose placement policy is regions, groups and frames.
 
@@ -157,6 +162,98 @@ the compositor."
 ;;; ---------------------------------------------------------------------------
 ;;; Queries
 ;;; ---------------------------------------------------------------------------
+
+(defun surface-toplevel (surface)
+  "SURFACE's xdg_toplevel role, or NIL when it is not a toplevel."
+  (let* ((shell (and surface (srv:surface-shell-surface surface)))
+         (role (and shell (srv:xdg-surface-role shell))))
+    (and (typep role 'srv:xdg-toplevel) role)))
+
+(defun surface-app-id (surface)
+  "The application id SURFACE's client set, or NIL.
+
+This is what a client says it is -- \"firefox\", \"org.gnome.Nautilus\" -- and it is
+what a window rule is usually written against.  A client that sets none answers NIL,
+which matches no rule, rather than the empty string, which would look like a name."
+  (let ((toplevel (surface-toplevel surface))
+        (app-id (and (surface-toplevel surface)
+                     (srv:xdg-toplevel-app-id (surface-toplevel surface)))))
+    (and toplevel (stringp app-id) (plusp (length app-id)) app-id)))
+
+(defun surface-title (surface)
+  "The title SURFACE's client set, or NIL.
+
+Unlike CF:WINDOW-TITLE this answers only what the client called itself, because a rule
+that matches a title must not accidentally match the app id the framework falls back
+to when a window has no title."
+  (let ((toplevel (surface-toplevel surface))
+        (title (and (surface-toplevel surface)
+                    (srv:xdg-toplevel-title (surface-toplevel surface)))))
+    (and toplevel (stringp title) (plusp (length title)) title)))
+
+(defun rule-matches-p (rule surface)
+  "True when RULE names SURFACE.
+
+A rule matches on the keys it gives: :APP-ID compares the client's application id,
+:TITLE its title, and both compare case-insensitively, because a title is prose and a
+mistyped capital is not worth a window in the wrong place.  A rule that gives neither
+matches nothing; the configuration refuses such a rule rather than letting it capture
+every launch."
+  (let ((app-id (getf rule :app-id))
+        (title (getf rule :title)))
+    (and (or app-id title)
+         (or (null app-id)
+             (let ((actual (surface-app-id surface)))
+               (and actual (string-equal app-id actual))))
+         (or (null title)
+             (let ((actual (surface-title surface)))
+               (and actual (string-equal title actual)))))))
+
+(defun matching-rule (surface &optional (compositor *compositor*))
+  "The first rule COMPOSITOR declares that names SURFACE, or NIL.
+
+Rules are tried in the order the file wrote them, so the first match is the answer and
+a later rule never overrides an earlier one; a specific rule belongs above a general
+one."
+  (and compositor
+       (find-if (lambda (rule) (rule-matches-p rule surface))
+                (compositor-rules compositor))))
+
+(defun rule-destination (compositor rule)
+  "Where RULE sends a window: two values, the REGION and the GROUP.
+
+A rule that names a region sends the window there even when another region has the
+focus, which is the point of writing a rule; a name the current tree does not have is
+ignored, so a rule that outlives a configuration change places the window where it
+would have gone anyway rather than failing the launch.  A rule that names a workspace
+uses that group of the destination region, and falls back to the group the region is
+showing when the name is not there."
+  (let* ((region (or (and rule (getf rule :region)
+                         (region-named (getf rule :region) compositor))
+                    (current-region compositor)))
+         (named (and rule (getf rule :workspace)))
+         (group (or (and region named (region-group region named))
+                    (and region (region-selection region)))))
+    (values region group)))
+
+(defun place-new-window (compositor surface)
+  "Put SURFACE where COMPOSITOR's rules say, and return it.
+
+With no matching rule this is the default policy: the focused region's selected group.
+With one, the rule may name another region, another group, a layout for that group, or
+ask for the window to float.  The rule's layout is given to the destination group, which
+is per-group state (D152), so the next window the rule sends there is arranged the same
+way.  Returns SURFACE."
+  (let* ((rule (matching-rule surface compositor))
+         (spec (and rule (getf rule :spec))))
+    (multiple-value-bind (region group) (rule-destination compositor rule)
+      (when (and region group spec)
+        (setf (workspace-layout group) (layout-from-spec spec)))
+      (when region
+        (assign-client :client surface :region region :group group
+                       :float (and rule (getf rule :float))
+                       :compositor compositor))))
+  surface)
 
 (defun output-primary-region (&optional (output (focused-output *compositor*)))
   "The region a window joins when nothing else is asked for: OUTPUT's first leaf.
@@ -331,7 +428,7 @@ not whether the first one is."
                (eq client (frame-shown-client (third slot)))))
         (client-slots client compositor)))
 
-(defun assign-client (&key client (region nil) group frame (focus t)
+(defun assign-client (&key client (region nil) group frame (focus t) float
                         (compositor *compositor*))
   "Put CLIENT into a frame of GROUP and keep the one-display rule.
 
@@ -344,8 +441,10 @@ can be displayed.
 
 FRAME, when given, must be a frame of GROUP and takes the client as a tab; otherwise
 WORKSPACE-ADD-WINDOW decides, which fills the selected empty frame or makes a new one.
-GROUP is selected before the client joins, so a launch into a hidden group shows it.
-FOCUS defaults to true and gives the client the keyboard.  Returns CLIENT."
+FLOAT asks for the client to join a new floating frame instead of a tile, which is what
+a window rule that floats a dialog means.  GROUP is selected before the client joins,
+so a launch into a hidden group shows it.  FOCUS defaults to true and gives the client
+the keyboard.  Returns CLIENT."
   (let* ((region (or region (current-region compositor)))
          (group (or group (region-selection region)))
          (tags (eq (region-grouping region) :tags)))
@@ -359,11 +458,19 @@ FOCUS defaults to true and gives the client the keyboard.  Returns CLIENT."
                      (or tags (eq slot-group group)))
           (workspace-remove-window slot-group client))))
     (when frame
-      (unless (member frame (container-frames (workspace-frames group)) :test #'eq)
+      (unless (or (member frame (container-frames (workspace-frames group)) :test #'eq)
+                  (member frame (workspace-floating-frames group) :test #'eq))
         (error "~S is not a frame of group ~S" frame (workspace-name group)))
+      ;; A frame holds a client once: a move between frames of the same group takes the
+      ;; client out of the frame it was in, and a frame that empties goes as it would
+      ;; have if the client had closed.
+      (let ((previous (workspace-frame-of group client)))
+        (when (and previous (not (eq previous frame)))
+          (frame-remove-client previous client)
+          (workspace-forget-empty-frame group previous)))
       (frame-add-client frame client))
     (unless (workspace-frame-of group client)
-      (workspace-add-window group client :focus focus))
+      (workspace-add-window group client :focus focus :float float))
     (when focus
       (workspace-focus-window group client)
       (cf:focus-surface compositor (and (live-window-p client) client)))
@@ -857,19 +964,16 @@ removed."
 ;;; ---------------------------------------------------------------------------
 
 (defmethod cf:on-new-toplevel ((compositor coppice-compositor) surface)
-  "Put a newly mapped window into the current region's selected group.
+  "Put a newly mapped window where the configuration's rules say, or in the current region.
 
-The window joins the frame the group is set up to fill -- an empty frame the user
-focused, or a new one by the layout's rule -- is raised, takes the keyboard, and a
-frame is requested.  Returns its scene node.  A window that maps while its group is
-hidden is placed by that group when it is next shown; the current group is the common
-case and the only one this policy chooses."
-  (let ((node (call-next-method))
-        (region (current-region compositor)))
-    (when region
-      (assign-client :client surface :region region
-                     :group (region-selection region)
-                     :compositor compositor)
+With no matching rule the window joins the frame the current region's selected group is
+set up to fill -- an empty frame the user focused, or a new one by the layout's rule --
+is raised and takes the keyboard.  A window that maps while its group is hidden is
+placed by that group when it is next shown.  A matching rule may name another region,
+group, layout or floating placement (PLACE-NEW-WINDOW).  Returns its scene node."
+  (let ((node (call-next-method)))
+    (when (current-region compositor)
+      (place-new-window compositor surface)
       (let ((shown (scene-node surface)))
         (when shown
           (setf (scene:node-visible-p shown) t)

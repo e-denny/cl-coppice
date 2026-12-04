@@ -23,6 +23,7 @@
   ((name :initarg :name :reader workspace-name)
    (layout :initarg :layout :initform nil :accessor workspace-layout)
    (frames :initform (make-frame) :accessor workspace-frames)
+   (floating :initform nil :accessor workspace-floating-frames)
    (focused :initform nil :accessor workspace-focused)
    (target-frame :initform nil :accessor workspace-target-frame)
    (layout-state :initform nil :accessor workspace-layout-state)
@@ -33,13 +34,15 @@
 NAME is what the group is called in bindings and queries, as a string.  LAYOUT is
 this group's own rule for dividing the region, or NIL to use the region's.
 FRAMES is the tree of containers: its leaves are frames, and a frame holds 0..n
-clients with one shown.  FOCUSED is the client that had the keyboard when the group
-was last shown, or NIL.  TARGET-FRAME is the frame a new client should join, set by
-focusing an empty frame, or NIL to let the layout decide.  LAYOUT-STATE is a plist a
-layout may keep per-group settings in -- a scrolling group's column width, for instance
--- because a region's layout object is shared by its groups and a policy's per-group
-state cannot live on it.  REGION is the region this group belongs to, or NIL for a group
-that has not been given one."))
+clients with one shown.  FLOATING is the frames that are not in that tree: a floating
+frame keeps its own rectangle and is laid over the tiles rather than given a share of
+the area, so a group can hold a file manager and its dialogs at once.  FOCUSED is the
+client that had the keyboard when the group was last shown, or NIL.  TARGET-FRAME is
+the frame a new client should join, set by focusing an empty frame, or NIL to let the
+layout decide.  LAYOUT-STATE is a plist a layout may keep per-group settings in -- a
+scrolling group's column width, for instance -- because a region's layout object is
+shared by its groups and a policy's per-group state cannot live on it.  REGION is the
+region this group belongs to, or NIL for a group that has not been given one."))
 
 ;; The two questions a group asks about the region it lives in.  They are declared
 ;; here because this file asks them, and answered by REGION.lisp, which is where a
@@ -97,24 +100,53 @@ names."
 ;;; The clients of a group
 ;;; ---------------------------------------------------------------------------
 
-(defun workspace-windows (workspace)
-  "Every client of WORKSPACE, in layout order: frame order, then each frame's stack.
+(defun workspace-tiled-frames (workspace)
+  "The frames the layout arranges: the leaves of WORKSPACE's tree, in layout order."
+  (container-frames (workspace-frames workspace)))
 
-An empty frame contributes nothing.  Returns a fresh list, so a caller may walk it
-while removing clients."
-  (container-clients (workspace-frames workspace)))
+(defun workspace-floating-shown (workspace)
+  "The displayed client of each floating frame of WORKSPACE, in the order they arrived."
+  (mapcar #'frame-shown-client (workspace-floating-frames workspace)))
+
+(defun workspace-windows (workspace)
+  "Every client of WORKSPACE, in layout order: the tiled frames, then the floating ones.
+
+An empty frame contributes nothing.  A floating frame is not in the tree the layout
+divides, so its clients come after every tiled client.  Returns a fresh list, so a
+caller may walk it while removing clients."
+  (append (container-clients (workspace-frames workspace))
+          (loop for frame in (workspace-floating-frames workspace)
+                append (frame-stack frame))))
 
 (defun workspace-shown-windows (workspace)
   "The displayed client of each frame of WORKSPACE, in layout order.
 
 This is what a group actually puts on the screen: one client per frame, the frame's
-tab.  A frame that is empty contributes NIL, so the list stays aligned with
-CONTAINER-FRAMES and an empty slot is still visible as a position."
-  (mapcar #'frame-shown-client (container-frames (workspace-frames workspace))))
+tab, the tiled frames first and the floating ones after them.  A frame that is empty
+contributes NIL, so the tiled part stays aligned with CONTAINER-FRAMES and an empty
+slot is still visible as a position."
+  (append (mapcar #'frame-shown-client (container-frames (workspace-frames workspace)))
+          (workspace-floating-shown workspace)))
 
 (defun workspace-frame-of (workspace client)
-  "The frame of WORKSPACE holding CLIENT, or NIL when no frame does."
-  (container-frame-of (workspace-frames workspace) client))
+  "The frame of WORKSPACE holding CLIENT, tiled or floating, or NIL when none does."
+  (or (container-frame-of (workspace-frames workspace) client)
+      (find-if (lambda (frame) (member client (frame-stack frame) :test #'eq))
+               (workspace-floating-frames workspace))))
+
+(defun workspace-note-focus (workspace window)
+  "Make WINDOW the focused client of WORKSPACE and note where a launch belongs.
+
+A tiled window also becomes the slot the next client joins.  A floating window takes
+the keyboard but not the slot: the next client that belongs in the tiling goes where
+the user was working, rather than into the floating frame's place on the screen, and a
+DISPLAY of :SINGLE keeps showing the tiled frame the user was in."
+  (let ((frame (workspace-frame-of workspace window)))
+    (setf (workspace-focused workspace) window)
+    (when (and frame
+               (not (member frame (workspace-floating-frames workspace) :test #'eq)))
+      (setf (workspace-target-frame workspace) frame))
+    window))
 
 (defun workspace-window-index (workspace window)
   "The position of WINDOW in WORKSPACE's layout order, or NIL when it is not there."
@@ -139,13 +171,62 @@ DIRECTION defaults to :ROW and only a layout that reads the tree (DWINDLE) cares
                                       :direction (or direction :row))))
     frame))
 
-(defun workspace-add-window (workspace window &key frame (focus t))
+(defparameter +floating-cascade-offset+ 32
+  "How far each new floating frame is offset from the last, in pixels.
+
+A floating window would otherwise arrive exactly where the last one is, which makes the
+second one look as if it never appeared.")
+
+(defun workspace-add-floating-window (workspace window)
+  "Put WINDOW in a new floating frame of WORKSPACE and return the frame.
+
+The frame is made outside the group's tiled tree, so no layout divides the space for it,
+and is given a cascade rectangle over the group's region: the layout never sees it, and
+WORKSPACE-FRAME-RECTS reports it after the tiles.  The client joins the frame as its
+tab, which is what makes a dialog with a floating window of its own fit the model.
+Returns the frame."
+  (let* ((frames (workspace-floating-frames workspace))
+         (rect (workspace-region-rect workspace))
+         (frame (make-frame
+                 :rect (cascade-rect (+ (length (workspace-tiled-frames workspace))
+                                        (length frames))
+                                     (first rect) (second rect)
+                                     (third rect) (fourth rect)
+                                     :offset +floating-cascade-offset+))))
+    (frame-add-client frame window)
+    (setf (workspace-floating-frames workspace) (append frames (list frame)))
+    frame))
+
+(defun workspace-forget-empty-frame (workspace frame)
+  "Drop FRAME from WORKSPACE if it is empty, and return true when it went.
+
+A floating frame is made for its client, so it goes when it is empty.  A tiled frame
+goes unless it is the group's only one, because a group always keeps a frame to put the
+next client in (D144).  A removed frame also stops being the slot a launch fills.
+Callers check that FRAME is empty; this only decides whether to keep it."
+  (when (and (frame-empty-p frame)
+             (cond
+               ((member frame (workspace-floating-frames workspace) :test #'eq)
+                (setf (workspace-floating-frames workspace)
+                      (remove frame (workspace-floating-frames workspace) :test #'eq))
+                t)
+               ((> (container-frame-count (workspace-frames workspace)) 1)
+                (setf (workspace-frames workspace)
+                      (container-without-frame (workspace-frames workspace) frame))
+                t)))
+    (when (eq (workspace-target-frame workspace) frame)
+      (setf (workspace-target-frame workspace) nil))
+    t))
+
+(defun workspace-add-window (workspace window &key frame (focus t) float)
   "Add WINDOW to WORKSPACE and return WINDOW.
 
 WINDOW is a mapped toplevel client.  FRAME, when given, is the frame the client joins
 as a tab and shown; that is the explicit 'move this into that group' case.  Otherwise
 the client goes where the group is set up to put it:
 
+- a new floating frame, when FLOAT is true, so a rule can give a window the rectangle
+  it asked for instead of a tile (WORKSPACE-ADD-FLOATING-WINDOW);
 - the target frame, when the user focused an empty one, so a launch fills the slot
   that was chosen;
 - the group's only frame, when it is still empty, so the first client fills the group
@@ -154,12 +235,15 @@ the client goes where the group is set up to put it:
   the focused frame for DWINDLE, cascaded for FLOATING.
 
 A client already in the group keeps its place, and a client added to a second frame of
-the same group is moved there.  FOCUS defaults to true and makes WINDOW the group's
-focused client; pass NIL to add without taking the keyboard."
+the same group is moved there.  FLOAT applies only to a client that is not in the group
+yet, because moving one out of the arrangement it was tiled in is a different request.
+FOCUS defaults to true and makes WINDOW the group's focused client; pass NIL to add
+without taking the keyboard."
   (let ((existing (workspace-frame-of workspace window)))
     (cond
       (frame (frame-add-client frame window))
       (existing (frame-show-client existing window))
+      (float (workspace-add-floating-window workspace window))
       (t
        (let* ((tree (workspace-frames workspace))
               (frames (container-frames tree))
@@ -205,8 +289,7 @@ focused client; pass NIL to add without taking the keyboard."
                                          :direction :row)))
               (frame-add-client new-frame window)))))))
     (when focus
-      (setf (workspace-focused workspace) window)
-      (setf (workspace-target-frame workspace) (workspace-frame-of workspace window)))
+      (workspace-note-focus workspace window))
     window))
 
 (defun workspace-remove-window (workspace window)
@@ -214,21 +297,17 @@ focused client; pass NIL to add without taking the keyboard."
 
 When the removed window had the focus, the window that takes its place in layout order
 gets the focus; at the end of the list that is the previous window, and an empty group
-has no focused window.  A frame left empty is removed from the tree unless it is the
-group's only frame, so closing a window gives its space back but a group always has a
-frame to put the next one in.  This is the answer to the keyboard question a closing
-window raises, made where the layout order is known."
+has no focused window.  A tiled frame left empty is removed from the tree unless it is
+the group's only frame, so closing a window gives its space back but a group always has
+a frame to put the next one in; a floating frame left empty is removed altogether,
+because it was made for that client and has no slot to keep.  This is the answer to the
+keyboard question a closing window raises, made where the layout order is known."
   (let* ((frame (workspace-frame-of workspace window)))
     (when frame
       (let ((before (workspace-windows workspace))
             (was-focused (eq window (workspace-focused workspace))))
         (frame-remove-client frame window)
-        (when (and (frame-empty-p frame)
-                   (> (container-frame-count (workspace-frames workspace)) 1))
-          (setf (workspace-frames workspace)
-                (container-without-frame (workspace-frames workspace) frame))
-          (when (eq (workspace-target-frame workspace) frame)
-            (setf (workspace-target-frame workspace) nil)))
+        (workspace-forget-empty-frame workspace frame)
         (when was-focused
           (let* ((index (or (position window before :test #'eq) 0))
                  (after (remove window before :test #'eq)))
@@ -251,8 +330,7 @@ several shows its tab, so cycling windows and cycling tabs are the same key."
   (let ((frame (workspace-frame-of workspace window)))
     (when frame
       (frame-show-client frame window)
-      (setf (workspace-focused workspace) window
-            (workspace-target-frame workspace) frame))))
+      (workspace-note-focus workspace window))))
 
 (defun workspace-focus-frame (workspace frame)
   "Make FRAME the slot the next client joins, and show and focus its client.
@@ -282,10 +360,12 @@ neighbour.  DIRECTION is :ROW or :COLUMN.  The target becomes the frame the next
 client joins, so the user chooses which of the two to fill."
   (let* ((tree (workspace-frames workspace))
          (frames (container-frames tree))
+         (target (workspace-target-frame workspace))
+         (focused (and (workspace-focused workspace)
+                       (workspace-frame-of workspace (workspace-focused workspace))))
          (frame (or (and frame (member frame frames :test #'eq) frame)
-                    (workspace-target-frame workspace)
-                    (and (workspace-focused workspace)
-                         (workspace-frame-of workspace (workspace-focused workspace)))
+                    (and target (member target frames :test #'eq) target)
+                    (and focused (member focused frames :test #'eq) focused)
                     (container-first-frame tree))))
     (setf (workspace-frames workspace)
           (container-split-frame tree frame :direction direction))
@@ -303,13 +383,13 @@ do the same thing."
                          (workspace-frame-of workspace (workspace-focused workspace)))))
          (client (and frame (frame-rotate frame :direction direction))))
     (when client
-      (setf (workspace-focused workspace) client
-            (workspace-target-frame workspace) frame))
+      (workspace-note-focus workspace client))
     client))
 
 (defun workspace-tab-count (workspace)
-  "How many frames, empty ones included, WORKSPACE has."
-  (container-frame-count (workspace-frames workspace)))
+  "How many frames, empty ones included, WORKSPACE has: the tiled ones, then the floating."
+  (+ (container-frame-count (workspace-frames workspace))
+     (length (workspace-floating-frames workspace))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Applying the geometry
@@ -339,32 +419,53 @@ Returns WINDOW."
   window)
 
 (defun workspace-visible-clients (workspace)
-  "The clients WORKSPACE's layout puts on the screen, in layout order.
+  "The clients WORKSPACE's layout puts on the screen, in layout order, floating last.
 
-The layout decides how many: :FRAME shows one client per frame (the frame's tab),
-:STACK shows every client of every frame, and :SINGLE shows only the focused frame's
-tab.  A group whose focused client is gone falls back to its first frame, because a
-monocle with nothing to monocle has to show something.  Returns the clients, and may
-return duplicates only if a client is in two frames of one group, which the model does
-not allow."
-  (let ((layout (workspace-effective-layout workspace)))
-    (case (layout-display layout)
-      (:stack (remove nil (workspace-windows workspace)))
-      (:single
-       (let* ((focus (workspace-focused workspace))
-              (frame (or (and focus (workspace-frame-of workspace focus))
-                         (container-first-frame (workspace-frames workspace)))))
-         (remove nil (list (and frame (frame-shown-client frame))))))
-      (t (remove nil (workspace-shown-windows workspace))))))
+The layout decides how many tiled clients: :FRAME shows one client per frame (the
+frame's tab), :STACK shows every client of every frame, and :SINGLE shows only the
+focused frame's tab.  A group whose focused client is gone falls back to its first
+frame, because a monocle with nothing to monocle has to show something.  A floating
+frame is outside the layout, so its tab is shown whatever the layout says -- a window
+that floats above the tiles does not disappear because a monocle is in force.  Returns
+the clients, and may return duplicates only if a client is in two frames of one group,
+which the model does not allow."
+  (let* ((layout (workspace-effective-layout workspace))
+         (frames (container-frames (workspace-frames workspace)))
+         (tiled (case (layout-display layout)
+                  (:stack (container-clients (workspace-frames workspace)))
+                  (:single
+                   (let* ((focus (workspace-focused workspace))
+                          (frame (or (and focus
+                                          (find (workspace-frame-of workspace focus)
+                                                frames))
+                                     (find (workspace-target-frame workspace) frames)
+                                     (container-first-frame (workspace-frames workspace)))))
+                     (remove nil (list (and frame (frame-shown-client frame))))))
+                  (t (remove nil (mapcar #'frame-shown-client
+                                         (container-frames
+                                          (workspace-frames workspace))))))))
+    (remove nil (append tiled (workspace-floating-shown workspace)))))
 
 (defun workspace-frame-rects (workspace x y width height)
   "The rectangle every frame of WORKSPACE gets inside X, Y, WIDTH, HEIGHT.
 
-Returns a list of (FRAME FRAME-X FRAME-Y FRAME-WIDTH FRAME-HEIGHT), frames in layout
-order, empty ones included.  Nothing is applied, which is what lets one function draw
-the screen and another draw an overview of groups that are not on screen."
-  (layout-frame-rects (workspace-effective-layout workspace)
-                      workspace x y width height))
+Returns a list of (FRAME FRAME-X FRAME-Y FRAME-WIDTH FRAME-HEIGHT), the tiled frames in
+layout order and the floating ones after them.  A floating frame is not in the tree, so
+no policy divides the space for it: it keeps its own rectangle, clamped inside the
+region, or is cascaded when it has none yet.  Empty frames are included, which is what
+lets one function draw the screen and another draw an overview of groups that are not
+on screen."
+  (let* ((rects (layout-frame-rects (workspace-effective-layout workspace)
+                                    workspace x y width height))
+         (tiled (length rects))
+         (floating (loop for frame in (workspace-floating-frames workspace)
+                         for index from tiled
+                         collect (list* frame
+                                        (or (clamp-frame-rect (frame-rect frame)
+                                                              x y width height)
+                                            (cascade-rect index x y width height
+                                                          :offset +floating-cascade-offset+))))))
+    (append rects floating)))
 
 (defun apply-workspace-layout (workspace x y width height)
   "Place WORKSPACE's frames in X, Y, WIDTH, HEIGHT and return the rectangles.

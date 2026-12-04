@@ -438,6 +438,100 @@
         "while the region's other group keeps its own width")))
 
 ;;; ---------------------------------------------------------------------------
+;;; Floating frames
+;;;
+;; A floating frame is a frame of the group that is not in the tree the layout divides.
+;; It keeps its own rectangle, so a window can float over the tiles without any policy
+;; knowing about it; these tests are the model's, so the windows are symbols.
+;; ---------------------------------------------------------------------------
+
+(deftest a-floating-window-joins-a-frame-outside-the-tree
+  (let ((group (coppice:make-workspace :name "1")))
+    (coppice:workspace-add-window group 'a)
+    (coppice:workspace-add-window group 'dialog :float t)
+    (ok (= 1 (length (coppice:workspace-tiled-frames group)))
+        "the floating window adds no tile")
+    (ok (= 1 (length (coppice:workspace-floating-frames group)))
+        "it has a frame of its own, outside the tree")
+    (ok (eq 'dialog (coppice:frame-shown-client
+                     (first (coppice:workspace-floating-frames group))))
+        "and that frame holds it")
+    (ok (equal '(a dialog) (coppice:workspace-windows group))
+        "the group holds both, the tiled clients first")
+    (ok (equal '(a dialog) (coppice:workspace-shown-windows group))
+        "and shows both")
+    (ok (= 2 (coppice:workspace-tab-count group))
+        "the tab count includes the floating frame")
+    (ok (eq 'dialog (coppice:frame-shown-client
+                     (coppice:workspace-frame-of group 'dialog)))
+        "the frame is found by its client like any other")))
+
+(deftest a-floating-frame-keeps-its-own-rectangle
+  (let* ((region (coppice:make-region :width 1000 :height 600 :grouping :desktops
+                                      :layout (coppice:make-master-stack-layout)
+                                      :workspace-count 1))
+         (group (coppice:region-selection region)))
+    (coppice:workspace-add-window group 'a)
+    (coppice:workspace-add-window group 'dialog :float t)
+    (let ((rects (coppice:workspace-frame-rects group 0 0 1000 600)))
+      (ok (= 2 (length rects)) "the tile and the floating frame are both reported")
+      (ok (equal '(0 0 1000 600) (rest (first rects)))
+          "the tile is the whole region, as the layout says")
+      (ok (equal '(32 32 666 400) (rest (second rects)))
+          "the floating frame is cascaded, not tiled")
+      (ok (eq 'dialog (coppice:frame-shown-client (first (second rects))))
+          "and the second rectangle belongs to the floating frame"))))
+
+(deftest a-floating-window-takes-the-keyboard-but-not-the-launch-slot
+  (let ((group (coppice:make-workspace :name "1"
+                                       :layout (coppice:make-monocle-layout))))
+    (coppice:workspace-add-window group 'a)
+    (coppice:workspace-add-window group 'b)
+    (let ((tiled (coppice:workspace-frame-of group 'b)))
+      (coppice:workspace-add-window group 'dialog :float t)
+      (let ((floating (first (coppice:workspace-floating-frames group))))
+        (ok (eq 'dialog (coppice:workspace-focused group))
+            "the floating window has the keyboard")
+        (ok (eq tiled (coppice:workspace-target-frame group))
+            "but the launch slot is still the tiled frame the user was in")
+        (ok (equal '(b dialog) (coppice:workspace-visible-clients group))
+            "so a monocle keeps its tile and shows the floating window above it")
+        (coppice:workspace-add-window group 'c)
+        (ok (not (eq floating (coppice:workspace-frame-of group 'c)))
+            "the next tiled client does not join the floating frame")
+        (ok (equal '(dialog) (coppice:frame-stack floating))
+            "which still holds only the window it was made for")))))
+
+(deftest closing-a-floating-window-removes-its-frame
+  (let ((group (coppice:make-workspace :name "1")))
+    (coppice:workspace-add-window group 'a)
+    (coppice:workspace-add-window group 'dialog :float t)
+    (ok (eq 'dialog (coppice:workspace-remove-window group 'dialog))
+        "the floating window is removed like any other")
+    (ok (null (coppice:workspace-floating-frames group))
+        "and its frame goes with it, because it was made for that client")
+    (ok (= 1 (coppice:workspace-tab-count group))
+        "the group is back to its one tile")
+    (ok (equal '(a) (coppice:workspace-windows group))
+        "and to its one client")))
+
+(deftest a-floating-window-is-not-split-or-turned-into-a-tile
+  (let ((group (coppice:make-workspace :name "1"))
+        (dialog nil))
+    (coppice:workspace-add-window group 'a)
+    (coppice:workspace-add-window group 'dialog :float t)
+    (setf dialog (first (coppice:workspace-floating-frames group)))
+    (coppice:workspace-split-frame group :direction :row)
+    (ok (= 2 (length (coppice:workspace-tiled-frames group)))
+        "the split made a second tile")
+    (ok (eq dialog (first (coppice:workspace-floating-frames group)))
+        "and left the floating frame untouched")
+    (ok (null (member dialog (coppice:container-frames
+                              (coppice:workspace-frames group))
+                       :test #'eq))
+        "the floating frame is not in the tree a split divides")))
+
+;;; ---------------------------------------------------------------------------
 ;;; Group lifecycle
 ;;; ---------------------------------------------------------------------------
 

@@ -79,6 +79,7 @@ on a VT -- and START/STOP own the lifetime of both.")
    #:config-regions
    #:config-region-tree
    #:config-group-layouts
+   #:config-rules
    #:config-bindings
    #:config-binding
    #:config-binding-key
@@ -95,6 +96,7 @@ on a VT -- and START/STOP own the lifetime of both.")
    #:config-error-detail
    #:compositor-config
    #:compositor-config-bindings
+   #:compositor-rules
    #:default-config-file
    #:parse-config
    #:check-config
@@ -117,6 +119,9 @@ on a VT -- and START/STOP own the lifetime of both.")
    #:current-region
    #:region-named
    #:screens
+   #:surface-app-id
+   #:surface-title
+   #:matching-rule
    #:split-region
    #:resize-column
    #:adjust-master-ratio
@@ -129,6 +134,8 @@ on a VT -- and START/STOP own the lifetime of both.")
    #:workspace-layout
    #:workspace-windows
    #:workspace-shown-windows
+   #:workspace-tiled-frames
+   #:workspace-floating-frames
    #:workspace-focused
    #:workspace-frames
    #:workspace-target-frame
@@ -270,6 +277,7 @@ on a VT -- and START/STOP own the lifetime of both.")
    #:register-layout
    #:define-layout
    #:make-layout
+   #:layout-from-spec
    ;; layouts: geometry a policy builds on
    #:inset-rect
    #:split-rects
