@@ -904,16 +904,23 @@ gone; the control surface is exported functions plus a small eval channel.
 
 **Build**
 
-- **Layouts:** master/stack, dwindle (the frame tree's own splits), floating, and scrolling
-  (niri-style column model); a layout belongs to a **region**, not to a screen, so an
-  ultra-wide output can run dwindle on the left and floating on the right at once (D143);
-  per-group layout on top of the region's; mouse-driven move/resize; focus and swap bindings.
+- **Layouts:** master/stack, dwindle, floating, scrolling (niri's columns), monocle and
+  stacking (sway/ion3 tabbed: every frame the region's size, the pile visible, every client
+  shown), each in its own file under `src/layouts/` and each registered by name in a
+  registry the configuration reads -- so a user's policy is selected by the same
+  `(layout ...)` section the built-in ones are (D148).  A layout answers three questions:
+  where frames go, where a new client goes, and which clients are displayed.  A layout
+  belongs to a **region**, not to a screen, so an ultra-wide output can run dwindle on the
+  left and floating on the right at once (D143); per-group layout on top of the region's;
+  mouse-driven move/resize; focus and swap bindings.
 - **Groups and regions:** an output is divided into regions, each with its own groups and
   selection; a group is a set of frames, and grouping is chosen **per region** -- `:DESKTOPS`
   (a client is in one group, so selecting another hides it) or `:TAGS` (a client may answer
   to several groups, arranged differently in each) -- which are one relation with an
-  exclusivity rule, not two models (D142).  Independent per output, named, with hotplug
-  restore.
+  exclusivity rule, not two models (D142).  A region's group set is `:FIXED` (pre-defined,
+  empty groups kept: the "nine empty desktops" habit) or `:DYNAMIC` (a group created when a
+  launch needs one and removed when its last client leaves, down to a `MINIMUM` count), one
+  knob covering both habits (D147).  Independent per output, named, with hotplug restore.
 - **Frames:** a frame holds 0..n clients with one shown, so a frame is a single window, a tab
   stack, or an **empty slot** a user splits in advance and then launches into (D144).  A
   client is displayed once across every output, enforced where membership changes rather
@@ -961,11 +968,21 @@ live in one region, so with one selected group per region a client cannot be dis
 (D145).  The overview is a walk over that model -- it runs each group's layout to get each
 client's rectangle and stores nothing, so it cannot disagree with the screen (D146).
 
-Implemented: the model, frame insertion and pruning, the three layouts, region splitting and
-resizing, the single-display rule, the overview's entries and its three commands, and 29
-tests.  Not implemented: the config sections that describe a split or a tag set, a pointer
-grab that drags a layout boundary, the overview's rendering, and remembering a region tree in
-the state file (structure belongs to the configuration, D143).
+A layout is a file and a registered name (D148).  It answers three questions -- where each
+frame goes, where a new client's frame goes, and which clients are displayed -- and the six
+built-in policies differ in all three: master/stack and floating tile by position, dwindle
+follows the tree, scrolling puts columns in a strip that follows the focus, monocle shows the
+focused frame only, and stacking puts every frame at the region's size in a stepped pile with
+every client visible.  `DEFINE-LAYOUT` puts a policy in the registry, and the configuration
+looks its `:type` up there, so a user's policy is a file and a name and nothing in the
+compositor knows it exists.
+
+Implemented: the model, frame insertion and pruning, the six layouts, region splitting and
+resizing, the fixed and dynamic group lifecycles, the single-display rule, the overview's
+entries and its three commands, and 50 tests.  Not implemented: the config sections that
+describe a split, a tag set or a lifecycle, a pointer grab that drags a layout boundary, the
+overview's rendering, remembering a region tree in the state file (structure belongs to the
+configuration, D143), and scrolling's consume/expel.
 
 **Exit gate — the daily-driver checklist** (a week of real use)
 

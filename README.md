@@ -138,11 +138,16 @@ What exists:
   client is in one group, so switching hides it) or `:tags` (a client may answer to several
   groups and is arranged differently in each).  A group arranges **frames**, and a frame
   holds 0..n clients with one shown, so a frame is a window, a tab stack, or an empty slot
-  a user splits in advance and launches into.  Layouts are master/stack, dwindle (follows
-  the frame tree's own splits) and floating; a client is displayed once across every
-  output, enforced where membership changes; and `(overview)` reports every client of every
-  group of every region with the layout's own rectangle, selectable, draggable between
-  layouts and closable. A session is
+  a user splits in advance and launches into.  A region's group set is `:fixed` (pre-defined empties
+  kept) or `:dynamic` (a group is created when a launch needs one and removed when its last
+  client leaves, down to a minimum), so both the "nine empty desktops" and the "workspace per
+  task" habits are one knob.  Layouts are master/stack, dwindle, floating, scrolling (niri's
+  columns), monocle and stacking (sway/ion3), one file each under `coppice/src/layouts/` and
+  each registered by name, so `(define-layout :mine ...)` in a config makes `:mine` a layout
+  the schema accepts; a client is displayed once across every output, enforced where
+  membership changes; and `(overview)` reports every client of every group of every region
+  with the layout's own rectangle, selectable, draggable between layouts and closable. A
+  session is
   headless, nested inside another compositor, or on a VT: `coppice:main` nests by default
   when WAYLAND_DISPLAY names a live compositor, and `--headless`/`--nested`/`--drm` choose
   explicitly. A new window joins the focused region's selected group and is tiled,

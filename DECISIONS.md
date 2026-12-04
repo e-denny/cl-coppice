@@ -9086,3 +9086,105 @@ window is.  If a session ever has thousands of frames, the fix is a rect cache i
 **Not done.**  No thumbnails and no animation: this slice is the model and the commands, and
 the visual overview needs a scene pass that renders each client into its entry's rectangle.
 No keyboard navigation of the overview, no drop indicators, no "close all in this group".
+
+---
+
+## D147 -- A group set is fixed or alive: one lifecycle knob, and the two habits it covers
+
+**Date:** 2026-12-03
+**Status:** implemented in the model and wired into launches, closing and switching,
+tested (**739 tests, 0 failed**, 21 of them new since D142).
+**Slice:** whether a region's groups are a fixed list or follow the clients
+
+Compositors disagree about whether a workspace is a place or a consequence.  Some
+pre-define a number of them and leave the empty ones there (i3's default, a nine-desktop
+X session); some create one when you go past the last one and delete it when its final
+client leaves (dwm's tag-like habits, sway's `bindsym $mod+1 workspace number`, GNOME with
+`dynamic-workspaces`).  Users of either kind ask for theirs by name.
+
+Both are the same knob at its two ends, so there is one slot rather than two mechanisms:
+
+- `:FIXED` -- the group set is decided when the region is made and every group stays,
+  empty or not.  A region with nine groups and no clients is nine empty desktops waiting,
+  which is the "pre-defined empty workspaces" behaviour, exactly and without a mode.
+- `:DYNAMIC` -- a group is created when a launch needs one, and removed once its last
+  client has gone.  `MINIMUM` is how far down pruning may go, so "start with nine empty
+  groups and then follow the clients" is `:dynamic` with `minimum 9`: the same nine
+  groups, and then the set becomes a consequence rather than a place.
+
+The two rules that make `:DYNAMIC` predictable are about *when*, not *whether*:
+
+**One empty group ahead.**  A launch into the selected group is followed by making sure
+an empty group exists after it.  That is the create-on-demand rule, and it is the one that
+makes a dynamic region usable: the user launches, then launches again, then switches
+right, and every step has somewhere to go without a "create a workspace" command.  The
+group is created without being selected, so a launch never moves the screen.
+
+**Prune on close, but never the group you are in.**  When a client goes away, a group that
+is now empty is removed if the region would still have `MINIMUM` groups without it -- but
+not if it is the selected one, and never the last one.  A user sitting in an empty group
+(after `switch-workspace :next`, say) is not surprised by it vanishing under the cursor;
+the group goes when the user leaves it, which is the same moment the fixed case would have
+been irrelevant.  `SWITCH-GROUP-BY` grows the region when a `:dynamic` region is asked to
+step past its last group, and wraps in a `:fixed` one, because a fixed region's groups are
+a decision and a dynamic region's are not.
+
+**Not done.**  No config section names a lifecycle yet (`(region ... :lifecycle :dynamic)`
+is the shape, §5.6 of the config document), so it is a session argument or a Lisp call;
+there is no "keep at most N groups" cap, no per-group pinning, and no rule that says a
+window with a given app-id belongs in a named group (that is the rules item in phase 6).
+
+---
+
+## D148 -- A layout is a file and a registered name: six policies, one base class, three questions
+
+**Date:** 2026-12-03
+**Status:** implemented and tested: six built-in policies, each in its own file, a
+registry, and a test policy registered the way a user's would be.
+**Slice:** the layouts a compositor ships with, and how a person adds one
+
+The layout code was one file that grew a class per policy, and the configuration knew
+their names in a list.  That is fine for two policies and wrong for six plus whatever a
+user writes.  Two changes, and they are the same argument: a policy is a unit, and the
+image should be its own list.
+
+**A layout answers three questions, not one.**  Geometry was the only answer, which made
+"tabbed" and "stacking" and "monocle" impossible to express: they differ not in where
+frames go but in whether the group's other clients are shown.
+
+- `LAYOUT-FRAME-RECTS` -- where each frame goes, as a rectangle per frame, given the
+  group (not just its tree) so a policy can read the focused client and the group's own
+  settings.
+- `LAYOUT-INSERTION` -- where a new client's frame goes: `:COLUMN` appends, `:SPLIT`
+  divides the focused frame (dwindle), `:FLOAT` cascades, `:SCROLL` adds a column at the
+  right.
+- `LAYOUT-DISPLAY` -- which clients of the group are on screen: `:FRAME` one per frame,
+  `:STACK` every client of every frame (a pile), `:SINGLE` only the focused frame (a
+  monocle).
+
+The defaults are the common case (`:COLUMN`, `:FRAME`), so a policy that only tiles
+implements one generic function and is finished.  The per-group state a policy needs
+belongs on the group (`WORKSPACE-LAYOUT-SETTING`), not on the layout object, because a
+region's layout object is shared by its groups: a scrolling group's column width is a
+property of that group, and widening it must not widen every group on the screen.
+
+**Six policies, one file each.**  `master-stack`, `dwindle`, `floating`, `scrolling`
+(niri's columns, scrolled so the focused column is at the left edge), `monocle` (one
+window, the group's frames behind it), and `stacking` (sway's stacking / ion3's tabbed:
+every frame the region's size, stepped down so the pile is visible, every client
+displayed; `:tabbed` is the same policy under sway's name).  Each file registers itself
+with `DEFINE-LAYOUT`, so `src/layouts/` is the only place the built-in set is listed and
+the asd component list is the only place the files are.
+
+**The registry is what a configuration names.**  `*LAYOUT-TYPES*` was a `defparameter`
+and `LAYOUT-FROM-SPEC` was an `ecase`; now `LAYOUT-TYPES` reads the registry and
+`MAKE-LAYOUT` looks the policy up, so `(layout :default :scrolling :column-width 900)` and
+a user's `(define-layout :centred ...)` are the same kind of name.  The schema's option
+list stays shared and a policy reads the keys it knows, because a per-policy key list
+would make switching type mean editing the keys as well.
+
+**Not done.**  No mouse drag on a frame boundary (only `REGION-RESIZE` and
+`SPLIT-REGION` as commands), no animations or transitions between layouts, and the
+scrolling policy has no "consume into this column" / "expel from this column" yet -- its
+columns are created, they are not merged.  A user's policy has the same status as a
+built-in one and no more.

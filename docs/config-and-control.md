@@ -393,6 +393,14 @@ choice is per region, so one half of a split screen can be tags and the other de
 old names are kept: a group is still a `WORKSPACE` in the code and in `workspace-layout`,
 which is what a group was called before the tag case made "workspace" the wrong word for it.
 
+**A region's group set is fixed or alive.**  `:fixed` (the default) decides the groups when
+the region is made and keeps every one of them, empty or not -- nine empty desktops waiting
+is a legitimate configuration.  `:dynamic` creates a group when a launch needs one, always
+keeping an empty group after the selected one, and removes a group once its last client has
+gone -- except the group being shown and never below `:minimum` groups.  The two habits
+people ask for are the same knob seen from either end: a dynamic region whose minimum is
+nine starts with nine empty groups and then follows the clients (D147).
+
 **A group arranges frames.**  A frame holds a stack of clients with one shown: one client is
 an ordinary window, two or more are tabs, and zero is an **empty slot** (D144).  An empty
 frame is real: a user splits an empty frame into two, chooses one, and the next launch fills
@@ -420,23 +428,91 @@ The shape a configuration will describe -- phase 6, not yet a section the checke
 ```lisp
 ;; Two arrangements on one screen: dwindle left with desktops, floating right with tags.
 (region :left  :geometry '(0 0 1920 2160) :grouping :desktops :layout :dwindle
-        :groups ("1" "2" "3" "4" "5"))
+        :lifecycle :fixed :workspace-count 5)
 (region :right :geometry '(1920 0 1920 2160) :grouping :tags :layout :floating
+        :lifecycle :dynamic :minimum 1
         :groups ("code" "web" "chat" "media"))
 
 (workspace-layout "1" :master :master-count 2)   ; a group's own layout wins
+(layout :default :scrolling :column-width 1200)  ; the default layout for new regions
 (bind "Super+o" (rotate-frame :direction :next))
 (bind "Super+s" (split-region :direction :row :ratio 1/2))
 ```
 
-What exists today (D142-D146): the model and the commands.  `(screens)`, `(workspaces)`,
+What exists today (D142-D148): the model and the commands.  `(screens)`, `(workspaces)`,
 `(overview)`, `(overview-frames)`, `(split-region ...)`, `(workspace-split-frame ...)`,
 `(workspace-focus-frame ...)`, `(workspace-add-window group client :frame frame)`,
-`(rotate-frame)`, `(assign-client ...)`, `(move-client ...)`, and the `:dwindle` /
-`:floating` layout types in the schema.  What does not: the `region` and `group` sections
+`(rotate-frame)`, `(assign-client ...)`, `(move-client ...)`, the group lifecycle
+(`(region-add-group ...)`, `(region-remove-group ...)`, `(region-prune-groups ...)`,
+`(region-ensure-empty-ahead ...)`, `(switch-workspace :next)`), and every layout type in the
+registry as a `(layout ...)` type.  What does not: the `region` and `group` sections
 themselves (the checker refuses them, as it refuses every section it cannot apply), a pointer
 grab that drags a layout boundary, the overview's rendering, and a state file that remembers a
 region tree -- structure belongs to the configuration, so a restart gives back one region.
+
+### 5.7 Layouts: the six built in, and writing your own (D148)
+
+A layout is a file in `src/layouts/` and a name in a registry.  Six ship: `:master`
+(`:master-stack` is the same policy), `:dwindle`, `:floating`, `:scrolling`, `:monocle`
+and `:stacking` (`:tabbed` is sway's name for it).  Each answers three questions, and the
+defaults are the common case, so a policy that only tiles implements one of the three
+generic functions:
+
+| Generic | Answers | Default |
+|---|---|---|
+| `LAYOUT-FRAME-RECTS` | where each frame goes: one rectangle per frame | required |
+| `LAYOUT-INSERTION` | where a new client's frame goes | `:column` |
+| `LAYOUT-DISPLAY` | which clients of the group are on screen | `:frame` |
+
+`LAYOUT-INSERTION` is `:column` (append a frame), `:split` (divide the focused frame, as
+dwindle does), `:float` (give it its own rectangle) or `:scroll` (a new column at the
+right).  `LAYOUT-DISPLAY` is `:frame` (one client per frame, the frame's tab), `:stack`
+(every client of every frame, which is what a pile is) or `:single` (only the focused
+frame, which is what a monocle is).  The group is handed to the geometry function, not
+just its frame tree, so a policy can read the focused client and the group's own
+settings -- `(workspace-layout-setting group :column-width)`, which is where per-group
+state goes, because a region's layout object is shared by its groups.
+
+Here is a policy in full, the way a user writes one:
+
+```lisp
+;; ~/.config/coppice/layouts/centred.lisp, after (load-plugin "layouts/centred") or
+;; straight in init.lisp.
+(defclass centred (coppice:layout) ())
+
+(defmethod coppice:layout-frame-rects ((layout centred) group x y width height)
+  "One frame in the middle, the others in a strip below it."
+  (let* ((frames (coppice:container-frames (coppice:workspace-frames group)))
+         (main (first frames))
+         (rest (rest frames))
+         (main-height (floor (* height 3/4))))
+    (append (list (list main (+ x (floor width 4)) y (floor width 2) main-height))
+            (loop for frame in rest
+                  for index from 0
+                  collect (list frame x (+ y main-height (* index 40))
+                                width 40)))))
+
+(coppice:define-layout :centred (options)
+  "One big frame, the rest in a strip under it."
+  (make-instance 'centred
+                 :gap (getf options :gaps 0)
+                 :margin (getf options :margin 0)))
+```
+
+`define-layout` registers the name, and the name is immediately legal in a configuration:
+
+```lisp
+(layout :default :centred :margin 8)
+```
+
+The options a section may carry are shared by every policy: `:master-count`,
+`:master-ratio`, `:gaps`, `:margin`, `:column-width`, `:step`.  A policy reads the ones it
+knows and ignores the rest, which is what lets a user switch `:type` without editing the
+rest of the section.  `(layout-types)` lists what the image has, and
+`(layout-documentation :centred)` is the docstring the file gave.
+
+**What is not there yet.**  No mouse drag on a frame boundary, no transitions between
+layouts, and `:scrolling` has no consume/expel -- its columns are created but not merged.
 
 ## 6. Testing
 
