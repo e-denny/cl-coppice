@@ -503,9 +503,9 @@ group and a step are how a key says where and how much: `(switch-workspace "code
 `(adjust-master-ratio -0.05)` or `(resize-column 40)` move a divider's value by a step,
 clamped to the range the layout accepts.  The commands a binding may call are `quit`,
 `switch-workspace`, `focus-next-window`, `focus-previous-window`, `focus-window`,
-`rotate-frame`, `split-region`, `resize-column`, `adjust-master-ratio` and `end-grab`;
-each declares the arguments and the keys it takes, and a region name is checked against
-the regions the file declares.  Everything else in the image is still reachable from the
+`rotate-frame`, `split-region`, `resize-column`, `adjust-master-ratio`, `consume-frame`,
+`expel-frame` and `end-grab`; each declares the arguments and the keys it takes, and a
+region name is checked against the regions the file declares.  Everything else in the image is still reachable from the
 REPL, which is the same call without the binding in front of it.
 
 What exists today (D142-D150): the model, the commands and the configuration.  `(screens)`,
@@ -592,8 +592,15 @@ knows and ignores the rest, which is what lets a user switch `:type` without edi
 rest of the section.  `(layout-types)` lists what the image has, and
 `(layout-documentation :centred)` is the docstring the file gave.
 
+`LAYOUT-BOUNDARIES`, described above, is the fourth question; the classes in
+`src/layouts/` are the answers, and a policy that needs neither lines nor insertion can
+implement only the geometry.  `:scrolling` also answers with two whole-column operations
+that are not boundaries: `CONSUME-FRAME` moves the focused frame into the column before it
+and `EXPEL-FRAME` gives it a column of its own after the one it is in, both binding-shaped
+with an optional `:group` and both no-ops where there is nothing to merge or split (D155).
+
 **What is not there yet.**  No mouse drag on a frame boundary, no transitions between
-layouts, and `:scrolling` has no consume/expel -- its columns are created but not merged.
+layouts, and no animations when a scrolling column is consumed or expelled.
 
 ## 6. Testing
 

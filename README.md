@@ -144,7 +144,8 @@ What exists:
   task" habits are one knob.  Layouts are master/stack, dwindle, floating, scrolling (niri's
   columns), monocle and stacking (sway/ion3), one file each under `coppice/src/layouts/` and
   each registered by name, so `(define-layout :mine ...)` in a config makes `:mine` a layout
-  the schema accepts; a client is displayed once across every output, enforced where
+  the schema accepts, and scrolling's columns can be consumed into the one before and
+  expelled back out (`consume-frame`, `expel-frame`, D155); a client is displayed once across every output, enforced where
   membership changes; `(overview)` reports every client of every group of every region
   with the layout's own rectangle, selectable, draggable between layouts and closable; and
   Super with the left button drags the line between two regions, which every layout on both

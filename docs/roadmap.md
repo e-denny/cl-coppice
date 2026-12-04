@@ -550,11 +550,12 @@ Layouts
 - [x] monocle (one window, the group's frames behind it) and stacking (sway/ion3: every frame
       the region's size in a stepped pile, every client shown) (D148)
 - [x] scrolling (niri's columns: the strip follows the focus, column width is the group's own
-      setting) -- consume/expel is still open (D148)
+      setting) (D148)
 - [x] one file per policy and a registry: `define-layout` makes a user's policy a
       configuration's `:type`, with `layout-frame-rects`, `layout-insertion` and
       `layout-display` as the three questions (D148)
-- [ ] scrolling consume/expel: merge a frame into the column before it, and split one out
+- [x] scrolling consume/expel: merge a frame into the column before it, and split one out,
+      as `consume-frame` and `expel-frame` a binding can call (D155)
 - [x] a dragged region boundary: Super and the left button on a split's line resizes the
       two sides as the pointer moves; the ratio is a proportion, so an output resize keeps
       it, and it is not saved because a region tree is configuration (D150)

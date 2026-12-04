@@ -986,12 +986,12 @@ Super-drag that moves a region boundary (D150), the fourth layout question that 
 group's lines are (D151), and the per-group master ratio and column width it needed before
 master/stack and scrolling could answer with their dividers (D152), and the binding dialect's
 keyword arguments (D153), and the region, group and delta argument types that put the split
-screen and the two dividers on keys too (D154): 107 tests across the eight slices, suite at
-796.  Not implemented: a tree named separately for each output (there is no `(output ...)`
-section yet), an argument type that names a client or an overview entry, a dragged
-`master-count`, a resize cursor over a boundary, the overview's rendering, remembering a
-region tree in the state file (structure belongs to the configuration, D143), and scrolling's
-consume/expel.
+screen and the two dividers on keys too (D154), and scrolling's consume and expel (D155): 113
+tests across the nine slices, suite at 802.  Not implemented: a tree named separately for each
+output (there is no `(output ...)` section yet), an argument type that names a client or an
+overview entry, a dragged `master-count`, a resize cursor over a boundary, the overview's
+rendering, and remembering a region tree in the state file (structure belongs to the
+configuration, D143).
 
 **Exit gate — the daily-driver checklist** (a week of real use)
 
