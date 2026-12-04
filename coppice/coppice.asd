@@ -28,6 +28,7 @@ and a control surface that is just the running Lisp image."
                (:file "src/compositor")
                (:file "src/cursor")
                (:file "src/drag")
+               (:file "src/overview")
                (:file "src/config")
                (:file "src/session")
                (:file "src/main")))

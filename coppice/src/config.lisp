@@ -318,7 +318,8 @@ does not matter; the last name in a key specification is the key itself.")
      :keys ((:step . pixels) (:snap . boolean)))
     ("RESIZE-FLOATING" :function coppice:resize-floating
      :arguments (move-direction)
-     :keys ((:step . pixels) (:snap . boolean))))
+     :keys ((:step . pixels) (:snap . boolean)))
+    ("OVERVIEW-TOGGLE" :function coppice:overview-toggle :arguments () :keys ()))
   "The commands a binding action may call.
 
 An action is `(COMMAND ARGUMENT... :KEY VALUE ...)`: the positional arguments are what

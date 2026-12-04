@@ -87,7 +87,11 @@ follows the clients.  WORKSPACE-COUNT must be positive.  Returns the output."
    (rules :initform nil :accessor compositor-rules)
    ;; The pointer picture this compositor is drawing, as a shape keyword: :ARROW when it
    ;; leaves the pointer to the client's image or to the scene's own arrow (CURSOR.lisp).
-   (cursor-shape :initform :arrow :accessor compositor-cursor-shape))
+   (cursor-shape :initform :arrow :accessor compositor-cursor-shape)
+   ;; The rendered overview while it is up, or NIL: the tiles, their scene nodes and the
+   ;; selection.  It exists only between OVERVIEW-SHOW and OVERVIEW-HIDE, and the keyboard
+   ;; and pointer are its while it does (OVERVIEW.lisp).
+   (overview :initform nil :accessor compositor-overview))
   (:documentation
    "A headless compositor whose placement policy is regions, groups and frames.
 
@@ -568,13 +572,19 @@ a client; RECT is where the frame is even though nothing is drawn there."
   "Show ENTRY's group, focus ENTRY's client and return the client.
 
 This is a click in the overview: the region selects the group, the group focuses the
-client's tab, the layout is applied and the keyboard moves there.  An entry whose
-client has gone is a no-op answered with NIL."
+client's tab, the layout is applied and the keyboard moves there.  The group that was shown
+is hidden before the new one appears, because selecting is not showing: a region displays
+one group, so leaving the old group's windows visible would put two groups on one region.
+An entry whose client has gone is a no-op answered with NIL."
   (let ((client (overview-entry-client entry)))
     (when (live-window-p client)
       (let ((region (overview-entry-region entry))
             (group (overview-entry-group entry)))
-        (region-select region group)
+        (let ((old (region-selection region)))
+          (unless (eq old group)
+            (when old (show-workspace old nil))
+            (region-select region group)
+            (show-workspace group t)))
         (workspace-focus-window group client)
         (setf (focused-output compositor)
               (or (region-output region) (focused-output compositor)))

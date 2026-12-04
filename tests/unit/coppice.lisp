@@ -66,8 +66,9 @@ teardown's business."
                                                     :validate t))))))
 
 (defclass recording-toplevel (srv:xdg-toplevel)
-  ((configures :initform nil :accessor recording-toplevel-configures))
-  (:documentation "An xdg_toplevel that keeps its configures, newest first."))
+  ((configures :initform nil :accessor recording-toplevel-configures)
+   (closed :initform nil :accessor recording-toplevel-closed))
+  (:documentation "An xdg_toplevel that keeps its configures, newest first, and its close."))
 
 (defclass recording-shell (srv:xdg-surface)
   ((configures :initform nil :accessor recording-shell-configures))
@@ -76,6 +77,10 @@ teardown's business."
 (defmethod xdg:xdg-toplevel.configure ((toplevel recording-toplevel)
                                        width height states)
   (push (list width height states) (recording-toplevel-configures toplevel)))
+
+(defmethod xdg:xdg-toplevel.close ((toplevel recording-toplevel))
+  "Record the close request instead of writing to a socket no client is reading."
+  (setf (recording-toplevel-closed toplevel) t))
 
 (defmethod xdg:xdg-surface.configure ((shell recording-shell) serial)
   (push serial (recording-shell-configures shell)))
@@ -1748,3 +1753,305 @@ which is the link WL_COMPOSITOR.CREATE_SURFACE makes in a real session."
     (cf:inject-pointer-button compositor :left :released)
     (ok (eq :arrow (coppice:compositor-cursor-shape compositor))
         "and the release asks the pointer what it is over now")))
+
+;;; ---------------------------------------------------------------------------
+;;; The rendered overview (D161)
+;;;
+;; The grid arithmetic is checked on numbers, because a tile's shape is arithmetic; what a
+;; press does is checked through injected pointer and key events, because the overview is
+;; modal -- the press that lands on it must not reach a client and the key that walks it
+;; must not reach a binding.  The pixels are a gate's business; here the overlay is walked
+;; as nodes.
+;; ---------------------------------------------------------------------------
+
+(defun overlay-children (compositor)
+  "The nodes the compositor's overlay currently holds, in draw order."
+  (scene:node-children (scene:scene-overlay (cf:compositor-scene compositor))))
+
+(defun overlay-texts (compositor)
+  "The text the overlay is drawing, in draw order."
+  (loop for node in (overlay-children compositor)
+        when (typep node 'scene:text-node)
+          collect (scene:text-node-text node)))
+
+(defun rect-centre (rect)
+  "The (X, Y) in the middle of RECT, as two values."
+  (values (+ (first rect) (floor (third rect) 2))
+          (+ (second rect) (floor (fourth rect) 2))))
+
+(defun rectangles-overlap-p (a b)
+  "True when rectangles A and B share any area."
+  (destructuring-bind (ax ay aw ah) a
+    (destructuring-bind (bx by bw bh) b
+      (and (< ax (+ bx bw)) (< bx (+ ax aw))
+           (< ay (+ by bh)) (< by (+ ay ah))))))
+
+(defun press-at (compositor rect)
+  "Move the pointer to the middle of RECT and press the left button there."
+  (multiple-value-bind (x y) (rect-centre rect)
+    (cf:inject-pointer-motion compositor x y)
+    (cf:inject-pointer-button compositor :left :pressed)))
+
+(defun release-at (compositor rect)
+  "Move the pointer to the middle of RECT and release the left button there."
+  (multiple-value-bind (x y) (rect-centre rect)
+    (cf:inject-pointer-motion compositor x y)
+    (cf:inject-pointer-button compositor :left :released)))
+
+(defun entry-of-client (view client)
+  "The overview entry of VIEW whose client is CLIENT, or NIL."
+  (find client (getf (coppice:overview-view-layout view) :entries)
+        :key (lambda (entry) (getf entry :client)) :test #'eq))
+
+(defun tile-of-group (view group)
+  "The overview tile of VIEW that shows GROUP, or NIL."
+  (find group (getf (coppice:overview-view-layout view) :tiles)
+        :key (lambda (tile) (getf tile :group)) :test #'eq))
+
+(deftest the-overview-grid-follows-the-screens-shape
+  (multiple-value-bind (columns rows) (coppice:overview-grid 4 800 600)
+    (ok (= 2 columns) "four groups on a 16:9 screen are two columns")
+    (ok (= 2 rows) "and two rows"))
+  (multiple-value-bind (columns rows) (coppice:overview-grid 9 800 600)
+    (ok (= 3 columns) "nine groups are a three-by-three grid")
+    (ok (= 3 rows)))
+  (multiple-value-bind (columns rows) (coppice:overview-grid 2 1600 400)
+    (ok (= 2 columns) "a wide screen puts two groups side by side")
+    (ok (= 1 rows) "rather than stacked"))
+  (multiple-value-bind (columns rows) (coppice:overview-grid 1 800 600)
+    (ok (= 1 columns)) (ok (= 1 rows)))
+  (multiple-value-bind (columns rows) (coppice:overview-grid 0 800 600)
+    (ok (= 1 columns) "a grid with nothing in it is still a grid")
+    (ok (= 1 rows))))
+
+(deftest overview-tiles-are-equal-on-the-screen-and-apart
+  (let ((rects (coppice:overview-tile-rects 4 800 600)))
+    (ok (= 4 (length rects)) "one rectangle per tile")
+    (ok (= 1 (length (remove-duplicates
+                      (mapcar (lambda (rect) (list (third rect) (fourth rect))) rects)
+                      :test #'equal)))
+        "every tile is the same size")
+    (ok (every (lambda (rect)
+                 (and (plusp (third rect)) (plusp (fourth rect))
+                      (<= 0 (first rect))
+                      (<= (+ (first rect) (third rect)) 800)
+                      (<= (+ (second rect) (fourth rect)) 600)))
+               rects)
+        "and every tile is on the screen")
+    (ok (loop for (rect . rest) on rects
+              always (loop for other in rest
+                           never (rectangles-overlap-p rect other)))
+        "no two tiles overlap")))
+
+(deftest a-group-is-fitted-inside-its-tile
+  (multiple-value-bind (scale x y) (coppice:overview-fit 800 600 100 100)
+    (ok (< (abs (- scale 1/8)) 1d-6)
+        "an 800x600 region in a 100x100 box is scaled by an eighth")
+    (ok (= 0 x) "the box is filled across")
+    (ok (= 12 y) "and the region is centred down it"))
+  (multiple-value-bind (scale x y) (coppice:overview-fit 100 100 400 400)
+    (ok (= 1 scale) "a region smaller than its box is not blown up")
+    (ok (and (= 150 x) (= 150 y)) "it is centred instead")))
+
+(deftest the-overview-draws-a-tile-for-every-group-of-every-region
+  (with-coppice (compositor :width 800 :height 600)
+    (apply-rule-config compositor "(region left :groups (\"1\" \"2\"))
+(region right :groups (\"1\"))
+(split :row 1/2 left right)")
+    (let ((view (coppice:overview-show compositor)))
+      (ok (= 3 (length (getf (coppice:overview-view-layout view) :tiles)))
+          "two groups of the left region and one of the right")
+      (let ((labels (overlay-texts compositor)))
+        (ok (member "left/1" labels :test #'string=)
+            "a tile is labelled with its region and group")
+        (ok (member "left/2" labels :test #'string=))
+        (ok (member "right/1" labels :test #'string=)))
+      (ok (plusp (length (overlay-children compositor)))
+          "and the overlay is drawing something")
+      (coppice:overview-hide compositor)
+      (ok (null (overlay-children compositor))
+          "hiding it leaves nothing of it in the scene"))))
+
+(deftest the-overview-lists-every-client-of-every-group
+  (with-coppice (compositor :width 800 :height 600 :workspace-count 2)
+    (multiple-value-bind (shown) (fake-window compositor)
+      (coppice:switch-workspace "2" :compositor compositor)
+      (multiple-value-bind (hidden) (fake-window compositor)
+        (coppice:switch-workspace "1" :compositor compositor)
+        (let* ((view (coppice:overview-show compositor))
+               (entries (getf (coppice:overview-view-layout view) :entries)))
+          (ok (= 2 (length entries))
+              "a window of a group that is not shown is still an entry")
+          (ok (entry-of-client view shown))
+          (ok (entry-of-client view hidden))
+          (ok (= 0 (coppice:overview-view-index view)) "the ring starts on the first entry")
+          (coppice:overview-next compositor)
+          (ok (= 1 (coppice:overview-view-index view)) "a step forward moves it")
+          (coppice:overview-next compositor)
+          (ok (= 0 (coppice:overview-view-index view)) "and it wraps at the end")
+          (coppice:overview-previous compositor)
+          (ok (= 1 (coppice:overview-view-index view)) "backwards from the first is the last"))))))
+
+(deftest a-key-chooses-the-window-under-the-overview-ring
+  (with-coppice (compositor :width 800 :height 600 :workspace-count 2)
+    (multiple-value-bind (shown) (fake-window compositor)
+      (coppice:switch-workspace "2" :compositor compositor)
+      (multiple-value-bind (hidden) (fake-window compositor)
+        (coppice:switch-workspace "1" :compositor compositor)
+        (coppice:overview-show compositor)
+        (ok (eq t (cf:inject-key compositor "Tab" :pressed))
+            "the overview takes the Tab, so no binding or client sees it")
+        (cf:inject-key compositor "Tab" :released)
+        (ok (eq t (cf:inject-key compositor "Return" :pressed)))
+        (cf:inject-key compositor "Return" :released)
+        (ok (null (coppice:compositor-overview compositor))
+            "choosing takes the overview away")
+        (ok (string= "2" (coppice:workspace-name
+                          (coppice:current-workspace compositor)))
+            "the chosen window's group is shown")
+        (ok (eq hidden (first (cf:compositor-focus-stack compositor)))
+            "and its window has the keyboard")
+        (ok (not (scene:node-visible-p (cf:surface-scene-node shown)))
+            "the group that was showing is hidden")))))
+
+(deftest a-tile-key-walks-the-groups-of-a-region
+  (with-coppice (compositor :width 800 :height 600 :workspace-count 3)
+    (fake-window compositor)
+    (coppice:switch-workspace "2" :compositor compositor)
+    (fake-window compositor)
+    (coppice:switch-workspace "1" :compositor compositor)
+    (let ((view (coppice:overview-show compositor)))
+      (ok (= 0 (getf (coppice:overview-view-selected view) :tile))
+          "the ring starts in the tile of the group on screen")
+      (ok (eq t (cf:inject-key compositor "l" :pressed)))
+      (cf:inject-key compositor "l" :released)
+      (ok (= 1 (getf (coppice:overview-view-selected view) :tile))
+          "l moves to the next tile that has a client")
+      (cf:inject-key compositor "h" :pressed)
+      (cf:inject-key compositor "h" :released)
+      (ok (= 0 (getf (coppice:overview-view-selected view) :tile))
+          "and h moves back"))))
+
+(deftest a-click-chooses-the-entry-it-lands-on
+  (with-coppice (compositor :width 800 :height 600 :workspace-count 2)
+    (multiple-value-bind (shown) (fake-window compositor)
+      (coppice:switch-workspace "2" :compositor compositor)
+      (multiple-value-bind (hidden) (fake-window compositor)
+        (coppice:switch-workspace "1" :compositor compositor)
+        (let* ((view (coppice:overview-show compositor))
+               (entry (entry-of-client view hidden)))
+          (press-at compositor (getf entry :rect))
+          (cf:inject-pointer-button compositor :left :released)
+          (ok (null (coppice:compositor-overview compositor))
+              "the click takes the overview away")
+          (ok (string= "2" (coppice:workspace-name
+                            (coppice:current-workspace compositor)))
+              "and shows the group of the picture that was clicked")
+          (ok (eq hidden (first (cf:compositor-focus-stack compositor)))
+              "with the window under the keyboard")
+          (ok (not (scene:node-visible-p (cf:surface-scene-node shown)))
+              "the group it replaced is hidden"))))))
+
+(deftest a-drag-moves-a-window-into-another-groups-frame
+  (with-coppice (compositor :width 800 :height 600 :workspace-count 2)
+    (multiple-value-bind (moving) (fake-window compositor)
+      (let ((source (coppice:current-workspace compositor)))
+        (coppice:switch-workspace "2" :compositor compositor)
+        (let* ((target (coppice:current-workspace compositor))
+               (view (progn (coppice:switch-workspace "1" :compositor compositor)
+                            (coppice:overview-show compositor)))
+               (entry (entry-of-client view moving))
+               (tile (tile-of-group view target))
+               (target-frame (first (getf tile :frames))))
+          (press-at compositor (getf entry :rect))
+          (cf:inject-pointer-motion compositor 100 100)
+          (release-at compositor (getf target-frame :rect))
+          (ok (null (coppice:compositor-overview compositor))
+              "dropping takes the overview away")
+          (ok (eq (getf target-frame :frame)
+                  (coppice:workspace-frame-of target moving))
+              "the window is in the frame it was dropped on")
+          (ok (null (coppice:workspace-frame-of source moving))
+              "and has left the group it came from"))))))
+
+(deftest a-close-box-asks-the-window-to-close
+  (with-coppice (compositor :width 800 :height 600)
+    (multiple-value-bind (surface node toplevel) (fake-window compositor)
+      (declare (ignore surface node))
+      (let* ((view (coppice:overview-show compositor))
+             (tile (first (getf (coppice:overview-view-layout view) :tiles)))
+             (close (getf (first (getf tile :frames)) :close)))
+        (ok close "a frame wide enough carries a close box")
+        (press-at compositor close)
+        (cf:inject-pointer-button compositor :left :released)
+        (ok (recording-toplevel-closed toplevel)
+            "the press asked the window to close")
+        (ok (null (coppice:compositor-overview compositor))
+            "and the pictures that no longer match went with it")))))
+
+(deftest escape-takes-the-overview-away
+  (with-coppice (compositor :width 800 :height 600)
+    (let ((view (coppice:overview-show compositor)))
+      (ok (typep view 'coppice:overview-view) "the command answers the view it made")
+      (ok (eq t (cf:inject-key compositor "Escape" :pressed)))
+      (cf:inject-key compositor "Escape" :released)
+      (ok (null (coppice:compositor-overview compositor)) "Escape hides it")
+      (ok (null (overlay-children compositor)) "and takes its nodes away")
+      (ok (null (coppice:overview-next compositor))
+          "with nothing to walk, the walking commands answer NIL"))))
+
+(deftest a-press-with-the-overview-down-does-not-reach-the-client
+  (with-coppice (compositor :width 800 :height 600 :workspace-count 2)
+    (fake-window compositor)
+    (coppice:switch-workspace "2" :compositor compositor)
+    (multiple-value-bind (hidden) (fake-window compositor)
+      (coppice:switch-workspace "1" :compositor compositor)
+      (let* ((view (coppice:overview-show compositor))
+             (entry (entry-of-client view hidden))
+             (before (first (cf:compositor-focus-stack compositor)))
+             (group (coppice:current-workspace compositor)))
+        (press-at compositor (getf entry :rect))
+        (ok (eq before (first (cf:compositor-focus-stack compositor)))
+            "a press on a picture is not a press on the window: the keyboard does not move")
+        (ok (coppice:compositor-overview compositor)
+            "and the press keeps the overview up")
+        (cf:inject-key compositor "Escape" :pressed)
+        (cf:inject-key compositor "Escape" :released)
+        (ok (null (coppice:compositor-overview compositor)) "Escape hides it")
+        (ok (eq group (coppice:current-workspace compositor))
+            "and cancelling leaves the group it was showing alone")))))
+
+(deftest the-overview-toggle-shows-and-hides-it
+  (with-coppice (compositor :width 800 :height 600)
+    (ok (typep (coppice:overview-toggle compositor) 'coppice:overview-view)
+        "the first call shows it")
+    (ok (null (coppice:overview-toggle compositor)) "the second hides it")
+    (ok (null (coppice:compositor-overview compositor)))))
+
+(deftest a-tile-draws-a-picture-of-the-window-it-holds
+  (with-coppice (compositor :width 800 :height 600)
+    (fake-window compositor :width 200 :height 150)
+    (coppice:overview-show compositor)
+    (let ((pictures (remove-if-not (lambda (node) (typep node 'scene:snapshot-node))
+                                   (overlay-children compositor))))
+      (ok (= 1 (length pictures)) "the window is drawn as a snapshot, not as itself")
+      (ok (plusp (scene:node-width (first pictures)))
+          "and the picture has the size of the frame it sits in"))))
+
+(deftest the-overview-paints-the-screen-under-it
+  ;; The nodes are what the overview builds; this is what reaches a pixel.  The
+  ;; pointer is moved off the corner first, because the arrow is drawn over everything
+  ;; and a 16x16 arrow at the origin would be the thing being read.
+  (with-coppice (compositor :width 320 :height 240 :workspace-count 2)
+    (fake-window compositor :width 100 :height 80)
+    (coppice:overview-show compositor)
+    (cf:inject-pointer-motion compositor 300 220)
+    (cf:render-frame compositor)
+    (ok (= #xFF101010 (cf:frame-pixel compositor 2 220))
+        "the gap between tiles is the overview's own sheet, not the desktop")
+    (ok (= #xFF4A4A4A (cf:frame-pixel compositor 100 100))
+        "and a frame with a window in it is the frame's rectangle")
+    (coppice:overview-hide compositor)
+    (cf:render-frame compositor)
+    (ok (not (= #xFF101010 (cf:frame-pixel compositor 2 220)))
+        "hiding it gives the screen back")))

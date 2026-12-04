@@ -20,6 +20,7 @@ possible without polluting the compositor's namespace."))
                     (#:srv #:wayland.server)
                     (#:reactor #:wayland.reactor)
                     (#:input #:cf.input)
+                    (#:font #:cf.font)
                     (#:nested #:cf.backend.nested)
                     (#:vt #:cf.backend.vt)
                     (#:seat #:cf.session)
@@ -134,6 +135,23 @@ on a VT -- and START/STOP own the lifetime of both.")
    #:end-grab
    #:move-floating
    #:resize-floating
+   #:overview-show
+   #:overview-hide
+   #:overview-toggle
+   #:overview-next
+   #:overview-previous
+   #:overview-next-tile
+   #:overview-previous-tile
+   #:overview-choose
+   #:compositor-overview
+   #:overview-view
+   #:overview-view-layout
+   #:overview-view-index
+   #:overview-view-selected
+   #:overview-layout
+   #:overview-grid
+   #:overview-tile-rects
+   #:overview-fit
    #:workspace
    #:make-workspace
    #:workspace-name

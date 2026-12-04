@@ -527,6 +527,15 @@ When HINT is given, the condition's hint must contain it."
   (ok (parse-text "(bind \"Super+Escape\" (end-grab))")
       "end-grab is a command a configuration may bind"))
 
+(deftest a-binding-may-show-the-overview
+  (ok (parse-text "(bind \"Super+o\" (overview-toggle))")
+      "the overview is a command with no argument and no option")
+  (check-fails "(bind \"Super+o\" (overview-toggle :tile 1))")
+  (let ((condition (check-fails "(bind \"Super+o\" (overview-toggle 1))")))
+    (ok (search "OVERVIEW-TOGGLE" (or (coppice:config-error-detail condition) "")
+                :test #'char-equal)
+        "the wrong arity names the command that was called")))
+
 ;;; ---------------------------------------------------------------------------
 ;;; Commands that take keyword arguments
 ;;; ---------------------------------------------------------------------------

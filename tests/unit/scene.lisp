@@ -1127,6 +1127,26 @@ which is a question about nodes and the numbers the configure left behind.  Retu
       (ok (equal (list (list 0 0 20 20)) (scene:draw-item-damage item))
           "damage that starts outside the surface keeps only the part inside it"))))
 
+(deftest an-invisible-node-does-not-take-the-items-before-it-with-it
+  ;; A hidden window sits in the middle of a group: the clients before it are still
+  ;; drawn, and so are the ones after it.  The accumulator is returned outside the
+  ;; visibility test for exactly this reason -- an invisible node returns NIL from
+  ;; the collector, and a collector that returned that NIL would lose everything
+  ;; collected so far (found by the coppice overview, whose drop ring is invisible
+  ;; until a drag starts, D161).
+  (let* ((scene (scene:make-scene 100 100))
+         (first (scene:scene-add-node scene (scene:make-rect-node 10 10 #xFF101010)
+                                      :x 10 :y 10))
+         (hidden (scene:scene-add-node scene (scene:make-rect-node 10 10 #xFF202020)
+                                       :x 30 :y 10))
+         (last (scene:scene-add-node scene (scene:make-rect-node 10 10 #xFF303030)
+                                     :x 50 :y 10)))
+    (setf (scene:node-visible-p hidden) nil)
+    (let ((drawn (mapcar #'scene:draw-item-node (scene:scene-draw-list scene))))
+      (ok (member first drawn :test #'eq) "the node before the hidden one is drawn")
+      (ok (not (member hidden drawn :test #'eq)) "the hidden node is not")
+      (ok (member last drawn :test #'eq) "and the node after it still is"))))
+
 (deftest the-background-region-leaves-out-what-an-opaque-item-covers
   (let* ((scene (scene:make-scene 100 100))
          (opaque (scene:scene-add-node scene (scene:make-rect-node 40 30 #xFF102030)
