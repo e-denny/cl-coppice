@@ -979,7 +979,7 @@ compositor knows it exists.
 
 Implemented: the model, frame insertion and pruning, the six layouts, region splitting and
 resizing, the fixed and dynamic group lifecycles, the single-display rule, the overview's
-entries and its three commands, and 50 tests.  Not implemented: the config sections that
+entries and its three commands -- 52 tests across the two slices, suite at 741.  Not implemented: the config sections that
 describe a split, a tag set or a lifecycle, a pointer grab that drags a layout boundary, the
 overview's rendering, remembering a region tree in the state file (structure belongs to the
 configuration, D143), and scrolling's consume/expel.
