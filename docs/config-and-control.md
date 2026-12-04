@@ -245,10 +245,11 @@ defines or loads can do more, and that is the point.
 same exported functions the eval channel uses, so a binding, a script and a REPL call are
 the same code path.
 
-**Implemented so far (D139).**  The safe reader refuses every `#` dispatch macro, caps the
-file at 512 KiB and a form at 32 levels, and reports the line a form starts on.  The schema
-covers `layout`, `workspace-layout` and `bind`, with suggestions for unknown sections and
-keys and referential checks against the session's workspace names; binding actions are
+**Implemented so far (D139, D149).**  The safe reader refuses every `#` dispatch macro, caps
+the file at 512 KiB and a form at 32 levels, and reports the line a form starts on.  The
+schema covers `layout`, `workspace-layout`, `region`, `split`, `group` and `bind`, with
+suggestions for unknown sections and keys and referential checks against the session's
+workspace names and the regions and groups the file itself declares; binding actions are
 checked command forms.  `coppice --check-config [PATH]`, `(current-config)` and
 `(config-schema)` exist.  Evaluation (D141), hooks and advice, plugins, reload and the
 remaining sections in §5.2 (`output`, `device`, `rule`, `layer-rule`, `startup`, `env`,
@@ -423,32 +424,70 @@ drop targets.  `(overview-select entry)`, `(overview-move entry region :group g 
 and `(overview-close entry)` are the click, the drag and the close; the drag is
 `ASSIGN-CLIENT`, so the single-display rule is what a drag obeys (D146).
 
-The shape a configuration will describe -- phase 6, not yet a section the checker accepts:
+A configuration describes the tree with three sections: a `region` for a leaf, a `split`
+that joins two operands, and a `group` that names a group of a region and may give it its
+own layout.  A region is placed by the split that names it rather than by a rectangle of its
+own, so the screen's division is the same tree the compositor resizes when the output
+changes size, and a split still has no gap (D143).  The sections may appear in any order;
+the tree is checked once the whole file has been read.
 
 ```lisp
 ;; Two arrangements on one screen: dwindle left with desktops, floating right with tags.
-(region :left  :geometry '(0 0 1920 2160) :grouping :desktops :layout :dwindle
-        :lifecycle :fixed :workspace-count 5)
-(region :right :geometry '(1920 0 1920 2160) :grouping :tags :layout :floating
-        :lifecycle :dynamic :minimum 1
-        :groups ("code" "web" "chat" "media"))
+(region :left  :grouping :desktops :lifecycle :fixed
+        :workspace-count 5 :layout :dwindle)
+(region :right :grouping :tags :lifecycle :dynamic :minimum 1
+        :groups ("code" "web" "chat" "media") :layout :floating)
+(split :row 0.5 left right)
 
-(workspace-layout "1" :master :master-count 2)   ; a group's own layout wins
-(layout :default :scrolling :column-width 1200)  ; the default layout for new regions
-(bind "Super+o" (rotate-frame :direction :next))
-(bind "Super+s" (split-region :direction :row :ratio 1/2))
+;; Three regions: a strip on the left and the first tree nested in the rest.
+(region :console :groups ("term") :layout (:stacking :step 32))
+(region :code :groups ("src") :layout :dwindle)
+(split :row 0.25 :console (split :column 0.6 :left :right))
+
+(group left web :layout (master-stack :master-count 2))   ; a group's own layout wins
+(group left code :layout :scrolling :column-width 1200)
+(workspace-layout "chat" :master :master-count 2)         ; by group name, on every side
+(layout :default :scrolling)                              ; a region with no :layout
+(bind "Super+o" (rotate-frame))
 ```
 
-What exists today (D142-D148): the model and the commands.  `(screens)`, `(workspaces)`,
-`(overview)`, `(overview-frames)`, `(split-region ...)`, `(workspace-split-frame ...)`,
-`(workspace-focus-frame ...)`, `(workspace-add-window group client :frame frame)`,
-`(rotate-frame)`, `(assign-client ...)`, `(move-client ...)`, the group lifecycle
-(`(region-add-group ...)`, `(region-remove-group ...)`, `(region-prune-groups ...)`,
-`(region-ensure-empty-ahead ...)`, `(switch-workspace :next)`), and every layout type in the
-registry as a `(layout ...)` type.  What does not: the `region` and `group` sections
-themselves (the checker refuses them, as it refuses every section it cannot apply), a pointer
-grab that drags a layout boundary, the overview's rendering, and a state file that remembers a
-region tree -- structure belongs to the configuration, so a restart gives back one region.
+- A name may be a keyword, a symbol or a string and is matched case-insensitively, so
+  `:left`, `left` and `"left"` are the same region.
+- `:groups` names the groups and decides how many there are; `:workspace-count N` is the
+  numbering shorthand; a region with neither has one group, called "1".  A `(group ...)`
+  section adds the group it names when the region does not have it, so groups may be
+  declared one at a time instead of listed once.
+- A region's layout is `:layout` -- a type, or a form `(:dwindle :gaps 8)` -- merged with
+  the layout keys written on the section; where both name a key, the one on the section
+  wins.  Layout options without a `:layout` are refused rather than guessed at.
+- The most specific layout wins: a `(group ...)` for that group, then a
+  `(workspace-layout ...)` for its name, then the region's `:layout`, then
+  `(layout :default ...)`, then the built-in one.
+- The tree is checked as a whole: every declared region must be placed exactly once, a
+  split may only name a region the file declares, and the split sections must join into one
+  tree.  A split's operands are region names or nested splits, which is how three regions
+  become one tree.
+- Every output is divided the way the file says, with its own region objects sized to that
+  output.  Naming a different tree per output is not implemented.
+- A `:dynamic` region prunes as D147 says, and a group declared by `:groups` or `(group ...)`
+  is a seed like any other: it can be removed once it is empty, unselected and above the
+  minimum.  A region that must keep an empty group needs a larger `:minimum`, or `:fixed`.
+- Applying a tree to a session that already has clients moves each client to the group of
+  the same name in the region of the same name, and closes nothing.  Applying a
+  configuration with no region tree leaves the current one alone, because structure is
+  configuration and the session no longer holds the description it started with.
+
+What exists today (D142-D149): the model, the commands and the configuration.  `(screens)`,
+`(workspaces)`, `(overview)`, `(overview-frames)`, `(split-region ...)`,
+`(workspace-split-frame ...)`, `(workspace-focus-frame ...)`,
+`(workspace-add-window group client :frame frame)`, `(rotate-frame)`, `(assign-client ...)`,
+`(move-client ...)`, the group lifecycle (`(region-add-group ...)`,
+`(region-remove-group ...)`, `(region-prune-groups ...)`, `(region-ensure-empty-ahead ...)`,
+`(switch-workspace :next)`), every layout type in the registry as a `(layout ...)` type, and
+the `region`, `split` and `group` sections that build the tree.  What does not: a pointer grab
+that drags a layout boundary, the overview's rendering, a state file that remembers a region
+tree -- structure belongs to the configuration, so a restart rebuilds it from the file -- and
+a session with two outputs walked on a real card.
 
 ### 5.7 Layouts: the six built in, and writing your own (D148)
 

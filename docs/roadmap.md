@@ -556,9 +556,13 @@ Layouts
       `layout-display` as the three questions (D148)
 - [ ] scrolling consume/expel: merge a frame into the column before it, and split one out
 - [ ] move/resize/swap/focus bindings; mouse resize and a dragged layout boundary
-- [ ] per-group layout on top of the region's; group names and switching; per-output regions
+- [x] per-group layout on top of the region's: a group carries its own rule, and a
+      `(workspace-layout ...)` by group name reaches both sides of a split; group names and
+      switching (D148, D149)
+- [ ] per-output regions: a tree named separately for each output
 - [ ] hotplug restore of group→output mapping, and a region tree in the state file
-- [ ] config sections for a split screen and for a tag set (`region`, `group`)
+- [x] config sections for a split screen and for a tag set: `(region ...)`, `(split ...)` and
+      `(group ...)`, checked together as one tree (D149)
 
 Window management
 - [x] two grouping models, chosen per region: `:desktops` (a client is in one group) and

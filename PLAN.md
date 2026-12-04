@@ -930,7 +930,8 @@ gone; the control surface is exported functions plus a small eval channel.
   (D146).
 - **Rules:** app-id/title matching → workspace, layout, floating, size, output; layer-shell
   rules for bars/notifications.
-- **Config:** `~/.config/coppice/init.lisp` (D11), schema-validated sections, atomic reload
+- **Config:** `~/.config/coppice/init.lisp` (D11), schema-validated sections (`layout`,
+  `workspace-layout`, `region`, `split`, `group`, `bind` today; D149), atomic reload
   with rollback, line-numbered diagnostics, `--check-config`, keybind table, per-device
   input settings, output settings. Design in [`docs/config-and-control.md`](docs/config-and-control.md).
   The configuration *is* Lisp, the way `init.el` is: evaluated at startup in `coppice-user`,
@@ -979,10 +980,13 @@ compositor knows it exists.
 
 Implemented: the model, frame insertion and pruning, the six layouts, region splitting and
 resizing, the fixed and dynamic group lifecycles, the single-display rule, the overview's
-entries and its three commands -- 52 tests across the two slices, suite at 741.  Not implemented: the config sections that
-describe a split, a tag set or a lifecycle, a pointer grab that drags a layout boundary, the
-overview's rendering, remembering a region tree in the state file (structure belongs to the
-configuration, D143), and scrolling's consume/expel.
+entries and its three commands, and the three configuration sections that describe the tree
+-- `(region ...)`, `(split ...)` and `(group ...)`, checked together as one tree (D149) --
+79 tests across the three slices, suite at 768.  Not implemented: a tree named separately
+for each output (there is no `(output ...)` section yet), a pointer grab that drags a layout
+or split boundary, the overview's rendering, remembering a region tree in the state file
+(structure belongs to the configuration, D143), a binding argument that names a region, and
+scrolling's consume/expel.
 
 **Exit gate — the daily-driver checklist** (a week of real use)
 

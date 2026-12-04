@@ -156,9 +156,12 @@ What exists:
   `$XDG_STATE_HOME/coppice/state.sexp` atomically and restored at startup. The
   configuration file (`$XDG_CONFIG_HOME/coppice/init.lisp`) is read with every `#` reader
   macro disabled and checked against a schema before anything is applied: `layout`,
-  `workspace-layout` and `bind` sections are supported today, with errors that name the
-  file, line, expected type and a suggested spelling; `--check-config` validates without
-  starting, and `(current-config)` and `(config-schema)` inspect the running image.  D141
+  `workspace-layout`, `region`, `split`, `group` and `bind` sections are supported today --
+  a region describes a leaf, a split joins two of them into the screen's tree and a group
+  gives one group its own layout, with the tree checked as a whole (D149) -- and errors that
+  name the file, line, expected type and a suggested spelling; `--check-config` validates
+  without starting, and `(current-config)` and `(config-schema)` inspect the running image.
+  D141
   carries the design to an Emacs-like configuration: `init.lisp` evaluated in `coppice-user`,
   with functions, redefinition, hooks, advice, plugins and an extension API.  The exported
   query and command functions are the control surface, reachable from a REPL attached to the
