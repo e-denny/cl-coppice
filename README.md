@@ -163,8 +163,9 @@ What exists:
   `workspace-layout`, `region`, `split`, `group` and `bind` sections are supported today --
   a region describes a leaf, a split joins two of them into the screen's tree and a group
   gives one group its own layout, with the tree checked as a whole (D149), and a binding's
-  action may pass keyword arguments, so focus, rotate, split and the drag's cancel are keys
-  (D153) -- and errors that name the file, line, expected type and a suggested spelling;
+  action may pass keyword arguments, name a region or a group and step a divider's value, so
+  focus, rotate, split, a group on a named side and the two dividers are keys (D153, D154) --
+  and errors that name the file, line, expected type and a suggested spelling;
   `--check-config` validates
   without starting, and `(current-config)` and `(config-schema)` inspect the running image.
   D141

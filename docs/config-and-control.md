@@ -497,11 +497,16 @@ is configuration, so a restart rebuilds the division from the file (D150-D152).
 
 A binding names a command and its arguments, positionally and by keyword:
 `(rotate-frame :direction :next)`, `(split-region :direction :row :ratio 1/2)`,
-`(focus-window :direction :previous)`, `(switch-workspace "3")`, `(quit)`.  The commands
-a binding may call are `quit`, `switch-workspace`, `focus-next-window`,
-`focus-previous-window`, `focus-window`, `rotate-frame`, `split-region` and `end-grab`;
-each declares the arguments and the keys it takes, and everything else in the image is
-still reachable from the REPL, which is the same call without the binding in front of it.
+`(focus-window :direction :previous)`, `(switch-workspace "3")`, `(quit)`.  A region, a
+group and a step are how a key says where and how much: `(switch-workspace "code" :region
+:left)` shows a group on the side of a split a binding names, and
+`(adjust-master-ratio -0.05)` or `(resize-column 40)` move a divider's value by a step,
+clamped to the range the layout accepts.  The commands a binding may call are `quit`,
+`switch-workspace`, `focus-next-window`, `focus-previous-window`, `focus-window`,
+`rotate-frame`, `split-region`, `resize-column`, `adjust-master-ratio` and `end-grab`;
+each declares the arguments and the keys it takes, and a region name is checked against
+the regions the file declares.  Everything else in the image is still reachable from the
+REPL, which is the same call without the binding in front of it.
 
 What exists today (D142-D150): the model, the commands and the configuration.  `(screens)`,
 `(workspaces)`, `(overview)`, `(overview-frames)`, `(split-region ...)`,
@@ -510,13 +515,14 @@ What exists today (D142-D150): the model, the commands and the configuration.  `
 `(move-client ...)`, `(end-grab)`, the group lifecycle (`(region-add-group ...)`,
 `(region-remove-group ...)`, `(region-prune-groups ...)`, `(region-ensure-empty-ahead ...)`,
 `(switch-workspace :next)`), every layout type in the registry as a `(layout ...)` type, the
-`region`, `split` and `group` sections that build the tree, and the pointer drag of a
-region split's line and of a group's lines under dwindle, master/stack and scrolling.  What
-does not: a keyboard command for a master ratio or a column width (the command schema has no
-numeric argument type yet), a dragged `master-count` (a count is discrete, not a line), a
-resize cursor over a boundary, the overview's rendering, a state file that remembers a
-region tree -- structure belongs to the configuration, so a restart rebuilds it from the
-file -- and a session with two outputs walked on a real card.
+`region`, `split` and `group` sections that build the tree, the pointer drag of a region
+split's line and of a group's lines under dwindle, master/stack and scrolling, and the
+bindings that name a region, a group or a step (D150-D154).  What does not: a way to name a
+client or an overview entry, so the drag and the overview's commands stay REPL calls, a
+dragged `master-count` (a count is discrete, not a line), a resize cursor over a boundary,
+the overview's rendering, a state file that remembers a region tree -- structure belongs to
+the configuration, so a restart rebuilds it from the file -- and a session with two outputs
+walked on a real card.
 
 ### 5.7 Layouts: the six built in, and writing your own (D148)
 

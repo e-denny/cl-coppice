@@ -564,8 +564,9 @@ Layouts
 - [x] the master ratio and count, and the scrolling column width, are the group's own
       settings first and the layout's second, so a drag in one group leaves the others
       alone (D148, D152)
-- [ ] a keyboard command for a master ratio or a column width (needs a numeric delta
-      argument type), and a resize cursor over a boundary
+- [x] a keyboard command for a master ratio and a column width: a delta argument type,
+      `adjust-master-ratio` and `resize-column`, both writing the group's own setting (D154)
+- [ ] a resize cursor over a boundary
 - [ ] move/resize/swap/focus bindings
 - [x] per-group layout on top of the region's: a group carries its own rule, and a
       `(workspace-layout ...)` by group name reaches both sides of a split; group names and
@@ -576,6 +577,8 @@ Layouts
       `(group ...)`, checked together as one tree (D149)
 - [x] binding actions take keyword arguments, so `rotate-frame`, `focus-window`,
       `split-region` and the drag's `end-grab` are reachable from a key (D153)
+- [x] a binding may name a region and a group, so a group can be switched on a named side
+      of a split, and a delta argument moves a master ratio or a column width (D154)
 
 Window management
 - [x] two grouping models, chosen per region: `:desktops` (a client is in one group) and
