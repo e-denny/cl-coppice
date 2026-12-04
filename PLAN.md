@@ -929,7 +929,9 @@ gone; the control surface is exported functions plus a small eval channel.
   selectable, draggable between layouts, closable -- a view of the model with no second index
   (D146).
 - **Rules:** app-id/title matching → workspace, layout, floating, size, output; layer-shell
-  rules for bars/notifications.
+  rules for bars/notifications.  *Landed (D157):* app-id and title matching → region, group,
+  layout and a floating window, first match wins; size, output and `:reapply` are not in the
+  schema yet.
 - **Config:** `~/.config/coppice/init.lisp` (D11), schema-validated sections (`layout`,
   `workspace-layout`, `region`, `split`, `group`, `bind` today; D149), atomic reload
   with rollback, line-numbered diagnostics, `--check-config`, keybind table, per-device
@@ -955,7 +957,7 @@ gone; the control surface is exported functions plus a small eval channel.
 - **Session:** lock screen path, idle handling, child process supervision, logind
   integration (sleep/lid), output hotplug with re-layout.
 
-### The window model (D142-D146)
+### The window model (D142-D157)
 
 The placement policy is four nested objects, and each one owns one decision: an **output**
 is divided into **regions** (D143), a region shows one of its **groups** (D142), a group
@@ -986,12 +988,15 @@ Super-drag that moves a region boundary (D150), the fourth layout question that 
 group's lines are (D151), and the per-group master ratio and column width it needed before
 master/stack and scrolling could answer with their dividers (D152), and the binding dialect's
 keyword arguments (D153), and the region, group and delta argument types that put the split
-screen and the two dividers on keys too (D154), and scrolling's consume and expel (D155): 113
-tests across the nine slices, suite at 802.  Not implemented: a tree named separately for each
-output (there is no `(output ...)` section yet), an argument type that names a client or an
-overview entry, a dragged `master-count`, a resize cursor over a boundary, the overview's
-rendering, and remembering a region tree in the state file (structure belongs to the
-configuration, D143).
+screen and the two dividers on keys too (D154), and scrolling's consume and expel (D155), and
+the floating frame that sits outside a group's tiled tree (D156), and the window rules that
+fill it -- app-id or title to region, group, layout and float, first match wins (D157): 113
+tests across the nine slices, 26 more in these two, suite at 828.  Not implemented: a tree
+named separately for each output (there is no `(output ...)` section yet), an argument type
+that names a client or an overview entry, a dragged `master-count`, a resize cursor over a
+boundary, moving or resizing a floating window, a rule that names an output, a size or a layer
+surface, `:reapply`, the overview's rendering, and remembering a region tree in the state file
+(structure belongs to the configuration, D143).
 
 **Exit gate — the daily-driver checklist** (a week of real use)
 

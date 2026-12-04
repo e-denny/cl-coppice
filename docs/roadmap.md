@@ -556,6 +556,9 @@ Layouts
       `layout-display` as the three questions (D148)
 - [x] scrolling consume/expel: merge a frame into the column before it, and split one out,
       as `consume-frame` and `expel-frame` a binding can call (D155)
+- [x] a floating frame sits outside the group's tiled tree: it keeps its own cascaded
+      rectangle, no policy divides the space for it, and it comes back out with the
+      window it was made for (D156)
 - [x] a dragged region boundary: Super and the left button on a split's line resizes the
       two sides as the pointer moves; the ratio is a proportion, so an output resize keeps
       it, and it is not saved because a region tree is configuration (D150)
@@ -594,7 +597,10 @@ Window management
 - [x] the overview: every client of every group of every region, with the layout's own
       rectangles, selectable, draggable between layouts, closable -- as data and commands;
       its rendering is phase 7 (D146)
-- [ ] window rules (app-id/title → workspace/layout/float/size/output)
+- [x] window rules (app-id/title → region/group/layout/float): checked with the schema's
+      suggestions, applied when a window maps, first match wins, and a rule's layout goes to
+      the destination group (D157)
+- [ ] window rules that name an output or a size, and `:reapply` for windows already on screen
 - [ ] layer rules (bar/notification placement, exclusive zones)
 - [ ] focus policy: follow-mouse vs click-to-focus, raise-on-focus, urgent hints
 - [ ] fullscreen/maximize, close, kill, scratchpad (cheap; add if time allows)

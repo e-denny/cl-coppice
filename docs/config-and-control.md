@@ -219,6 +219,7 @@ Reading and evaluation are separate steps, and that is what keeps the checker ho
 (device "pointer"  "*" :accel 0.3 :natural-scroll t)
 
 (rule :app-id "firefox" :workspace "2" :layout :master)
+(rule :title "Picture-in-Picture" :workspace "media" :float t)
 (layer-rule :namespace "waybar" :output "*" :exclusive-zone 34)
 
 (startup "waybar")
@@ -247,14 +248,14 @@ defines or loads can do more, and that is the point.
 same exported functions the eval channel uses, so a binding, a script and a REPL call are
 the same code path.
 
-**Implemented so far (D139, D149).**  The safe reader refuses every `#` dispatch macro, caps
+**Implemented so far (D139, D149, D157).**  The safe reader refuses every `#` dispatch macro, caps
 the file at 512 KiB and a form at 32 levels, and reports the line a form starts on.  The
-schema covers `layout`, `workspace-layout`, `region`, `split`, `group` and `bind`, with
-suggestions for unknown sections and keys and referential checks against the session's
+schema covers `layout`, `workspace-layout`, `region`, `split`, `group`, `rule` and `bind`,
+with suggestions for unknown sections and keys and referential checks against the session's
 workspace names and the regions and groups the file itself declares; binding actions are
 checked command forms.  `coppice --check-config [PATH]`, `(current-config)` and
 `(config-schema)` exist.  Evaluation (D141), hooks and advice, plugins, reload and the
-remaining sections in §5.2 (`output`, `device`, `rule`, `layer-rule`, `startup`, `env`,
+remaining sections in §5.2 (`output`, `device`, `layer-rule`, `startup`, `env`,
 `control`) are not implemented; the schema refuses the sections it cannot apply, and §5.1
 says what the evaluated config will do.
 
@@ -369,7 +370,7 @@ that is a checker and a recoverable startup, not a different language.
 **Not built.**  No sandbox, no early-init file, no package manager, no code rollback, and no
 evaluation during `--check-config`.
 
-### 5.6 The window model: regions, groups, frames (D142-D146)
+### 5.6 The window model: regions, groups, frames (D142-D157)
 
 Four objects decide where a window goes, and each one owns one question.  They are worth
 knowing before writing a configuration, because every binding eventually names one of them.
@@ -479,6 +480,37 @@ the tree is checked once the whole file has been read.
   configuration with no region tree leaves the current one alone, because structure is
   configuration and the session no longer holds the description it started with.
 
+**A window rule names a window and where it goes.**  A `(rule ...)` section matches a new
+window on what its client says about itself -- `:app-id`, the application id, and `:title`,
+what the window calls itself -- and says where it belongs:
+
+```lisp
+(rule :app-id "firefox" :workspace "2" :layout :master)
+(rule :title "Picture-in-Picture" :workspace "media" :float t)
+(rule :app-id "org.gnome.Nautilus" :region :right :workspace "files")
+```
+
+`:region` sends the window to a named side of a split even when another region has the
+keyboard, which is the point of writing a rule; the first rule in file order that matches
+decides and a later one never overrides it, so a specific rule belongs above a general one.
+`:workspace` names a group of the destination region and falls back to the group the region is
+showing; `:layout` is given to that group, which is per-group state, so the next window the rule
+sends there is arranged the same way; `:float t` puts the window in a floating frame of the
+group instead of a tile.  Both matchers compare the whole string case-insensitively -- there are
+no patterns yet -- and a rule must give at least one of them, because a rule that names no
+window would take every launch.  A name the running tree does not have is ignored rather than
+refusing the launch, so a rule that outlives a configuration change still places the window.  A
+rule is about a **new** window: applying a configuration does not move what is already on
+screen, and `:reapply` does not exist yet (D157).
+
+**A floating frame is outside the tiled tree.**  A group's frames are the tree a layout
+divides plus any floating frames, which the layout never sees: a floating frame keeps its own
+rectangle, cascaded from the region's corner, and sits over the tiles.  The window keeps the
+keyboard, but the slot the next tiled launch fills stays where the user was working, so a
+monocle keeps showing its tile with the dialog above it.  Closing the floating window takes its
+frame with it, because the frame was made for that client and has no slot to keep.  Nothing
+moves or resizes a floating window yet: there is no drag and no binding for it (D156).
+
 **Dragging a boundary.**  Super and the left button within five pixels of a line starts a
 drag: motion writes the line's ratio and the screen follows, and the release leaves the
 line where it is.  Two kinds of line are draggable, and they are the two the model can
@@ -508,21 +540,24 @@ clamped to the range the layout accepts.  The commands a binding may call are `q
 region name is checked against the regions the file declares.  Everything else in the image is still reachable from the
 REPL, which is the same call without the binding in front of it.
 
-What exists today (D142-D150): the model, the commands and the configuration.  `(screens)`,
+What exists today (D142-D157): the model, the commands and the configuration.  `(screens)`,
 `(workspaces)`, `(overview)`, `(overview-frames)`, `(split-region ...)`,
 `(workspace-split-frame ...)`, `(workspace-focus-frame ...)`,
-`(workspace-add-window group client :frame frame)`, `(rotate-frame)`, `(assign-client ...)`,
-`(move-client ...)`, `(end-grab)`, the group lifecycle (`(region-add-group ...)`,
-`(region-remove-group ...)`, `(region-prune-groups ...)`, `(region-ensure-empty-ahead ...)`,
-`(switch-workspace :next)`), every layout type in the registry as a `(layout ...)` type, the
-`region`, `split` and `group` sections that build the tree, the pointer drag of a region
-split's line and of a group's lines under dwindle, master/stack and scrolling, and the
-bindings that name a region, a group or a step (D150-D154).  What does not: a way to name a
-client or an overview entry, so the drag and the overview's commands stay REPL calls, a
-dragged `master-count` (a count is discrete, not a line), a resize cursor over a boundary,
-the overview's rendering, a state file that remembers a region tree -- structure belongs to
-the configuration, so a restart rebuilds it from the file -- and a session with two outputs
-walked on a real card.
+`(workspace-add-window group client :frame frame :float t)`, `(workspace-tiled-frames ...)`,
+`(workspace-floating-frames ...)`, `(rotate-frame)`, `(assign-client ...)`,
+`(move-client ...)`, `(matching-rule ...)`, `(end-grab)`, the group lifecycle
+(`(region-add-group ...)`, `(region-remove-group ...)`, `(region-prune-groups ...)`,
+`(region-ensure-empty-ahead ...)`, `(switch-workspace :next)`), every layout type in the
+registry as a `(layout ...)` type, the `region`, `split`, `group` and `rule` sections that
+build and populate the tree, the pointer drag of a region split's line and of a group's lines
+under dwindle, master/stack and scrolling, the bindings that name a region, a group or a step
+(D150-D154), and the floating frame and the rules that fill it (D156, D157).  What does not: a
+way to move or resize a floating window, a way to name a client or an overview entry, so the
+drag and the overview's commands stay REPL calls, a dragged `master-count` (a count is
+discrete, not a line), a resize cursor over a boundary, the overview's rendering, `:reapply`,
+a rule that names an output, a size or a layer surface, a state file that remembers a region
+tree -- structure belongs to the configuration, so a restart rebuilds it from the file -- and a
+session with two outputs walked on a real card.
 
 ### 5.7 Layouts: the six built in, and writing your own (D148)
 

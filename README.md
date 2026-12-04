@@ -145,7 +145,10 @@ What exists:
   columns), monocle and stacking (sway/ion3), one file each under `coppice/src/layouts/` and
   each registered by name, so `(define-layout :mine ...)` in a config makes `:mine` a layout
   the schema accepts, and scrolling's columns can be consumed into the one before and
-  expelled back out (`consume-frame`, `expel-frame`, D155); a client is displayed once across every output, enforced where
+  expelled back out (`consume-frame`, `expel-frame`, D155); a floating frame sits outside a
+  group's tiled tree, so one window can float over the arrangement that still tiles the rest
+  (D156); and a `(rule ...)` sends a new window to the region, group or floating frame its
+  application id or title asks for (D157); a client is displayed once across every output, enforced where
   membership changes; `(overview)` reports every client of every group of every region
   with the layout's own rectangle, selectable, draggable between layouts and closable; and
   Super with the left button drags the line between two regions, which every layout on both
@@ -155,15 +158,20 @@ What exists:
   rather than the region's layout object (D151, D152). A session is
   headless, nested inside another compositor, or on a VT: `coppice:main` nests by default
   when WAYLAND_DISPLAY names a live compositor, and `--headless`/`--nested`/`--drm` choose
-  explicitly. A new window joins the focused region's selected group and is tiled,
-  Alt+j and Alt+k walk the windows, Alt along with 1-9 switches group, a closed
+  explicitly. A new window joins the focused region's selected group and is tiled
+  unless a `(rule ...)` sends it elsewhere -- a rule matches the client's application id or
+  title and names a region, a group, a layout or a floating frame, and the first match wins
+  (D157) -- Alt+j and Alt+k walk the windows, Alt along with 1-9 switches group, a closed
   window's frame is given back, and the current group per output is written to
   `$XDG_STATE_HOME/coppice/state.sexp` atomically and restored at startup. The
   configuration file (`$XDG_CONFIG_HOME/coppice/init.lisp`) is read with every `#` reader
   macro disabled and checked against a schema before anything is applied: `layout`,
-  `workspace-layout`, `region`, `split`, `group` and `bind` sections are supported today --
+  `workspace-layout`, `region`, `split`, `group`, `rule` and `bind` sections are supported
+  today --
   a region describes a leaf, a split joins two of them into the screen's tree and a group
-  gives one group its own layout, with the tree checked as a whole (D149), and a binding's
+  gives one group its own layout, with the tree checked as a whole (D149), a rule names a
+  window by its application id or title and says which region, group or floating frame it
+  belongs in (D157), and a binding's
   action may pass keyword arguments, name a region or a group and step a divider's value, so
   focus, rotate, split, a group on a named side and the two dividers are keys (D153, D154) --
   and errors that name the file, line, expected type and a suggested spelling;
@@ -173,8 +181,8 @@ What exists:
   carries the design to an Emacs-like configuration: `init.lisp` evaluated in `coppice-user`,
   with functions, redefinition, hooks, advice, plugins and an extension API.  The exported
   query and command functions are the control surface, reachable from a REPL attached to the
-  running image. Reload, rules, hotplug and the eval channel are the next slices
-  (D137-D141).
+  running image. Reload, hotplug and the eval channel are the next slices
+  (D137-D141, D157).
 
 ## What this is
 
