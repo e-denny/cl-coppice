@@ -162,8 +162,10 @@ What exists:
   macro disabled and checked against a schema before anything is applied: `layout`,
   `workspace-layout`, `region`, `split`, `group` and `bind` sections are supported today --
   a region describes a leaf, a split joins two of them into the screen's tree and a group
-  gives one group its own layout, with the tree checked as a whole (D149) -- and errors that
-  name the file, line, expected type and a suggested spelling; `--check-config` validates
+  gives one group its own layout, with the tree checked as a whole (D149), and a binding's
+  action may pass keyword arguments, so focus, rotate, split and the drag's cancel are keys
+  (D153) -- and errors that name the file, line, expected type and a suggested spelling;
+  `--check-config` validates
   without starting, and `(current-config)` and `(config-schema)` inspect the running image.
   D141
   carries the design to an Emacs-like configuration: `init.lisp` evaluated in `coppice-user`,

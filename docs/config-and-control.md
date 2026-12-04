@@ -210,7 +210,8 @@ Reading and evaluation are separate steps, and that is what keeps the checker ho
 (workspace-layout "3" :scrolling)
 
 (bind "Super+Return"  :spawn "kitty")
-(bind "Super+j"       (focus :direction :down))
+(bind "Super+j"       (focus-window :direction :next))
+(bind "Super+s"       (split-region :direction :row :ratio 1/2))
 (bind "Super+Shift+1" (move-to-workspace "1"))
 (bind "XF86AudioRaiseVolume" :spawn "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%+")
 
@@ -237,6 +238,7 @@ mix them with its own definitions; the moment it does more, it is Lisp:
 (layout :default :master :master-count (if (wide-screen-p) 2 1))
 (bind "Super+Return" (spawn "kitty"))
 (bind "Super+1" (switch-workspace (workspace-name 0)))
+(bind "Super+r" (rotate-frame :direction :next))
 ```
 
 A file made only of sections asks for state and sets nothing in motion; one that computes,
@@ -492,6 +494,14 @@ is configuration, so a restart rebuilds the division from the file (D150-D152).
 ```lisp
 (bind "Super+Escape" (end-grab))   ; the drag's own way out; not bound by default
 ```
+
+A binding names a command and its arguments, positionally and by keyword:
+`(rotate-frame :direction :next)`, `(split-region :direction :row :ratio 1/2)`,
+`(focus-window :direction :previous)`, `(switch-workspace "3")`, `(quit)`.  The commands
+a binding may call are `quit`, `switch-workspace`, `focus-next-window`,
+`focus-previous-window`, `focus-window`, `rotate-frame`, `split-region` and `end-grab`;
+each declares the arguments and the keys it takes, and everything else in the image is
+still reachable from the REPL, which is the same call without the binding in front of it.
 
 What exists today (D142-D150): the model, the commands and the configuration.  `(screens)`,
 `(workspaces)`, `(overview)`, `(overview-frames)`, `(split-region ...)`,
