@@ -145,8 +145,10 @@ What exists:
   columns), monocle and stacking (sway/ion3), one file each under `coppice/src/layouts/` and
   each registered by name, so `(define-layout :mine ...)` in a config makes `:mine` a layout
   the schema accepts; a client is displayed once across every output, enforced where
-  membership changes; and `(overview)` reports every client of every group of every region
-  with the layout's own rectangle, selectable, draggable between layouts and closable. A
+  membership changes; `(overview)` reports every client of every group of every region
+  with the layout's own rectangle, selectable, draggable between layouts and closable; and
+  Super with the left button drags the line between two regions, which every layout on both
+  sides follows because a split divides the area a layout is handed (D150). A
   session is
   headless, nested inside another compositor, or on a VT: `coppice:main` nests by default
   when WAYLAND_DISPLAY names a live compositor, and `--headless`/`--nested`/`--drm` choose

@@ -477,17 +477,30 @@ the tree is checked once the whole file has been read.
   configuration with no region tree leaves the current one alone, because structure is
   configuration and the session no longer holds the description it started with.
 
-What exists today (D142-D149): the model, the commands and the configuration.  `(screens)`,
+**Dragging a boundary.**  Super and the left button within five pixels of a region split's
+line starts a drag: motion writes the split's ratio and the two regions resize as the
+pointer moves, and the release leaves the line where it is.  The modifier is required
+because a split has no gap -- the boundary is the edge of a client's rectangle -- so a bare
+press there belongs to the client.  The ratio is not saved: a region tree is
+configuration, so a restart rebuilds the division from the file (D150).
+
+```lisp
+(bind "Super+Escape" (end-grab))   ; the drag's own way out; not bound by default
+```
+
+What exists today (D142-D150): the model, the commands and the configuration.  `(screens)`,
 `(workspaces)`, `(overview)`, `(overview-frames)`, `(split-region ...)`,
 `(workspace-split-frame ...)`, `(workspace-focus-frame ...)`,
 `(workspace-add-window group client :frame frame)`, `(rotate-frame)`, `(assign-client ...)`,
-`(move-client ...)`, the group lifecycle (`(region-add-group ...)`,
+`(move-client ...)`, `(end-grab)`, the group lifecycle (`(region-add-group ...)`,
 `(region-remove-group ...)`, `(region-prune-groups ...)`, `(region-ensure-empty-ahead ...)`,
-`(switch-workspace :next)`), every layout type in the registry as a `(layout ...)` type, and
-the `region`, `split` and `group` sections that build the tree.  What does not: a pointer grab
-that drags a layout boundary, the overview's rendering, a state file that remembers a region
-tree -- structure belongs to the configuration, so a restart rebuilds it from the file -- and
-a session with two outputs walked on a real card.
+`(switch-workspace :next)`), every layout type in the registry as a `(layout ...)` type, the
+`region`, `split` and `group` sections that build the tree, and the pointer drag of a
+region boundary.  What does not: a drag on a frame split (a frame split only means something
+to the policies that divide by it, so it needs a protocol question first), a resize cursor
+over a boundary, the overview's rendering, a state file that remembers a region tree --
+structure belongs to the configuration, so a restart rebuilds it from the file -- and a
+session with two outputs walked on a real card.
 
 ### 5.7 Layouts: the six built in, and writing your own (D148)
 

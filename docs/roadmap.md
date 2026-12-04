@@ -555,7 +555,11 @@ Layouts
       configuration's `:type`, with `layout-frame-rects`, `layout-insertion` and
       `layout-display` as the three questions (D148)
 - [ ] scrolling consume/expel: merge a frame into the column before it, and split one out
-- [ ] move/resize/swap/focus bindings; mouse resize and a dragged layout boundary
+- [x] a dragged region boundary: Super and the left button on a split's line resizes the
+      two sides as the pointer moves; the ratio is a proportion, so an output resize keeps
+      it, and it is not saved because a region tree is configuration (D150)
+- [ ] move/resize/swap/focus bindings; mouse resize of a frame split (needs the protocol
+      question "where may this layout be dragged?"), and a resize cursor over a boundary
 - [x] per-group layout on top of the region's: a group carries its own rule, and a
       `(workspace-layout ...)` by group name reaches both sides of a split; group names and
       switching (D148, D149)

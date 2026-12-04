@@ -980,13 +980,15 @@ compositor knows it exists.
 
 Implemented: the model, frame insertion and pruning, the six layouts, region splitting and
 resizing, the fixed and dynamic group lifecycles, the single-display rule, the overview's
-entries and its three commands, and the three configuration sections that describe the tree
--- `(region ...)`, `(split ...)` and `(group ...)`, checked together as one tree (D149) --
-79 tests across the three slices, suite at 768.  Not implemented: a tree named separately
-for each output (there is no `(output ...)` section yet), a pointer grab that drags a layout
-or split boundary, the overview's rendering, remembering a region tree in the state file
-(structure belongs to the configuration, D143), a binding argument that names a region, and
-scrolling's consume/expel.
+entries and its three commands, the three configuration sections that describe the tree --
+`(region ...)`, `(split ...)` and `(group ...)`, checked together as one tree (D149) -- and
+the Super-drag that moves a region boundary (D150): 86 tests across the four slices, suite at
+775.  Not implemented: a tree named separately for each output (there is no `(output ...)`
+section yet), a drag on a frame split (it needs a fourth protocol question: a frame split
+means something only to the policies that divide by it), a resize cursor over a boundary,
+the overview's rendering, remembering a region tree in the state file (structure belongs to
+the configuration, D143), a binding argument that names a region, and scrolling's
+consume/expel.
 
 **Exit gate — the daily-driver checklist** (a week of real use)
 
