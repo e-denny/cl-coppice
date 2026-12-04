@@ -8869,3 +8869,220 @@ the session alive, which is the failure mode an editor has.
 
 **Not built.**  No sandbox, no `early-init.lisp`, no package manager, no code rollback, and
 no evaluation during `--check-config`.
+
+---
+
+## D142 -- Two grouping models, one membership relation: a desktop is a tag set with an exclusivity rule
+
+**Date:** 2026-12-03
+**Status:** implemented in the model, tested (**718 tests, 0 failed**, 29 of them new); no
+config section yet, and no rendering.
+**Slice:** what a group of windows is, and how the two familiar kinds of grouping relate
+
+Windows are grouped two ways in the field, and users ask for one or the other by name.
+Conventional **virtual desktops** (GNOME, KDE, most tiling WMs) put every client on one
+desktop: switching desktops hides the clients of the other ones, and moving a client to
+another desktop removes it from the first.  **Tags** (StumpWM, `dwl`, `mango`) let one
+client answer to several tags at once: it appears in each of them, arranged differently
+in each, and selecting a tag shows every client that carries it.
+
+The model has one relation, not two.  A client's membership is a place in a group's frame
+tree; a group is a named set of frames; a region shows exactly one of its groups.  The
+only difference between the two models is what an assignment is allowed to leave behind:
+
+- **`:DESKTOPS`** -- assigning a client to a group removes its membership in every other
+  group of that region, so it is in one place, which is what a desktop collection means.
+- **`:TAGS`** -- assigning a client to a group keeps its memberships in the other groups
+  of the same region, so it is in several, which is what a tag collection means.
+
+That is exactly the subset relation the two models really have: a desktop collection is a
+tag collection with the rule *no client in two groups*.  Writing it as one relation plus a
+rule means the frame tree, the layouts, the overview and the single-display invariant are
+the same code for both, and the difference is one conditional in `ASSIGN-CLIENT`.  Writing
+it as two models would have meant two arrangements, two move operations, and a bug in each
+that the other does not have.
+
+**The choice belongs to a region, not to the session.**  A screen divided in two can run
+tags on one side and desktops on the other, because a region is already the unit that owns
+a selection and a layout.  A single setting would have been simpler and would have been
+wrong the first time somebody wanted a tag set next to a conventional desktop row.
+
+**The names in the code are the old ones.**  The type is still `WORKSPACE`, `WORKSPACES`
+still lists a region's groups, and the config still says `workspace-layout`, because a
+group of windows arranged together is what those names always meant; `:TAGS` regions are
+the case where "workspace" is not the word a user would choose for them.  Renaming the
+type and every call site in the same slice as the behaviour change would have made the diff
+unreadable and the two changes impossible to bisect.
+
+**Not done.**  Tags do not span regions: a client's memberships all live in the region it
+was assigned to, which is what keeps the single-display rule structural (D145).  There is
+no config section for a tag region yet (`(region ...)`, `(group ...)` are phase-6 items),
+so a tag set is created from Lisp -- `(setf (region-grouping region) :tags)` -- which is in
+the spirit of D141 and not yet a file a person can read.
+
+---
+
+## D143 -- A layout occupies a region, not a screen
+
+**Date:** 2026-12-03
+**Status:** implemented in the model and wired into the compositor, tested; no interactive
+resize and no rendering of the split.
+**Slice:** where a layout is allowed to run
+
+A lap of the layout code assumed the rectangle it was handed was the output.  It is not:
+on an ultra-wide screen a user wants a dwindle arrangement on the left and floating windows
+on the right, side by side, at the same time.  A layout therefore belongs to a **region**,
+and an output's area is a tree of regions:
+
+- a **region** is a rectangle with its own grouping model (`:DESKTOPS` or `:TAGS`, D142),
+  its own ordered set of groups, exactly one selected group, and its own layout;
+- a **region split** divides a rectangle between two of those, by direction and ratio, and
+  is itself a region for the purpose of its parent.
+
+Everything that used to take `(width height)` now takes `(x y width height)`, and the one
+function that draws a frame of the model -- `apply-layout` -- walks the *leaves*: one
+`REGION-APPLY-LAYOUT` per leaf, each with its own layout and its own selection.
+
+Two rules make splitting honest.  The **split has no gap**: a gap is what a layout puts
+between the frames it tiles, not what the screen puts between two independent arrangements,
+so the two are not the same number and are not allowed to pretend to be.  And **the new
+side gets a copy of the group names**, empty, because a binding that says "group 3" must
+find a group 3 on whichever side of the split has the focus; a side with no groups would
+make half the keyboard unbound.
+
+Resizing is through the split: a split divides its own rectangle again among its children
+when it is resized, so a nested window whose parent shrinks re-lays both halves without any
+other bookkeeping, and a nested split cannot outlive its parent's rectangle.
+
+**Not done.**  Splitting is a command (`SPLIT-REGION`) and a model operation, not yet a
+mouse drag on the boundary: there is no pointer grab that moves a layout edge, no rule that
+places a new window in a named region, and no configuration section that describes a split.
+The split is not remembered in the state file either -- a restart gives back one region --
+because the state file (D138) records selections, and a region tree is structure that
+belongs to the configuration, which is a phase-6 item.
+
+---
+
+## D144 -- A frame is a stack, and an empty frame is a slot
+
+**Date:** 2026-12-03
+**Status:** implemented in the model and the scene placement, tested.
+**Slice:** what a window container is
+
+A window container is a **frame**: a stack of clients in layout order with one of them
+shown.  One client is the ordinary case; two or more is a tab group, where the shown index
+is the visible tab and rotating it is the whole of tab switching.  Zero clients is a **slot**:
+an empty frame is a real, first-class thing, not an absence.
+
+That last case is the point.  A user who wants to prepare a workspace before launching
+anything splits an empty frame into two, splits one of those again, and chooses which slot
+the first client should fill; the client lands there instead of wherever the layout would
+have put it.  The mechanism is a target frame on the group: focusing an empty frame makes it
+the target, adding a client fills the target if it is empty, and the group's only frame is
+filled rather than left beside an empty one when the group is still new.
+
+Where a client goes when there is no target is the **layout's** answer, not a global rule:
+
+- `:COLUMN` (master and stack, the default) appends a new frame in layout order, so N
+  clients are N tiles;
+- `:SPLIT` (dwindle) divides the focused frame's space with the newcomer, alternating the
+  axis each time, so the tree the user sees is the tree the layout draws;
+- `:FLOAT` (floating) gives the newcomer its own rectangle, cascaded so it is not exactly
+  on top of the last one.
+
+The frame tree is the structure and the layout is the geometry: master and stack flattens
+the leaves and tiles them, so a hand-made split does not survive a switch to it; dwindle
+reads the tree, so dragging a boundary and switching to dwindle are the same thing.  That
+asymmetry is stated rather than hidden, because the alternative -- one structure that both
+layouts honour -- would make every tiling layout carry a split tree it does not use.
+
+Pruning follows from "empty is a slot": a frame left empty by a client closing is removed
+unless it is the group's only frame, so closing a window gives its space back, and a group
+always has somewhere to put the next client.
+
+**Not done.**  No title bars, no drag-to-tab, no per-tab size, no "join this frame"
+binding: tabbing into a frame is `(workspace-add-window group client :frame frame)`, which
+is what a binding or a drop will call.  Tab rotation is a function (`ROTATE-FRAME`), not a
+default key: the framework's Alt+Tab switcher already exists (D20), and which frames are
+tabbed is the user's structure rather than a policy this file can guess.
+
+---
+
+## D145 -- A client is displayed once, and the rule is structural
+
+**Date:** 2026-12-03
+**Status:** implemented and tested; every mutation goes through one function.
+**Slice:** the combination that has to be impossible
+
+With tag sets, split screens and several outputs, the same client could be in several
+groups, several frames, or several layouts at once.  It must be displayed in exactly one of
+them.  The rule is:
+
+> A client's memberships all live in one region, and a region selects one group.
+
+That is a statement about the data, not a check over it.  Once the first clause holds, the
+second is already true of a region, so "displayed twice" is not a state the model can be in,
+rather than a state a validator has to notice.  The whole enforcement is therefore in the
+one function that changes a client's memberships, `ASSIGN-CLIENT`: it removes the client from
+every group in any other region, and -- in a `:DESKTOPS` region -- from every other group of
+the same region, then adds it where it was asked to.  Everything else that seems to move a
+window (a launch, a drag in the overview, moving a client to a group by name) calls that
+function, so there is no second path that could skip the rule.
+
+The alternative -- a validator run after every operation, or a "displayed" flag per client
+kept in step by hand -- would have put the invariant in the same place as the operations and
+made it possible to forget one.  The cost of the structural version is that a tag set cannot
+be shared between two regions: a client that answers to tags in the left half cannot also
+answer to tags in the right half.  That is a real limitation and it is the price of the rule;
+it is not hidden by allowing a dormant membership that no code can display.
+
+Measured, on a headless compositor: a `:DESKTOPS` region keeps one membership per client and
+moves it when reassigned; a `:TAGS` region keeps both memberships and displays exactly one;
+moving a client to another region leaves the first region with no slot for it.
+
+**Not done.**  No output has been hotplugged in this build, so "across all monitors" is
+walked with two regions on one output rather than two outputs; the code path is the same,
+because the walk is over outputs and then over regions.  There is no rule language yet
+(D11/D141 sections) that says "this client belongs to that group", so the constraint is
+enforced on the assignments that exist, not on a rule match that does not.
+
+---
+
+## D146 -- The overview is a view of the model, not a second one
+
+**Date:** 2026-12-03
+**Status:** implemented as data and commands, tested; not rendered.
+**Slice:** seeing everything at once, and dragging between layouts
+
+An overview shows every window of every group of every region at once, and lets a user
+click one, drag it somewhere, or close it.  The temptation is a second structure -- a
+per-region thumbnail list, a shadow index of "all windows" -- and then the work of keeping
+it equal to the model.  There is no second structure.  `OVERVIEW` walks the outputs, the
+regions, their groups and their frames, and for each group runs the same
+`WORKSPACE-FRAME-RECTS` the screen uses, inside the region's rectangle; the result is a list
+of entries (client, region, group, frame, rectangle, displayed).  Nothing is stored, so
+nothing can be stale, and a group that is not selected still reports where its clients would
+be -- which is what makes the overview an overview rather than a screenshot.
+
+Two consequences fall out.  A client that belongs to two tags has two entries with two
+different rectangles, and exactly one of them is the displayed one: the overview is where the
+multiplicity of tags becomes visible instead of confusing.  And an **empty frame** appears in
+`OVERVIEW-FRAMES` although no entry in `OVERVIEW` mentions it, because an empty frame is
+exactly the drop target a user is looking for (D144).
+
+The three operations are the existing ones, not new ones: selecting an entry is
+`REGION-SELECT` + `WORKSPACE-FOCUS-WINDOW` + `apply-layout`, dragging is `MOVE-CLIENT` (that
+is, `ASSIGN-CLIENT`, D145), and closing is `xdg_toplevel.close`.  A drag from a dwindle half
+to a floating half is therefore a membership change under the single-display rule, which is
+the only way it could be safe with tags: the client leaves the groups it may no longer be in,
+and it cannot be in two layouts at once.
+
+The cost is arithmetic: every `OVERVIEW` call lays out every group, selected or not.  With
+tens of groups that is microseconds of integer arithmetic on the model, and it is the same
+function that draws the screen, so the overview cannot disagree with the screen about where a
+window is.  If a session ever has thousands of frames, the fix is a rect cache inside
+`WORKSPACE-FRAME-RECTS`, not a parallel index.
+
+**Not done.**  No thumbnails and no animation: this slice is the model and the commands, and
+the visual overview needs a scene pass that renders each client into its entry's rectangle.
+No keyboard navigation of the overview, no drop indicators, no "close all in this group".

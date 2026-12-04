@@ -904,9 +904,23 @@ gone; the control surface is exported functions plus a small eval channel.
 
 **Build**
 
-- **Layouts:** master/stack, scrolling (niri-style column model), and a manual/floating
-  mode; per-workspace layout; mouse-driven move/resize; focus and swap bindings.
-- **Workspaces:** independent per output, named, with hotplug restore.
+- **Layouts:** master/stack, dwindle (the frame tree's own splits), floating, and scrolling
+  (niri-style column model); a layout belongs to a **region**, not to a screen, so an
+  ultra-wide output can run dwindle on the left and floating on the right at once (D143);
+  per-group layout on top of the region's; mouse-driven move/resize; focus and swap bindings.
+- **Groups and regions:** an output is divided into regions, each with its own groups and
+  selection; a group is a set of frames, and grouping is chosen **per region** -- `:DESKTOPS`
+  (a client is in one group, so selecting another hides it) or `:TAGS` (a client may answer
+  to several groups, arranged differently in each) -- which are one relation with an
+  exclusivity rule, not two models (D142).  Independent per output, named, with hotplug
+  restore.
+- **Frames:** a frame holds 0..n clients with one shown, so a frame is a single window, a tab
+  stack, or an **empty slot** a user splits in advance and then launches into (D144).  A
+  client is displayed once across every output, enforced where membership changes rather
+  than checked afterwards (D145).
+- **Overview:** every client of every group of every region, with the layout's own rectangles,
+  selectable, draggable between layouts, closable -- a view of the model with no second index
+  (D146).
 - **Rules:** app-id/title matching → workspace, layout, floating, size, output; layer-shell
   rules for bars/notifications.
 - **Config:** `~/.config/coppice/init.lisp` (D11), schema-validated sections, atomic reload
@@ -932,6 +946,26 @@ gone; the control surface is exported functions plus a small eval channel.
   selection and `data-control` remain.
 - **Session:** lock screen path, idle handling, child process supervision, logind
   integration (sleep/lid), output hotplug with re-layout.
+
+### The window model (D142-D146)
+
+The placement policy is four nested objects, and each one owns one decision: an **output**
+is divided into **regions** (D143), a region shows one of its **groups** (D142), a group
+arranges **frames** (D144), and a frame holds clients with one shown.  A layout is the
+geometry of one region's frames -- so the layout's answer is a rectangle per frame, and the
+frame decides which of its tabbed clients is displayed.  The grouping model is the region's:
+`:DESKTOPS` and `:TAGS` are the same membership relation, and the desktop case is the tag
+case with *no client in two groups*, which is the only difference `ASSIGN-CLIENT` has to
+know about (D142).  One rule is structural rather than checked: a client's memberships all
+live in one region, so with one selected group per region a client cannot be displayed twice
+(D145).  The overview is a walk over that model -- it runs each group's layout to get each
+client's rectangle and stores nothing, so it cannot disagree with the screen (D146).
+
+Implemented: the model, frame insertion and pruning, the three layouts, region splitting and
+resizing, the single-display rule, the overview's entries and its three commands, and 29
+tests.  Not implemented: the config sections that describe a split or a tag set, a pointer
+grab that drags a layout boundary, the overview's rendering, and remembering a region tree in
+the state file (structure belongs to the configuration, D143).
 
 **Exit gate — the daily-driver checklist** (a week of real use)
 

@@ -542,13 +542,27 @@ Core
 - [ ] `coppice-cmd` wrapper plus `socat` examples for shell scripts
 
 Layouts
-- [ ] master/stack with configurable ratios and counts
+- [x] master/stack with configurable ratios and counts (D137)
+- [x] layouts are per region, not per screen: a region tree, splitting and resizing, so an
+      ultra-wide output runs two arrangements side by side (D143)
+- [x] dwindle (follows the frame tree's splits) and floating (each frame's remembered
+      rectangle) beside master/stack, and the config's `:dwindle` / `:floating` types
 - [ ] scrolling/column model (niri semantics: column widths, focus follows, consume/expel)
-- [ ] floating/manual layer; move/resize/swap/focus bindings; mouse resize
-- [ ] per-workspace layout; workspace names and switching; per-output workspaces
-- [ ] hotplug restore of workspace→output mapping
+- [ ] move/resize/swap/focus bindings; mouse resize and a dragged layout boundary
+- [ ] per-group layout on top of the region's; group names and switching; per-output regions
+- [ ] hotplug restore of group→output mapping, and a region tree in the state file
+- [ ] config sections for a split screen and for a tag set (`region`, `group`)
 
 Window management
+- [x] two grouping models, chosen per region: `:desktops` (a client is in one group) and
+      `:tags` (a client may answer to several, arranged differently in each) -- one membership
+      relation with an exclusivity rule (D142)
+- [x] frames hold 0..n clients with one shown: single windows, tabs, and empty slots a user
+      splits before launching into them (D144)
+- [x] a client is displayed once across all outputs, enforced where membership changes (D145)
+- [x] the overview: every client of every group of every region, with the layout's own
+      rectangles, selectable, draggable between layouts, closable -- as data and commands;
+      its rendering is phase 7 (D146)
 - [ ] window rules (app-id/title → workspace/layout/float/size/output)
 - [ ] layer rules (bar/notification placement, exclusive zones)
 - [ ] focus policy: follow-mouse vs click-to-focus, raise-on-focus, urgent hints

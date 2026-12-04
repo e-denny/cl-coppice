@@ -62,9 +62,13 @@ target without DRM master, so the hardware path can be gated on a machine whose 
 the display (D54). Purity (no
 libwayland, no wlroots) runs over all of it. The gate exits 0.
 
-Phase 6 has started: `coppice` has its compositor object, output and workspace model, a
-master/stack layout, headless, nested and VT sessions with a state file that remembers each
-output's workspace, and a configuration file that is read as data, checked against a schema
+Phase 6 has started: `coppice` has its compositor object and the window model -- outputs
+divided into regions, a region showing one of its groups, a group arranging frames that hold
+one window, a tab stack, or an empty slot; two grouping models (`:desktops` and `:tags`)
+chosen per region; three layouts (master/stack, dwindle, floating); a client displayed once
+across every output; and an overview over all of it (D142-D146) -- plus headless, nested and
+VT sessions with a state file that remembers each output's group, and a configuration file
+that is read as data, checked against a schema
 and applied.  The design carries that to an evaluated, init.el-style config -- definitions,
 redefinition, hooks, advice and plugins -- with `--check-config` as the non-evaluating
 checker (D137-D141).
@@ -126,14 +130,24 @@ What exists:
   buffer scale and the eight buffer
   transforms, and culls what an opaque window hides. What is left of phase 4 is tinywl on
   DRM and a cursor in the scanout buffer (4d); GPU rendering is phase 5.
-- `coppice` — the daily-driver compositor's first slice: a `coppice-compositor` over the
-  framework, one output per session, nine named workspaces per output by default, and a
-  master/stack layout with configurable master count, ratio, gap and margin. A session is
+- `coppice` — the daily-driver compositor's first slices: a `coppice-compositor` over the
+  framework, one output per session, and a window model of four nested objects (D142-D146).
+  An output is divided into **regions**, each with its own grouping model, group set,
+  selection and layout, so an ultra-wide screen can run two arrangements side by side; a
+  region shows one of its **groups**, and grouping is chosen per region: `:desktops` (a
+  client is in one group, so switching hides it) or `:tags` (a client may answer to several
+  groups and is arranged differently in each).  A group arranges **frames**, and a frame
+  holds 0..n clients with one shown, so a frame is a window, a tab stack, or an empty slot
+  a user splits in advance and launches into.  Layouts are master/stack, dwindle (follows
+  the frame tree's own splits) and floating; a client is displayed once across every
+  output, enforced where membership changes; and `(overview)` reports every client of every
+  group of every region with the layout's own rectangle, selectable, draggable between
+  layouts and closable. A session is
   headless, nested inside another compositor, or on a VT: `coppice:main` nests by default
   when WAYLAND_DISPLAY names a live compositor, and `--headless`/`--nested`/`--drm` choose
-  explicitly. A new window joins the focused output's current workspace and is tiled,
-  Alt+j and Alt+k walk the windows, Alt along with 1-9 switches workspace, a closed
-  window's slot is closed up, and the current workspace per output is written to
+  explicitly. A new window joins the focused region's selected group and is tiled,
+  Alt+j and Alt+k walk the windows, Alt along with 1-9 switches group, a closed
+  window's frame is given back, and the current group per output is written to
   `$XDG_STATE_HOME/coppice/state.sexp` atomically and restored at startup. The
   configuration file (`$XDG_CONFIG_HOME/coppice/init.lisp`) is read with every `#` reader
   macro disabled and checked against a schema before anything is applied: `layout`,

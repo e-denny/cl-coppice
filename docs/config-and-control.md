@@ -366,6 +366,78 @@ that is a checker and a recoverable startup, not a different language.
 **Not built.**  No sandbox, no early-init file, no package manager, no code rollback, and no
 evaluation during `--check-config`.
 
+### 5.6 The window model: regions, groups, frames (D142-D146)
+
+Four objects decide where a window goes, and each one owns one question.  They are worth
+knowing before writing a configuration, because every binding eventually names one of them.
+
+**Output -> regions.**  An output's area is a tree of regions.  A region is a rectangle with
+its own grouping model, its own ordered set of groups, one selected group, and its own
+layout; a region split divides a rectangle between two regions by direction and ratio.  A
+layout therefore belongs to a region rather than to a screen: an ultra-wide monitor can run
+dwindle on the left and floating on the right at the same time, each with its own groups
+(D143).  Today an output has one region; `SPLIT-REGION` makes two.
+
+**A region's grouping model -> what a group means.**  A region is `:desktops` or `:tags`
+(D142):
+
+- `:desktops` -- conventional virtual desktops.  A client is in one group of the region;
+  selecting another group hides it, and assigning it to a second group moves it.
+- `:tags` -- a tag set, in the StumpWM / `dwl` / `mango` sense.  A client may be in several
+  groups of the region at once and is arranged differently in each; selecting a group shows
+  every client that carries it.
+
+Both are the same membership relation, and `:desktops` is `:tags` plus the rule *no client in
+two groups*, so the frames, layouts, overview and single-display rule are shared code.  The
+choice is per region, so one half of a split screen can be tags and the other desktops.  The
+old names are kept: a group is still a `WORKSPACE` in the code and in `workspace-layout`,
+which is what a group was called before the tag case made "workspace" the wrong word for it.
+
+**A group arranges frames.**  A frame holds a stack of clients with one shown: one client is
+an ordinary window, two or more are tabs, and zero is an **empty slot** (D144).  An empty
+frame is real: a user splits an empty frame into two, chooses one, and the next launch fills
+it instead of going wherever the layout would have put it.  Where a client goes with no
+chosen frame is the layout's answer -- appended in layout order for master/stack, split off
+the focused frame with alternating axis for dwindle, cascaded for floating.
+
+**A client is displayed once.**  Every client's memberships live in one region, and a region
+selects one group, so a client cannot appear twice across any number of outputs; the rule is
+kept in the one function that changes membership rather than checked afterwards (D145).  That
+is what makes a drag between layouts safe, and it is the reason a tag set cannot be shared
+between two regions: a client answers to tags in the region it was assigned to.
+
+**The overview is a view.**  `(overview)` returns one entry per client per group it is in:
+client, region, group, frame, rectangle, and whether it is the displayed one.  The rectangles
+come from running each group's layout over its region, so a tag client appears twice at two
+different places with exactly one entry displayed, and a group that is not selected still
+reports where its clients would be.  `(overview-frames)` adds the empty frames, which are the
+drop targets.  `(overview-select entry)`, `(overview-move entry region :group g :frame f)`
+and `(overview-close entry)` are the click, the drag and the close; the drag is
+`ASSIGN-CLIENT`, so the single-display rule is what a drag obeys (D146).
+
+The shape a configuration will describe -- phase 6, not yet a section the checker accepts:
+
+```lisp
+;; Two arrangements on one screen: dwindle left with desktops, floating right with tags.
+(region :left  :geometry '(0 0 1920 2160) :grouping :desktops :layout :dwindle
+        :groups ("1" "2" "3" "4" "5"))
+(region :right :geometry '(1920 0 1920 2160) :grouping :tags :layout :floating
+        :groups ("code" "web" "chat" "media"))
+
+(workspace-layout "1" :master :master-count 2)   ; a group's own layout wins
+(bind "Super+o" (rotate-frame :direction :next))
+(bind "Super+s" (split-region :direction :row :ratio 1/2))
+```
+
+What exists today (D142-D146): the model and the commands.  `(screens)`, `(workspaces)`,
+`(overview)`, `(overview-frames)`, `(split-region ...)`, `(workspace-split-frame ...)`,
+`(workspace-focus-frame ...)`, `(workspace-add-window group client :frame frame)`,
+`(rotate-frame)`, `(assign-client ...)`, `(move-client ...)`, and the `:dwindle` /
+`:floating` layout types in the schema.  What does not: the `region` and `group` sections
+themselves (the checker refuses them, as it refuses every section it cannot apply), a pointer
+grab that drags a layout boundary, the overview's rendering, and a state file that remembers a
+region tree -- structure belongs to the configuration, so a restart gives back one region.
+
 ## 6. Testing
 
 - Reader: `#.` inert; oversized file rejected; unknown keys reported with line numbers; depth
