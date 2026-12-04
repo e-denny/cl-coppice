@@ -76,6 +76,9 @@ on a VT -- and START/STOP own the lifetime of both.")
    #:config-path
    #:config-default-layout
    #:config-workspace-layouts
+   #:config-regions
+   #:config-region-tree
+   #:config-group-layouts
    #:config-bindings
    #:config-binding
    #:config-binding-key
@@ -176,6 +179,7 @@ on a VT -- and START/STOP own the lifetime of both.")
    #:region-node
    #:region
    #:region-split
+   #:region-name
    #:make-region
    #:make-region-split
    #:make-groups

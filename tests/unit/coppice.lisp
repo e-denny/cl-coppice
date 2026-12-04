@@ -798,3 +798,38 @@ WL_COMPOSITOR.CREATE_SURFACE makes in a real session."
             "the client is where it was dragged")
         (ok (= 2 (coppice:region-group-count region))
             "a fresh empty group is waiting ahead of the one that is showing")))))
+
+(deftest a-config-region-tree-keeps-a-client-in-its-group
+  (with-coppice (compositor :width 800 :height 600 :workspace-count 3)
+    (let* ((directory (make-test-directory))
+           (path (merge-pathnames "regions.lisp" directory)))
+      (unwind-protect
+           (progn
+             (with-open-file (stream path :direction :output :if-exists :supersede
+                                          :if-does-not-exist :create)
+               (write-string "(region left :groups (\"1\" \"2\") :layout :dwindle)
+(region right :grouping :tags :groups (\"chat\"))
+(split :row 0.5 left right)" stream))
+             (multiple-value-bind (surface) (fake-window compositor)
+               (coppice:assign-client :client surface
+                                      :region (coppice:current-region compositor)
+                                      :group (coppice:workspace-named "2")
+                                      :compositor compositor)
+               (let ((config (coppice:parse-config path
+                                                   :known-workspaces '("1" "2" "3"))))
+                 (coppice:apply-config compositor config)
+                 (let* ((screens (coppice:screens compositor))
+                        (left (find "left" screens :key #'coppice:region-name
+                                                :test #'string=)))
+                   (ok left "the named region is on the screen")
+                   (ok (member surface
+                               (coppice:workspace-windows
+                                (coppice:region-group left "2"))
+                               :test #'eq)
+                       "the client followed its group name into the new tree")
+                   (ok (= 1 (count surface
+                                   (loop for leaf in screens
+                                         append (coppice:region-clients leaf :all t))
+                                   :test #'eq))
+                       "and is still displayed once")))))
+        (ignore-errors (uiop:delete-directory-tree (pathname directory) :validate t))))))

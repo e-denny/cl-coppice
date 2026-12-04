@@ -28,7 +28,8 @@
 (in-package #:coppice)
 
 (defclass region-node ()
-  ((x :initarg :x :initform 0 :accessor region-x)
+  ((name :initarg :name :initform nil :accessor region-name)
+   (x :initarg :x :initform 0 :accessor region-x)
    (y :initarg :y :initform 0 :accessor region-y)
    (width :initarg :width :initform 1280 :accessor region-width)
    (height :initarg :height :initform 800 :accessor region-height)
@@ -39,7 +40,9 @@
 X, Y, WIDTH and HEIGHT are in the output's layout coordinates.  OUTPUT is the output
 the region belongs to, which is what makes "displayed once across all monitors" a
 question with an answer: a client's groups all live in one region, and a region lives
-on one output."))
+on one output.  NAME is what a configuration calls the region, so a (split ...) and a
+(group ...) can refer to it; a region made by a command rather than a file has no name
+and is referred to as the object."))
 
 (defclass region (region-node)
   ((grouping :initarg :grouping :initform :desktops :accessor region-grouping)
@@ -99,7 +102,7 @@ the user wants.  The split's own rectangle is the one its parent gave it."))
                                        :layout layout))
           'vector))
 
-(defun make-region (&key (x 0) (y 0) (width 1280) (height 800)
+(defun make-region (&key name (x 0) (y 0) (width 1280) (height 800)
                          (grouping :desktops) (lifecycle :fixed) (minimum 1) layout
                          group-names (workspace-count 9))
   "A leaf region at X, Y, WIDTH by HEIGHT, with its own grouping and groups.
@@ -111,8 +114,9 @@ ways to start a session with empty groups are the same knob seen from either end
 the same count as its minimum starts with them and still creates and removes groups as
 clients come and go.  GROUP-NAMES, when given, names the groups and decides how many
 there are; otherwise WORKSPACE-COUNT groups are made, named \"1\" through the count.
-LAYOUT is the region's own rule and NIL lets each group bring its own.  The first group
-is selected.  Returns the region."
+LAYOUT is the region's own rule and NIL lets each group bring its own.  NAME is what
+the configuration calls the region, or NIL for a region made without a file.  The first
+group is selected.  Returns the region."
   (unless (member grouping '(:desktops :tags))
     (error "GROUPING must be :DESKTOPS or :TAGS, not ~S" grouping))
   (unless (member lifecycle '(:fixed :dynamic))
@@ -126,6 +130,7 @@ is selected.  Returns the region."
                     (loop for index below workspace-count
                           collect (format nil "~D" (1+ index)))))
          (region (make-instance 'region
+                                :name name
                                 :x x :y y :width width :height height
                                 :grouping grouping :lifecycle lifecycle
                                 :minimum minimum :layout layout

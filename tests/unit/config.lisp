@@ -318,3 +318,207 @@ When HINT is given, the condition's hint must contain it."
     (ok (reactor:stopped-p (srv:display-reactor
                             (cf:compositor-display compositor)))
         "and the reactor has been asked to stop")))
+
+;;; ---------------------------------------------------------------------------
+;;; Regions, splits and groups
+;;; ---------------------------------------------------------------------------
+
+(deftest a-region-section-describes-a-leaf
+  (let* ((config (parse-text "(region :left :grouping :desktops :lifecycle :dynamic
+                                     :minimum 2 :groups (\"code\" \"web\")
+                                     :layout :dwindle :gaps 8)"))
+         (region (first (coppice:config-regions config))))
+    (ok (string= "left" (getf region :name))
+        "a keyword, a symbol and a string are the same region name")
+    (ok (eq :desktops (getf region :grouping)))
+    (ok (eq :dynamic (getf region :lifecycle)))
+    (ok (= 2 (getf region :minimum)))
+    (ok (equal '("code" "web") (getf region :group-names)))
+    (ok (equal '(:type :dwindle :gaps 8 :margin 0) (getf region :spec))
+        "the options default the way a layout section's do")
+    (ok (equal '(:kind :region :name "left") (coppice:config-region-tree config))
+        "a lone region fills the screen")))
+
+(deftest a-region-numbers-its-groups-when-the-file-is-silent
+  (let* ((config (parse-text "(region main :workspace-count 3)"))
+         (region (first (coppice:config-regions config))))
+    (ok (equal '("1" "2" "3") (getf region :group-names)))
+    (ok (= 1 (getf region :minimum)) "the minimum defaults to one group")
+    (ok (null (getf region :spec)) "a region with no layout uses the default")
+    (let* ((one (parse-text "(region main)")))
+      (ok (equal '("1") (getf (first (coppice:config-regions one)) :group-names))
+          "a region with nothing said has one group"))))
+
+(deftest a-split-joins-two-regions
+  (let* ((config (parse-text "(region left :layout :dwindle)
+(region right :layout :floating)
+(split :row 0.5 left right)"))
+         (tree (coppice:config-region-tree config)))
+    (ok (eq :split (getf tree :kind)))
+    (ok (eq :row (getf tree :direction)))
+    (ok (= 0.5 (getf tree :ratio)))
+    (ok (equal '(:kind :region :name "left") (getf tree :first)))
+    (ok (equal '(:kind :region :name "right") (getf tree :second)))
+    (ok (= 2 (length (coppice:config-regions config))))))
+
+(deftest a-nested-split-joins-three-regions
+  (let* ((config (parse-text "(region a)
+(region b)
+(region c)
+(split :row 0.5 a (split :column 0.3 b c))"))
+         (tree (coppice:config-region-tree config)))
+    (ok (eq :row (getf tree :direction)))
+    (ok (eq :column (getf (getf tree :second) :direction))
+        "an operand may be a split of its own")))
+
+(deftest a-group-section-configures-a-group
+  (let* ((config (parse-text "(region main :groups (\"1\" \"2\"))
+(group main web :layout (master-stack :master-count 2))"))
+         (region (first (coppice:config-regions config)))
+         (entry (first (coppice:config-group-layouts config))))
+    (ok (equal '("1" "2" "web") (getf region :group-names))
+        "a group section declares the group it configures")
+    (ok (string= "main" (first entry)))
+    (ok (equal '(:type :master-stack :master-count 2 :gaps 0 :margin 0)
+               (cdr (assoc "web" (rest entry) :test #'string=)))
+        "the group keeps its own layout spec")))
+
+(deftest a-layout-key-on-a-section-wins-over-the-form-s
+  (let* ((config (parse-text "(region main :layout (:dwindle :gaps 4) :gaps 8)"))
+         (spec (getf (first (coppice:config-regions config)) :spec)))
+    (ok (= 8 (getf spec :gaps))
+        "the key written on the section is the one that is used")))
+
+(deftest a-split-naming-an-unknown-region-suggests-the-declared-one
+  (let ((condition (check-fails "(region left)
+(region right)
+(split :row 0.5 left rght)" :hint "RIGHT")))
+    (ok (= 3 (coppice:config-error-line condition))
+        "the error names the line the split starts on")))
+
+(deftest a-region-that-no-split-places-is-refused
+  (check-fails "(region left)
+(region right)" :hint "split"))
+
+(deftest a-region-placed-twice-is-refused
+  (check-fails "(region left)
+(region right)
+(split :row 0.5 left left)"))
+
+(deftest two-top-level-splits-are-refused
+  (check-fails "(region a)
+(region b)
+(region c)
+(region d)
+(split :row 0.5 a b)
+(split :row 0.5 c d)"))
+
+(deftest a-split-with-no-region-declared-is-refused
+  (check-fails "(split :row 0.5 left right)"))
+
+(deftest a-split-needs-a-direction-and-a-ratio
+  (check-fails "(region left)
+(region right)
+(split :row left right)")
+  (check-fails "(region left)
+(region right)
+(split :diagonal 0.5 left right)" :hint "ROW"))
+
+(deftest a-region-declared-twice-is-refused
+  (check-fails "(region main)
+(region main)"))
+
+(deftest a-region-minimum-cannot-exceed-its-groups
+  (check-fails "(region main :groups (\"1\") :minimum 3)"))
+
+(deftest a-region-takes-groups-or-a-count
+  (check-fails "(region main :groups (\"1\") :workspace-count 2)"))
+
+(deftest a-group-name-appears-once-in-a-region
+  (check-fails "(region main :groups (\"code\" \"code\"))"))
+
+(deftest layout-options-need-a-layout-type
+  (check-fails "(region main :gaps 8)" :hint ":layout"))
+
+(deftest an-unknown-region-key-suggests-the-right-one
+  (check-fails "(region main :groupingg :tags)" :hint "GROUPING"))
+
+(deftest a-region-lifecycle-and-grouping-are-checked
+  (check-fails "(region main :lifecycle :sometimes)" :hint "DYNAMIC")
+  (check-fails "(region main :grouping :spaces)" :hint "TAGS"))
+
+(deftest a-region-layout-type-must-be-registered
+  (check-fails "(region main :layout :nope)"))
+
+(deftest a-group-section-needs-its-region
+  (check-fails "(group main web :layout :dwindle)")
+  (check-fails "(region main)
+(group mian web :layout :dwindle)" :hint "main"))
+
+(deftest one-group-section-per-group
+  (check-fails "(region main)
+(group main web :layout :dwindle)
+(group main web :layout :floating)"))
+
+(deftest a-group-declared-by-a-file-is-known-to-bindings
+  (ok (parse-text "(region main :groups (\"code\" \"web\"))
+(bind \"Super+a\" (switch-workspace \"code\"))"
+                  :known-workspaces '("1" "2"))
+      "a group the file declares is a name a binding may use"))
+
+(deftest a-group-numbered-by-a-region-is-known-to-workspace-layout
+  (ok (parse-text "(region main :workspace-count 4)
+(workspace-layout \"3\" :scrolling)"
+                  :known-workspaces '("1" "2"))
+      "a group a region numbers is a name workspace-layout may set"))
+
+(deftest check-config-accepts-a-region-tree
+  (with-directory (directory)
+    (let ((good (write-config directory
+                              "(region main :layout :dwindle :groups (\"1\" \"2\"))
+(region side :grouping :tags :layout :floating)
+(split :row 0.7 main side)"
+                              :name "regions-good.lisp"))
+          (bad (write-config directory "(region main)
+(region side)" :name "regions-bad.lisp")))
+      (ok (= 0 (coppice:main (list "--check-config" (namestring good))))
+          "a region tree checks clean")
+      (ok (= 1 (coppice:main (list "--check-config" (namestring bad))))
+          "a region no split places fails the check"))))
+
+(deftest applying-a-region-tree-divides-the-output
+  (with-compositor (compositor)
+    (with-directory (directory)
+      (let* ((path (write-config directory
+                                 "(region left :grouping :desktops :groups (\"code\" \"web\")
+        :layout :dwindle)
+(region right :grouping :tags :groups (\"chat\") :layout :floating)
+(split :row 0.5 left right)
+(group left web :layout (master-stack :master-count 2))"))
+             (config (coppice:parse-config path :known-workspaces '("1" "2" "3"))))
+        (coppice:apply-config compositor config)
+        (let ((regions (coppice:screens compositor)))
+          (ok (= 2 (length regions)) "the screen is two regions")
+          (let ((left (first regions))
+                (right (second regions)))
+            (ok (string= "left" (coppice:region-name left)))
+            (ok (string= "right" (coppice:region-name right)))
+            (ok (eq :desktops (coppice:region-grouping left)))
+            (ok (eq :tags (coppice:region-grouping right)))
+            (ok (equal '(0 0 400 600) (coppice:region-rect left))
+                "the first side gets its half of the area")
+            (ok (equal '(400 0 400 600) (coppice:region-rect right))
+                "and a split of regions has no gap")
+            (ok (eq :dwindle
+                    (coppice:layout-name
+                     (coppice:workspace-layout (coppice:region-group left "code"))))
+                "the region's own layout is what its groups run")
+            (ok (eq :floating (coppice:layout-name (coppice:region-layout right))))
+            (ok (= 2 (coppice:master-count
+                      (coppice:workspace-layout (coppice:region-group left "web"))))
+                "a group section's layout is the most specific answer")
+            (ok (string= "code" (coppice:workspace-name
+                                 (coppice:current-workspace compositor)))
+                "the first group is shown")
+            (ok (= 2 (length (coppice:workspaces compositor)))
+                "the old nine groups are gone")))))))
