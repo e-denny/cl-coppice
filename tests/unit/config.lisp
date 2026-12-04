@@ -522,3 +522,7 @@ When HINT is given, the condition's hint must contain it."
                 "the first group is shown")
             (ok (= 2 (length (coppice:workspaces compositor)))
                 "the old nine groups are gone")))))))
+
+(deftest a-binding-may-cancel-a-drag
+  (ok (parse-text "(bind \"Super+Escape\" (end-grab))")
+      "end-grab is a command a configuration may bind"))

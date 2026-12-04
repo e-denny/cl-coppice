@@ -117,6 +117,7 @@ on a VT -- and START/STOP own the lifetime of both.")
    #:current-region
    #:screens
    #:split-region
+   #:end-grab
    #:workspace
    #:make-workspace
    #:workspace-name

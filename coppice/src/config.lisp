@@ -285,7 +285,8 @@ does not matter; the last name in a key specification is the key itself.")
     ("SWITCH-WORKSPACE" :function coppice:switch-workspace
      :arguments (workspace))
     ("FOCUS-NEXT-WINDOW" :function coppice:focus-next-window :arguments ())
-    ("FOCUS-PREVIOUS-WINDOW" :function coppice:focus-previous-window :arguments ()))
+    ("FOCUS-PREVIOUS-WINDOW" :function coppice:focus-previous-window :arguments ())
+    ("END-GRAB" :function coppice:end-grab :arguments ()))
   "The commands a binding action may call.
 
 An action is `(COMMAND ARGUMENT...)`, and the command must be one of these with the
