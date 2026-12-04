@@ -22,7 +22,10 @@
 ;;;;   A FLOATING FRAME's RECTANGLE is the fifth, and it is not a line at all: a floating
 ;;;;   window is outside the tree a layout divides, so the press that moves or resizes it
 ;;;;   is the press that would otherwise be its own.  The grab writes the frame's
-;;;;   rectangle, which is the floating frame's whole place and size (D156, D158).
+;;;;   rectangle, which is the floating frame's whole place and size (D156, D158).  A key
+;;;;   asks the same question with a direction instead of a pointer: MOVE-FLOATING and
+;;;;   RESIZE-FLOATING nudge that rectangle, and an edge that reaches the region's edge
+;;;;   lands on it (D160).
 ;;;;
 ;;;; Enumerating all of them through the same description keeps one hit test and one
 ;;;; grab: a boundary is a line (its axis, its position, its own extent) and a value to
@@ -461,6 +464,158 @@ next layout pass asks for.  A tiled window is put back by the layout pass as abo
                                       (cf.grab:resize-grab-requested-height grab)))))
       (apply-layout compositor)
       (update-cursor-shape compositor))))
+
+;;; ---------------------------------------------------------------------------
+;;; Nudging a floating window from the keyboard
+;;
+;; A pointer puts a window where the eye wants it; a key has to be told a direction and a
+;; distance, and then it should be able to mean the edge without counting pixels.  The
+;; nudge is the same arithmetic the drag uses -- MOVE-FLOATING-RECT and
+;; RESIZE-FLOATING-RECT -- so the two gestures cannot disagree about the floor, the region
+;; or the opposite edges.
+;; ---------------------------------------------------------------------------
+
+(defparameter +floating-nudge-step+ 8
+  "How far one key press moves or resizes a floating window, in pixels.
+
+The same distance as +FLOATING-RESIZE-TOLERANCE+: a nudge reaches the edge the pointer
+would call an edge, so a key and a hand agree about where a window is at the edge.")
+
+(defun edge-distance (rect edge region)
+  "How far RECT's EDGE is from the matching edge of REGION, in pixels.
+
+Positive is inside the region and negative is outside it, so a caller can ask whether an
+edge has arrived without first asking which side of the region edge the window is on."
+  (destructuring-bind (x y width height) rect
+    (ecase edge
+      (:left (- x (region-x region)))
+      (:right (- (+ (region-x region) (region-width region)) (+ x width)))
+      (:top (- y (region-y region)))
+      (:bottom (- (+ (region-y region) (region-height region)) (+ y height))))))
+
+(defun edge-arrived-p (rect before edge region)
+  "True when EDGE of RECT is at REGION's edge, or near it and nearer than BEFORE's was.
+
+BEFORE is where the nudge started.  Comparing the two distances is what stops an edge
+from being sticky: a step that moves a window away from the edge lands exactly one step
+from it, and one step is the tolerance, so a bare distance test would pull it back."
+  (let ((now (edge-distance rect edge region))
+        (was (edge-distance before edge region)))
+    (and (<= 0 now +floating-resize-tolerance+)
+         (< now was))))
+
+(defun snap-moved-rect (rect before edge region)
+  "RECT translated so EDGE, which the nudge brought to the region's edge, sits flush.
+
+RECT is where the nudge put the window and BEFORE is where it was.  A move keeps the
+window's size, so the whole rectangle shifts by the distance the edge still has to go."
+  (if (edge-arrived-p rect before edge region)
+      (let* ((distance (edge-distance rect edge region))
+             (shift (if (member edge '(:left :top)) (- distance) distance)))
+        (destructuring-bind (x y width height) rect
+          (if (member edge '(:left :right))
+              (list (+ x shift) y width height)
+              (list x (+ y shift) width height))))
+      rect))
+
+(defun snap-resized-rect (rect before edge region)
+  "RECT with EDGE flush to the region's edge, the opposite side held where it is.
+
+RECT is where the resize put the window and BEFORE is where it was, which is what says
+whether the edge is arriving or leaving.  A resize moves one side, so only that side
+changes: snapping the left edge moves the window's origin, and the right edge stays."
+  (if (edge-arrived-p rect before edge region)
+      (destructuring-bind (x y width height) rect
+        (ecase edge
+          (:left (list (region-x region) y
+                       (- (+ x width) (region-x region)) height))
+          (:right (list x y
+                        (- (+ (region-x region) (region-width region)) x)
+                        height))
+          (:top (list x (region-y region) width
+                      (- (+ y height) (region-y region))))
+          (:bottom (list x y width
+                         (- (+ (region-y region) (region-height region)) y)))))
+      rect))
+
+(defun direction-edge (direction)
+  "The edge of a rectangle that DIRECTION names.
+
+A command is told :UP and :DOWN, which is how a person says where a window goes; a
+rectangle has a top and a bottom, which is what the geometry and the snapping work in.
+This is the one place the two vocabularies meet."
+  (ecase direction
+    (:left :left)
+    (:right :right)
+    (:up :top)
+    (:down :bottom)))
+
+(defun focused-floating-frame (&optional (compositor *compositor*))
+  "The floating frame the focused client is in, and the region it is clamped to, or NIL.
+
+Two values: the frame, or NIL when the focused client is tiled or there is none; and the
+region the frame lives in.  Keyboard focus is what says which window a key means, so a
+key that nudges a floating window works on the window the person is looking at rather
+than on whichever floating window a pointer touched last."
+  (multiple-value-bind (frame group region)
+      (floating-frame-of-client compositor
+                                (first (cf:compositor-focus-stack compositor)))
+    (declare (ignore group))
+    (when frame (values frame region))))
+
+(defun move-floating (direction &key (step +floating-nudge-step+) (snap t)
+                                  (compositor *compositor*))
+  "Move the focused floating window STEP pixels in DIRECTION and return its rectangle.
+
+DIRECTION is :LEFT, :RIGHT, :UP or :DOWN, and STEP is a whole number of pixels.  The
+window moves by translating, so its size is untouched, and it stays inside its region
+however far it is nudged.  With SNAP true -- the default -- a window that comes within
++FLOATING-RESIZE-TOLERANCE+ of the region's edge while moving towards it lands flush
+against that edge, so one key press can mean the edge without the person counting
+pixels; SNAP NIL moves by exactly STEP, every time.  The region is the one the window
+already lives in, not the focused region, because a floating window cannot be pushed
+out of the region that holds it.
+
+Returns the rectangle the window now has, or NIL when the focused client is not a
+floating window, so a binding that moves one is harmless while a tile has the focus."
+  (multiple-value-bind (frame region) (focused-floating-frame compositor)
+    (when (and frame (frame-rect frame))
+      (let* ((before (frame-rect frame))
+             (dx (ecase direction (:left (- step)) (:right step) ((:up :down) 0)))
+             (dy (ecase direction (:up (- step)) (:down step) ((:left :right) 0)))
+             (moved (move-floating-rect before dx dy region))
+             (rect (if snap
+                       (snap-moved-rect moved before (direction-edge direction) region)
+                       moved)))
+        (setf (frame-rect frame) rect)
+        (apply-layout compositor)
+        rect))))
+
+(defun resize-floating (direction &key (step +floating-nudge-step+) (snap t)
+                                     (compositor *compositor*))
+  "Grow the focused floating window STEP pixels towards DIRECTION and return its rect.
+
+DIRECTION names the edge that moves -- :LEFT, :RIGHT, :UP or :DOWN -- so the opposite
+edges stay where they are, which is the same gesture the pointer makes from an edge.  A
+negative STEP shrinks from that edge, so (RESIZE-FLOATING :LEFT :STEP -20) pulls the
+left side in by twenty pixels.  The region, the smallest size and the snapping are the
+same as MOVE-FLOATING's, applied to the edge that moved.
+
+Returns the rectangle the window now has, or NIL when the focused client is not a
+floating window."
+  (multiple-value-bind (frame region) (focused-floating-frame compositor)
+    (when (and frame (frame-rect frame))
+      (let* ((before (frame-rect frame))
+             (dx (ecase direction (:left (- step)) (:right step) ((:up :down) 0)))
+             (dy (ecase direction (:up (- step)) (:down step) ((:left :right) 0)))
+             (resized (resize-floating-rect before (list (direction-edge direction))
+                                            dx dy region))
+             (rect (if snap
+                       (snap-resized-rect resized before (direction-edge direction) region)
+                       resized)))
+        (setf (frame-rect frame) rect)
+        (apply-layout compositor)
+        rect))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; What the pointer looks like

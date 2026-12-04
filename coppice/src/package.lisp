@@ -132,6 +132,8 @@ on a VT -- and START/STOP own the lifetime of both.")
    #:consume-frame
    #:expel-frame
    #:end-grab
+   #:move-floating
+   #:resize-floating
    #:workspace
    #:make-workspace
    #:workspace-name

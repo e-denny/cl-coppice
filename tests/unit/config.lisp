@@ -604,6 +604,20 @@ When HINT is given, the condition's hint must contain it."
   (check-fails "(bind \"Super+h\" (adjust-master-ratio 0))")
   (check-fails "(bind \"Super+l\" (resize-column \"wide\"))"))
 
+(deftest a-floating-nudge-names-a-direction-and-a-step
+  (ok (parse-text "(bind \"Super+Left\" (move-floating :left))")
+      "a nudge needs only the direction")
+  (ok (parse-text "(bind \"Super+Right\" (resize-floating :right :step 32 :snap nil))")
+      "the step and whether it snaps are the two options")
+  (check-fails "(bind \"Super+Left\" (move-floating :sideways))" :hint ":LEFT")
+  (let ((condition (check-fails "(bind \"Super+Left\" (move-floating :left :step 0))")))
+    (ok (search "pixels" (or (coppice:config-error-expected condition) "")
+                :test #'char-equal)
+        "a step of zero would be a key that does nothing"))
+  (check-fails "(bind \"Super+Left\" (move-floating :left :step 2.5))")
+  (check-fails "(bind \"Super+Left\" (move-floating :left :snap :sometimes))")
+  (check-fails "(bind \"Super+Left\" (resize-floating :left :steps 8))" :hint "STEP"))
+
 (deftest a-binding-switches-the-group-of-the-region-it-names
   (with-compositor (compositor)
     (with-directory (directory)

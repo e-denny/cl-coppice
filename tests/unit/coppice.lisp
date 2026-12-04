@@ -1539,6 +1539,120 @@ which is the link WL_COMPOSITOR.CREATE_SURFACE makes in a real session."
           "but the layout owns a tile's place, so the pass puts it back"))))
 
 ;;; ---------------------------------------------------------------------------
+;;; Nudging a floating window from the keyboard (D160)
+;;;
+;; A key is a direction and a step, and the step is the pointer's own tolerance, so a nudge
+;; that lands within reach of the region's edge lands on it.  The window is the focused
+;; one, because that is what a person means by "this window".
+
+(deftest a-key-moves-the-focused-floating-window
+  (with-coppice (compositor :width 800 :height 600)
+    (apply-rule-config compositor "(rule :app-id \"dialog\" :float t)")
+    (multiple-value-bind (surface frame) (launch-a-floating-window compositor)
+      (ok (equal '(8 0 200 150)
+                 (coppice:move-floating :right :compositor compositor))
+          "one press moves the window by the default step")
+      (ok (equal '(8 0) (node-position surface))
+          "and the window is drawn where the rectangle says")
+      (ok (equal '(8 40 200 150)
+                 (coppice:move-floating :down :step 40 :compositor compositor))
+          "a press may name its step, and the size is untouched")
+      (ok (equal '(8 40 200 150) (coppice:frame-rect frame))
+          "the rectangle is the state, so the next layout pass agrees"))))
+
+(deftest a-key-nudge-snaps-to-the-region-edge
+  (with-coppice (compositor :width 800 :height 600)
+    (apply-rule-config compositor "(rule :app-id \"dialog\" :float t)")
+    (multiple-value-bind (surface frame) (launch-a-floating-window compositor)
+      (declare (ignore surface))
+      (ok (equal '(600 0 200 150)
+                 (coppice:move-floating :right :step 595 :compositor compositor))
+          "five pixels short of the edge is the edge")
+      (ok (equal '(592 0 200 150)
+                 (coppice:move-floating :left :compositor compositor))
+          "a step away from the edge is a step, not a snap")
+      (ok (equal '(596 0 200 150)
+                 (coppice:move-floating :right :step 4 :snap nil :compositor compositor))
+          "with snapping off the window stops where the arithmetic puts it")
+      (ok (equal '(600 0 200 150)
+                 (coppice:move-floating :right :step 4 :compositor compositor))
+          "and with it on that same nudge is the edge")
+      (ok (equal '(200 150) (cddr (coppice:frame-rect frame)))
+          "no nudge changes the size"))))
+
+(deftest a-key-resize-moves-the-edge-it-names-and-holds-the-other
+  (with-coppice (compositor :width 800 :height 600)
+    (apply-rule-config compositor "(rule :app-id \"dialog\" :float t)")
+    (multiple-value-bind (surface frame) (launch-a-floating-window compositor)
+      (declare (ignore surface))
+      (coppice:move-floating :right :step 100 :snap nil :compositor compositor)
+      (ok (equal '(100 0 200 150) (coppice:frame-rect frame))
+          "the window starts a hundred pixels in")
+      (ok (equal '(60 0 240 150)
+                 (coppice:resize-floating :left :step 40 :compositor compositor))
+          "the left edge moves and the right edge stays")
+      (ok (equal '(60 0 300 150)
+                 (coppice:resize-floating :right :step 60 :snap nil
+                                          :compositor compositor))
+          "the right edge moves and the left edge stays"))))
+
+(deftest a-key-resize-snaps-to-the-edge-and-can-leave-it-again
+  (with-coppice (compositor :width 800 :height 600)
+    (apply-rule-config compositor "(rule :app-id \"dialog\" :float t)")
+    (multiple-value-bind (surface frame) (launch-a-floating-window compositor)
+      (declare (ignore surface))
+      (ok (equal '(0 0 800 150)
+                 (coppice:resize-floating :right :step 1000 :compositor compositor))
+          "a step past the edge stops at it")
+      (ok (equal '(0 0 792 150)
+                 (coppice:resize-floating :right :step -8 :compositor compositor))
+          "shrinking from the edge moves by the step, not back onto it")
+      (ok (equal '(0 0 64 150)
+                 (coppice:resize-floating :right :step -1000 :compositor compositor))
+          "and a step in stops at the smallest window")
+      (ok (equal '(0 0 64 150) (coppice:frame-rect frame))
+          "the frame's rectangle is what the next layout pass reads"))))
+
+(deftest a-key-nudge-leaves-a-tiled-window-alone
+  (with-coppice (compositor :width 800 :height 600)
+    (multiple-value-bind (surface node toplevel) (fake-window compositor)
+      (declare (ignore surface node toplevel))
+      (let ((frame (first (coppice:workspace-tiled-frames
+                           (coppice:current-workspace compositor)))))
+        (let ((before (coppice:frame-rect frame)))
+          (ok (null (coppice:move-floating :left :compositor compositor))
+              "a key that moves a floating window does nothing to a tile")
+          (ok (null (coppice:resize-floating :right :compositor compositor)))
+          (ok (equal before (coppice:frame-rect frame))
+              "and the tiled frame keeps its rectangle"))))))
+
+(deftest a-binding-can-nudge-a-floating-window
+  (with-coppice (compositor :width 800 :height 600)
+    (apply-rule-config
+     compositor
+     "(rule :app-id \"dialog\" :float t)
+(bind \"Super+Left\" (move-floating :left :step 24))
+(bind \"Super+Shift+Right\" (resize-floating :right :step 40 :snap nil))")
+    (multiple-value-bind (surface frame) (launch-a-floating-window compositor)
+      (declare (ignore surface))
+      (coppice:move-floating :right :step 100 :snap nil :compositor compositor)
+      (cf:inject-key compositor "Super_L" :pressed)
+      (ok (eq t (cf:inject-key compositor "Left" :pressed))
+          "the binding consumed the key")
+      (cf:inject-key compositor "Left" :released)
+      (cf:inject-key compositor "Super_L" :released)
+      (ok (equal '(76 0 200 150) (coppice:frame-rect frame))
+          "the window moved by the step the binding names")
+      (cf:inject-key compositor "Super_L" :pressed)
+      (cf:inject-key compositor "Shift_L" :pressed)
+      (cf:inject-key compositor "Right" :pressed)
+      (cf:inject-key compositor "Right" :released)
+      (cf:inject-key compositor "Shift_L" :released)
+      (cf:inject-key compositor "Super_L" :released)
+      (ok (equal '(76 0 240 150) (coppice:frame-rect frame))
+          "and a resize binding grows the edge it names"))))
+
+;;; ---------------------------------------------------------------------------
 ;;; What the pointer looks like (D159)
 ;;; ---------------------------------------------------------------------------
 ;;

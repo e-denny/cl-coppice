@@ -312,7 +312,13 @@ does not matter; the last name in a key specification is the key itself.")
      :arguments () :keys ((:group . group-name)))
     ("EXPEL-FRAME" :function coppice:expel-frame
      :arguments () :keys ((:group . group-name)))
-    ("END-GRAB" :function coppice:end-grab :arguments () :keys ()))
+    ("END-GRAB" :function coppice:end-grab :arguments () :keys ())
+    ("MOVE-FLOATING" :function coppice:move-floating
+     :arguments (move-direction)
+     :keys ((:step . pixels) (:snap . boolean)))
+    ("RESIZE-FLOATING" :function coppice:resize-floating
+     :arguments (move-direction)
+     :keys ((:step . pixels) (:snap . boolean))))
   "The commands a binding action may call.
 
 An action is `(COMMAND ARGUMENT... :KEY VALUE ...)`: the positional arguments are what
@@ -531,6 +537,23 @@ was found, and FILE and LINE locate it for the report."
                         :expected "one of :NEXT, :PREVIOUS" :got value
                         :hint (enumeration-hint value '(":NEXT" ":PREVIOUS"))))
          keyword))
+      (move-direction
+       (let ((keyword (and (name-string value)
+                           (intern (string-upcase (name-string value)) :keyword))))
+         (unless (member keyword '(:left :right :up :down))
+           (config-fail (format nil "~A ~A must be :LEFT, :RIGHT, :UP or :DOWN, not ~S"
+                                key section value)
+                        :file file :line line
+                        :expected "one of :LEFT, :RIGHT, :UP, :DOWN" :got value
+                        :hint (enumeration-hint value '(":LEFT" ":RIGHT" ":UP" ":DOWN"))))
+         keyword))
+      (pixels
+       (unless (and (integerp value) (not (zerop value)) (<= -4096 value 4096))
+         (config-fail (format nil "~A ~A must be a non-zero whole number of pixels, not ~S"
+                              key section value)
+                      :file file :line line
+                      :expected "a step in pixels, such as 8 or -8" :got value))
+       value)
       (split-direction
        (let ((keyword (and (name-string value)
                            (intern (string-upcase (name-string value)) :keyword))))
