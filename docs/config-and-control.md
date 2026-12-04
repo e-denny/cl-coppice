@@ -481,12 +481,13 @@ the tree is checked once the whole file has been read.
 drag: motion writes the line's ratio and the screen follows, and the release leaves the
 line where it is.  Two kinds of line are draggable, and they are the two the model can
 answer for: a **region split** divides the screen and every layout on both sides follows
-it, and a **frame split** belongs to one group, so the policy says where its lines are
-(`LAYOUT-BOUNDARIES`) -- `:dwindle` answers with its splits, and a policy that arranges by
-position answers nothing.  The modifier is required because a split has no gap -- a line is
-the edge of a client's rectangle -- so a bare press there belongs to the client.  A region
-split's ratio is not saved: a region tree is configuration, so a restart rebuilds the
-division from the file (D150, D151).
+it, and a line **inside a group** belongs to that group, so the policy says where its lines
+are (`LAYOUT-BOUNDARIES`): dwindle's frame splits, master/stack's column divider while a
+stack exists, and the focused column's right edge in scrolling.  A policy with nothing to
+divide answers nothing, so a press on its boundary stays the client's.  The modifier is
+required because a split has no gap -- a line is the edge of a client's rectangle -- so a
+bare press there belongs to the client.  A region split's ratio is not saved: a region tree
+is configuration, so a restart rebuilds the division from the file (D150-D152).
 
 ```lisp
 (bind "Super+Escape" (end-grab))   ; the drag's own way out; not bound by default
@@ -500,12 +501,12 @@ What exists today (D142-D150): the model, the commands and the configuration.  `
 `(region-remove-group ...)`, `(region-prune-groups ...)`, `(region-ensure-empty-ahead ...)`,
 `(switch-workspace :next)`), every layout type in the registry as a `(layout ...)` type, the
 `region`, `split` and `group` sections that build the tree, and the pointer drag of a
-region split's line and of a dwindle group's lines.  What does not: a dragged master/stack
-or scrolling boundary -- both need the value they would write (the master ratio, the column
-width) to move from the layout object to the group, because a region's layout object is
-shared by its groups (D148) -- a resize cursor over a boundary, the overview's rendering, a
-state file that remembers a region tree -- structure belongs to the configuration, so a
-restart rebuilds it from the file -- and a session with two outputs walked on a real card.
+region split's line and of a group's lines under dwindle, master/stack and scrolling.  What
+does not: a keyboard command for a master ratio or a column width (the command schema has no
+numeric argument type yet), a dragged `master-count` (a count is discrete, not a line), a
+resize cursor over a boundary, the overview's rendering, a state file that remembers a
+region tree -- structure belongs to the configuration, so a restart rebuilds it from the
+file -- and a session with two outputs walked on a real card.
 
 ### 5.7 Layouts: the six built in, and writing your own (D148)
 
@@ -527,10 +528,12 @@ dwindle does), `:float` (give it its own rectangle) or `:scroll` (a new column a
 right).  `LAYOUT-DISPLAY` is `:frame` (one client per frame, the frame's tab), `:stack`
 (every client of every frame, which is what a pile is) or `:single` (only the focused
 frame, which is what a monocle is).  `LAYOUT-BOUNDARIES` is the fourth question and the
-one that decides whether a frame split can be dragged: a policy that divides by its
-frame tree returns its splits as lines, and a policy that arranges by position returns
-nothing, because a line it would ignore is not a control worth offering.  Only
-`:dwindle` returns lines today.  The group is handed to the geometry function, not
+one that decides whether a line inside a group can be dragged: it returns the lines the
+arrangement is divided by, and a policy with nothing to divide returns nothing, because a
+line it would ignore is not a control worth offering.  `:dwindle` returns its frame
+splits, `:master` returns the column divider while a stack exists (`:master-count` and
+`:master-ratio` are the group's own settings), and `:scrolling` returns the focused
+column's right edge, which writes the group's `:column-width` in pixels (D151, D152).  The group is handed to the geometry function, not
 just its frame tree, so a policy can read the focused client and the group's own
 settings -- `(workspace-layout-setting group :column-width)`, which is where per-group
 state goes, because a region's layout object is shared by its groups.

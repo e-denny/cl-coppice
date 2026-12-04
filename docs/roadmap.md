@@ -558,10 +558,14 @@ Layouts
 - [x] a dragged region boundary: Super and the left button on a split's line resizes the
       two sides as the pointer moves; the ratio is a proportion, so an output resize keeps
       it, and it is not saved because a region tree is configuration (D150)
-- [x] a layout answers where its draggable lines are (`layout-boundaries`), and dwindle
-      answers with its frame splits, so a dwindle arrangement can be adjusted by hand (D151)
-- [ ] a dragged master/stack or scrolling boundary (the master ratio and the column width
-      must move to the group first), and a resize cursor over a boundary
+- [x] a layout answers where its draggable lines are (`layout-boundaries`): dwindle answers
+      with its frame splits, master/stack with the column divider, scrolling with the
+      focused column's edge (D151, D152)
+- [x] the master ratio and count, and the scrolling column width, are the group's own
+      settings first and the layout's second, so a drag in one group leaves the others
+      alone (D148, D152)
+- [ ] a keyboard command for a master ratio or a column width, and a resize cursor over a
+      boundary
 - [ ] move/resize/swap/focus bindings
 - [x] per-group layout on top of the region's: a group carries its own rule, and a
       `(workspace-layout ...)` by group name reaches both sides of a split; group names and
