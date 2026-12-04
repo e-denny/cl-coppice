@@ -99,7 +99,7 @@ on a VT -- and START/STOP own the lifetime of both.")
    #:apply-config
    #:current-config
    #:config-schema
-   ;; outputs and workspaces
+   ;; outputs, regions and workspaces
    #:coppice-output
    #:make-coppice-output
    #:compositor-outputs
@@ -107,21 +107,58 @@ on a VT -- and START/STOP own the lifetime of both.")
    #:output-name
    #:output-width
    #:output-height
+   #:output-regions
+   #:output-primary-region
    #:output-workspaces
    #:output-current-workspace
+   #:current-region
+   #:screens
+   #:split-region
    #:workspace
    #:make-workspace
    #:workspace-name
    #:workspace-layout
    #:workspace-windows
+   #:workspace-shown-windows
    #:workspace-focused
+   #:workspace-frames
+   #:workspace-target-frame
+   #:workspace-region
+   #:workspace-frame-of
+   #:workspace-effective-layout
+   #:workspace-insert-frame
+   #:workspace-split-frame
+   #:workspace-rotate-frame
+   #:workspace-tab-count
+   #:workspace-frame-rects
    #:workspace-add-window
    #:workspace-remove-window
    #:workspace-focus-window
+   #:workspace-focus-frame
    #:switch-workspace
    #:apply-layout
    #:prune-workspaces
    #:sync-output-size
+   #:assign-client
+   #:move-client
+   #:detach-client
+   #:client-slots
+   #:client-region
+   #:client-displayed-p
+   ;; the overview
+   #:overview
+   #:overview-entry
+   #:make-overview-entry
+   #:overview-entry-client
+   #:overview-entry-region
+   #:overview-entry-group
+   #:overview-entry-frame
+   #:overview-entry-rect
+   #:overview-entry-displayed
+   #:overview-frames
+   #:overview-select
+   #:overview-move
+   #:overview-close
    ;; queries
    #:workspaces
    #:workspace-named
@@ -129,7 +166,72 @@ on a VT -- and START/STOP own the lifetime of both.")
    #:focus-window
    #:focus-next-window
    #:focus-previous-window
+   #:rotate-frame
    #:quit
+   ;; regions
+   #:region-node
+   #:region
+   #:region-split
+   #:make-region
+   #:make-region-split
+   #:make-groups
+   #:region-set-groups
+   #:region-split-area
+   #:region-resize
+   #:region-rect
+   #:region-x
+   #:region-y
+   #:region-width
+   #:region-height
+   #:region-output
+   #:region-grouping
+   #:region-groups
+   #:region-group-names
+   #:region-selection
+   #:region-layout
+   #:region-group
+   #:region-group-index
+   #:region-select
+   #:region-selected-p
+   #:region-clients
+   #:region-all-groups
+   #:region-apply-layout
+   #:region-show
+   #:region-leaves
+   #:region-first
+   #:region-second
+   #:region-split-direction
+   #:region-split-ratio
+   ;; frames
+   #:container
+   #:frame
+   #:frame-split
+   #:make-frame
+   #:make-frame-split
+   #:frame-stack
+   #:frame-shown
+   #:frame-rect
+   #:frame-empty-p
+   #:frame-client-count
+   #:frame-shown-client
+   #:frame-add-client
+   #:frame-remove-client
+   #:frame-show-client
+   #:frame-rotate
+   #:container-frames
+   #:container-clients
+   #:container-frame-of
+   #:container-frame-count
+   #:container-first-frame
+   #:container-last-frame
+   #:container-depth-direction
+   #:container-split-frame
+   #:container-without-frame
+   #:container-insert-frame
+   #:split-direction
+   #:split-ratio
+   #:split-first
+   #:split-second
    ;; layouts
    #:layout
    #:master-stack
@@ -138,4 +240,15 @@ on a VT -- and START/STOP own the lifetime of both.")
    #:master-ratio
    #:layout-gap
    #:layout-margin
-   #:layout-rectangles))
+   #:layout-rectangles
+   #:layout-frame-rects
+   #:layout-insertion
+   #:dwindle
+   #:make-dwindle-layout
+   #:floating
+   #:make-floating-layout
+   #:dwindle-split-direction
+   #:cascade-rect
+   #:clamp-frame-rect
+   #:split-rects
+   #:place-window))

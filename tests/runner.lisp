@@ -51,6 +51,7 @@
     wayland.test.data-device
     wayland.test.tinywl
     wayland.test.coppice
+    wayland.test.windows
     wayland.test.config)
   "Test packages, in dependency order.  Each holds one file's tests.")
 

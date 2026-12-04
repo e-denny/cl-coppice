@@ -1,13 +1,19 @@
 ;;;; SPDX-FileCopyrightText: 2026 Edgar Denny
 ;;;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;;;
-;;;; The compositor: its outputs, their workspaces, and what a new window joins.
+;;;; The compositor: its outputs, their regions, and what a new window joins.
 ;;;;
 ;;;; The framework owns the protocol, the scene and the frame.  This file owns the
-;;;; answer to "where does a window go": a running compositor has one or more
-;;;; outputs, each output shows one workspace at a time, and each workspace lays
-;;;; its windows out with its own layout.  A window that maps joins the current
-;;;; workspace of the focused output, which is the whole placement policy.
+;;;; answer to "where does a window go": an output is divided into regions, a region
+;;;; shows one of its groups at a time, and a group arranges its clients in a tree of
+;;;; frames.  A window that maps joins the selected group of the region that has the
+;;;; focus, which is the whole placement policy.
+;;;;
+;;;; Two rules make the combinations safe.  A client is a member of groups in exactly
+;;;; one region (ASSIGN-CLIENT moves it instead of copying it), and a region shows
+;;;; exactly one group, so no client can be displayed twice across any number of
+;;;; outputs.  A :TAGS region can hold the same client in several of its groups; a
+;;;; :DESKTOPS region may not, and assigning a client to a second group moves it.
 ;;;;
 ;;;; The exported query functions read this model without a message layer: a REPL
 ;;;; attached to the running image calls WORKSPACES, and a script calls the same
@@ -28,33 +34,35 @@ that is running rather than naming it on every call.")
   ((name :initarg :name :initform "output-1" :reader output-name)
    (width :initarg :width :initform 1280 :accessor output-width)
    (height :initarg :height :initform 800 :accessor output-height)
-   (workspaces :initarg :workspaces :initform #() :accessor output-workspaces)
-   (current :initarg :current :initform nil :accessor output-current-workspace))
+   (regions :initarg :regions :initform nil :accessor output-regions))
   (:documentation
-   "One output of the compositor and the workspaces it shows.
+   "One output of the compositor and the regions it shows.
 
 NAME is the output's name in queries.  WIDTH and HEIGHT are its size in layout
-coordinates.  WORKSPACES is a vector of WORKSPACE objects, and CURRENT is the one
-being shown.  A workspace belongs to exactly one output, so switching outputs never
-moves a workspace, only the selection of which one is visible."))
+coordinates.  REGIONS is a list of top-level REGION-NODEs -- normally one region
+covering the screen, or a split of several -- and the first leaf is the primary region,
+which is where a window goes when nothing else is asked for."))
 
 (defun make-coppice-output (&key (name "output-1") (width 1280) (height 800)
-                                 (workspace-count 9))
-  "An output named NAME, WIDTH by HEIGHT, with WORKSPACE-COUNT workspaces.
+                                 (workspace-count 9) (grouping :desktops) layout)
+  "An output named NAME, WIDTH by HEIGHT, with WORKSPACE-COUNT groups.
 
-The workspaces are named \"1\" through the count and each gets its own master-and-stack
-layout.  WORKSPACE-COUNT defaults to 9 and the first workspace is current.  Returns
-the output."
+The output has one region covering it, holding WORKSPACE-COUNT groups named \"1\"
+through the count, each with the region's LAYOUT.  GROUPING is :DESKTOPS by default,
+so the output behaves as a conventional set of virtual desktops; :TAGS makes the
+groups tags a client may belong to several of.  WORKSPACE-COUNT must be positive.
+Returns the output."
   (unless (and (integerp workspace-count) (plusp workspace-count))
     (error "WORKSPACE-COUNT must be a positive integer, not ~S" workspace-count))
-  (let ((workspaces (coerce (loop for index below workspace-count
-                                  collect (make-workspace
-                                           :name (format nil "~D" (1+ index))))
-                            'vector)))
-    (make-instance 'coppice-output
-                   :name name :width width :height height
-                   :workspaces workspaces
-                   :current (aref workspaces 0))))
+  (let ((region (make-region :x 0 :y 0 :width width :height height
+                             :grouping grouping
+                             :layout (or layout (make-master-stack-layout))
+                             :workspace-count workspace-count)))
+    (let ((output (make-instance 'coppice-output
+                                 :name name :width width :height height
+                                 :regions (list region))))
+      (setf (region-output region) output)
+      output)))
 
 (defclass coppice-compositor (cf:headless-compositor)
   ((outputs :initform nil :accessor compositor-outputs)
@@ -66,26 +74,27 @@ the output."
    (config :initform nil :accessor compositor-config)
    (config-bindings :initform nil :accessor compositor-config-bindings))
   (:documentation
-   "A headless compositor whose placement policy is workspaces and layouts.
+   "A headless compositor whose placement policy is regions, groups and frames.
 
 OUTPUTS is the list of COPPICE-OUTPUT objects, and FOCUSED-OUTPUT is the one that has
-the keyboard.  STATE-FILE is the file this session remembers its current workspaces
-in, or NIL for a session that should not touch the disk.  The framework's headless
-compositor is one output; the model here already separates output from workspace so
-that a second output is another instance and another entry in the list, not a
-rewrite."))
+the keyboard.  STATE-FILE is the file this session remembers its selections in, or NIL
+for a session that should not touch the disk.  The framework's headless compositor is
+one output; the model here already separates output, region, group and frame so that a
+second output or a split screen is another object, not a rewrite."))
 
-(defun initialize-coppice (compositor &key width height (workspace-count 9) state-file)
-  "Give COMPOSITOR its output, workspaces, bindings and remembered state.
+(defun initialize-coppice (compositor &key width height (workspace-count 9)
+                                          (grouping :desktops) state-file)
+  "Give COMPOSITOR its output, regions, groups, bindings and remembered state.
 
 COMPOSITOR is a COPPICE-COMPOSITOR made by the framework, either directly or by a
 backend such as the nested one, which creates the compositor itself.  WIDTH, HEIGHT,
 WORKSPACE-COUNT and STATE-FILE have the same meaning as in MAKE-COPPICE.  When
 STATE-FILE is non-NIL and holds a state this build understands, each output shows the
-workspace it was showing when the file was written.  Makes COMPOSITOR *COMPOSITOR*
-and returns it."
+group it was showing when the file was written.  Makes COMPOSITOR *COMPOSITOR* and
+returns it."
   (let ((output (make-coppice-output :name "output-1" :width width :height height
-                                     :workspace-count workspace-count)))
+                                     :workspace-count workspace-count
+                                     :grouping grouping)))
     (setf (compositor-outputs compositor) (list output)
           (focused-output compositor) output
           (compositor-state-file compositor) state-file)
@@ -95,6 +104,7 @@ and returns it."
     (setf *compositor* compositor)))
 
 (defun make-coppice (&key (width 1280) (height 800) (scale 1) (workspace-count 9)
+                          (grouping :desktops)
                           (background #xFF000000)
                           (display-name "coppice-1")
                           (runtime-dir (uiop:getenv "XDG_RUNTIME_DIR"))
@@ -103,18 +113,19 @@ and returns it."
                           (scanout-device nil)
                           (main-device nil)
                           (state-file nil))
-  "A coppice compositor with one output and WORKSPACE-COUNT workspaces.
+  "A coppice compositor with one output and WORKSPACE-COUNT groups.
 
 WIDTH and HEIGHT are the output's size in layout coordinates and default to 1280 by
 800.  SCALE is device pixels per layout coordinate.  BACKGROUND is the premultiplied
 0xAARRGGBB colour the screen is cleared to.  DISPLAY-NAME defaults to \"coppice-1\"
 rather than wayland-0, because a compositor is commonly started inside another
 session whose socket already owns wayland-0; RUNTIME-DIR defaults to
-$XDG_RUNTIME_DIR, and RENDERER defaults to the reference renderer.
+$XDG_RUNTIME_DIR, and RENDERER defaults to the reference renderer.  GROUPING is the
+output's grouping model: :DESKTOPS (the default) or :TAGS.
 
 SCANOUT-FORMATS, SCANOUT-DEVICE and MAIN-DEVICE describe the primary plane and the
 GPU when a session has them; a session that renders into memory passes none of them.
-STATE-FILE is where the current workspace is remembered, and NIL keeps a session from
+STATE-FILE is where the selections are remembered, and NIL keeps a session from
 touching the disk.
 
 Installs the default keybindings and makes the new compositor *COMPOSITOR*.  Returns
@@ -130,35 +141,78 @@ the compositor."
     :scanout-device scanout-device
     :main-device main-device
     :compositor-class 'coppice-compositor)
-   :width width :height height :workspace-count workspace-count :state-file state-file))
+   :width width :height height :workspace-count workspace-count
+   :grouping grouping :state-file state-file))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Queries
 ;;; ---------------------------------------------------------------------------
 
-(defun current-workspace (&optional (compositor *compositor*)
-                                    (output (focused-output compositor)))
-  "The workspace OUTPUT is showing, or NIL when the output has none.
+(defun output-primary-region (&optional (output (focused-output *compositor*)))
+  "The region a window joins when nothing else is asked for: OUTPUT's first leaf.
 
-COMPOSITOR defaults to *COMPOSITOR* and OUTPUT to its focused output, so
+A single-region output answers that region; a split screen answers its first leaf,
+which is the one a binding that does not name a region means."
+  (and output (first (region-leaves (first (output-regions output))))))
+
+(defun output-workspaces (&optional (output (focused-output *compositor*)))
+  "The groups of OUTPUT's primary region, as a vector, in order.
+
+OUTPUT defaults to the focused output.  A caller that wants every group on the screen
+walks the regions (REGION-ALL-GROUPS), because a split output has more than one set."
+  (let ((region (output-primary-region output)))
+    (if region (region-groups region) #())))
+
+(defun output-current-workspace (&optional (output (focused-output *compositor*)))
+  "The group OUTPUT's primary region is showing, or NIL."
+  (let ((region (output-primary-region output)))
+    (and region (region-selection region))))
+
+(defun current-region (&optional (compositor *compositor*))
+  "The region that has the focus, or the focused output's primary region.
+
+The region of the focused client is the one a switch, a launch or a move means when
+nothing names a region; a split screen with the pointer in its right half answers the
+right half, because the focused window is there."
+  (let* ((output (and compositor (focused-output compositor)))
+         (focus (and compositor (first (cf:compositor-focus-stack compositor)))))
+    (or (and focus
+             (loop for region in (and output (region-leaves (first (output-regions output))))
+                   when (member focus (region-clients region :all t) :test #'eq)
+                     return region))
+        (output-primary-region output))))
+
+(defun current-workspace (&optional (compositor *compositor*)
+                                    (region (current-region compositor)))
+  "The group REGION is showing, or NIL when it has none.
+
+COMPOSITOR defaults to *COMPOSITOR* and REGION to the focused region, so
 (CURRENT-WORKSPACE) answers for the running session."
-  (and output (output-current-workspace output)))
+  (and region (region-selection region)))
 
 (defun workspaces (&optional (compositor *compositor*))
-  "The workspaces of COMPOSITOR's focused output, in order.
+  "The groups of COMPOSITOR's focused region, in order.
 
 COMPOSITOR defaults to *COMPOSITOR*.  Returns a list of WORKSPACE objects; a caller
 that wants names maps WORKSPACE-NAME over it."
-  (let ((output (and compositor (focused-output compositor))))
-    (and output (coerce (output-workspaces output) 'list))))
+  (let ((region (and compositor (current-region compositor))))
+    (and region (coerce (region-groups region) 'list))))
 
 (defun workspace-named (name &optional (compositor *compositor*))
-  "The workspace of COMPOSITOR's focused output called NAME, or NIL.
+  "The group of COMPOSITOR's focused region called NAME, or NIL.
 
 NAME is matched as a string, so both \"2\" and a symbol with that name work.  Returns
-the WORKSPACE, or NIL when no workspace on that output has this name."
-  (find (string name) (workspaces compositor)
-        :key #'workspace-name :test #'string=))
+the WORKSPACE, or NIL when no group of that region has this name."
+  (let ((region (and compositor (current-region compositor))))
+    (and region (region-group region name))))
+
+(defun screens (&optional (compositor *compositor*))
+  "Every leaf region of every output, in output order, as a list.
+
+This is the answer to 'what is on the screen', which with a split area is more than one
+region per output."
+  (loop for output in (and compositor (compositor-outputs compositor))
+        append (region-leaves (first (output-regions output)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Placement
@@ -171,16 +225,220 @@ the WORKSPACE, or NIL when no workspace on that output has this name."
        (srv:surface-mapped-p window)))
 
 (defun show-workspace (workspace visible)
-  "Show or hide every window of WORKSPACE.
+  "Show or hide the clients of WORKSPACE, one per frame.
 
-VISIBLE is true to show the windows and NIL to hide them.  Visibility is the scene
-node's, so a hidden workspace keeps its windows, their state and their focus history
-without drawing them.  Returns WORKSPACE."
-  (dolist (window (workspace-windows workspace))
-    (let ((node (cf:surface-scene-node window)))
-      (when node
-        (setf (scene:node-visible-p node) (and visible t)))))
+VISIBLE true shows each frame's tab and hides the frame's other clients; NIL hides the
+group.  Visibility is the scene node's, so a hidden group keeps its clients, their state
+and their frame arrangement without drawing them.  A group that knows its region is
+shown through REGION-SHOW, which also places the frames; a group on its own (a test's,
+or one not yet given a region) has only its nodes to change.  Returns WORKSPACE."
+  (let ((region (workspace-region workspace)))
+    (if region
+        (region-show region workspace visible)
+        (dolist (frame (container-frames (workspace-frames workspace)))
+          (let ((shown (frame-shown-client frame)))
+            (dolist (client (frame-stack frame))
+              (let ((node (cf:surface-scene-node client)))
+                (when node
+                  (setf (scene:node-visible-p node)
+                        (and visible (eq client shown))))))))))
   workspace)
+
+(defun scene-node (window)
+  "WINDOW's scene node, tolerating a client that is gone or has none."
+  (and window (cf:surface-scene-node window)))
+
+;;; ---------------------------------------------------------------------------
+;;; Memberships: who is where, and the one-display rule
+;;; ---------------------------------------------------------------------------
+
+(defun client-slots (&optional client (compositor *compositor*))
+  "Every (REGION GROUP FRAME) CLIENT is a member of, across every region.
+
+A client may appear in several groups of one region -- that is what a :TAGS region is
+for -- but every slot it has is in the same region, which is the invariant the move
+operations keep."
+  (loop for output in (compositor-outputs compositor)
+        append (loop for leaf in (region-leaves (first (output-regions output)))
+                     append (loop for group across (region-groups leaf)
+                                  for frame = (and client
+                                                   (workspace-frame-of group client))
+                                  when frame
+                                    collect (list leaf group frame)))))
+
+(defun client-region (&optional client (compositor *compositor*))
+  "The region CLIENT's memberships all live in, or NIL when it is not placed."
+  (first (first (client-slots client compositor))))
+
+(defun client-displayed-p (&optional client (compositor *compositor*))
+  "True when CLIENT is the tab of a frame in a selected group of its region.
+
+A :TAGS client has several slots and exactly one of them can be the displayed one, so
+the question is whether any slot is in its region's selection with the client shown --
+not whether the first one is."
+  (some (lambda (slot)
+          (and (region-selected-p (first slot) (second slot))
+               (eq client (frame-shown-client (third slot)))))
+        (client-slots client compositor)))
+
+(defun assign-client (&key client (region nil) group frame (focus t)
+                        (compositor *compositor*))
+  "Put CLIENT into a frame of GROUP and keep the one-display rule.
+
+REGION defaults to the focused region and GROUP to its selection -- the frame a launch
+means.  The client's memberships in any other region are removed, and in a :DESKTOPS
+region its memberships in other groups of the same region are removed too, so the
+client is displayed in exactly one place.  In a :TAGS region memberships in other
+groups are kept: those are the tags the client also answers to, and only one of them
+can be displayed.
+
+FRAME, when given, must be a frame of GROUP and takes the client as a tab; otherwise
+WORKSPACE-ADD-WINDOW decides, which fills the selected empty frame or makes a new one.
+GROUP is selected before the client joins, so a launch into a hidden group shows it.
+FOCUS defaults to true and gives the client the keyboard.  Returns CLIENT."
+  (let* ((region (or region (current-region compositor)))
+         (group (or group (region-selection region)))
+         (tags (eq (region-grouping region) :tags)))
+    (unless (region-group-index region group)
+      (error "~S is not a group of ~S" (workspace-name group) region))
+    (region-select region group)
+    (dolist (slot (client-slots client compositor))
+      (let ((slot-region (first slot))
+            (slot-group (second slot)))
+        (unless (and (eq slot-region region)
+                     (or tags (eq slot-group group)))
+          (workspace-remove-window slot-group client))))
+    (when frame
+      (unless (member frame (container-frames (workspace-frames group)) :test #'eq)
+        (error "~S is not a frame of group ~S" frame (workspace-name group)))
+      (frame-add-client frame client))
+    (unless (workspace-frame-of group client)
+      (workspace-add-window group client :focus focus))
+    (when focus
+      (workspace-focus-window group client)
+      (cf:focus-surface compositor (and (live-window-p client) client)))
+    (setf (focused-output compositor)
+          (or (region-output region) (focused-output compositor)))
+    (apply-layout compositor)
+    client))
+
+(defun move-client (client region group &key frame (compositor *compositor*))
+  "Move CLIENT to GROUP of REGION, which is what an overview drag does.
+
+The client leaves every group it was in that the destination does not allow: always
+when the region changes, and every other group of the destination when it is a
+:DESKTOPS region.  FRAME is the frame to drop it into, as ASSIGN-CLIENT takes it.
+Returns CLIENT."
+  (assign-client :client client :region region :group group :frame frame
+                 :compositor compositor))
+
+(defun detach-client (client &optional (compositor *compositor*))
+  "Remove CLIENT from every group it is a member of and return CLIENT.
+
+This is what an unmap does to the model: no region, group or frame keeps a slot for a
+client that is gone."
+  (dolist (slot (client-slots client compositor))
+    (workspace-remove-window (second slot) client))
+  client)
+
+;;; ---------------------------------------------------------------------------
+;;; The overview
+;;; ---------------------------------------------------------------------------
+
+(defstruct (overview-entry
+             (:constructor make-overview-entry (client region group frame rect displayed)))
+  "One client as the overview sees it: where it is, and whether it is on screen.
+
+CLIENT is the surface, REGION/GROUP/FRAME say which slot it occupies, RECT is that
+slot's (X Y WIDTH HEIGHT) inside its region, and DISPLAYED is true when the client is
+the tab of a selected group.  A member of two tags has two entries with different
+RECTs, which is the point: the same client, arranged differently."
+  client region group frame rect displayed)
+
+(defun overview (&optional (compositor *compositor*))
+  "Every client in every group of every region, as a list of OVERVIEW-ENTRY.
+
+The rectangles come from running each group's layout over its region, so a group that
+is not selected still reports where its clients would be -- which is why the same
+client can appear twice under :TAGS, at two different places, and only one of the two
+entries is DISPLAYED.  Empty frames place nothing; OVERVIEW-FRAMES reports those.
+Returns the list, in output, region, group and frame order."
+  (loop for output in (compositor-outputs compositor)
+        append (loop for leaf in (region-leaves (first (output-regions output)))
+                     append (loop for group across (region-groups leaf)
+                                  append (loop for (frame x y width height)
+                                                 in (workspace-frame-rects
+                                                     group
+                                                     (region-x leaf) (region-y leaf)
+                                                     (region-width leaf)
+                                                     (region-height leaf))
+                                               append (loop for client in (frame-stack frame)
+                                                            collect (make-overview-entry
+                                                                     client leaf group frame
+                                                                     (list x y width height)
+                                                                     (and (region-selected-p leaf group)
+                                                                          (eq client
+                                                                              (frame-shown-client frame))))))))))
+
+(defun overview-frames (&optional (compositor *compositor*))
+  "Every frame of every group of every region, as a list of (REGION GROUP FRAME RECT).
+
+Empty frames are included, because an empty frame is where a drag or a launch can put
+a client; RECT is where the frame is even though nothing is drawn there."
+  (loop for output in (compositor-outputs compositor)
+        append (loop for leaf in (region-leaves (first (output-regions output)))
+                     append (loop for group across (region-groups leaf)
+                                  append (loop for (frame x y width height)
+                                                 in (workspace-frame-rects
+                                                     group
+                                                     (region-x leaf) (region-y leaf)
+                                                     (region-width leaf)
+                                                     (region-height leaf))
+                                               collect (list leaf group frame
+                                                             (list x y width height)))))))
+
+(defun overview-select (entry &optional (compositor *compositor*))
+  "Show ENTRY's group, focus ENTRY's client and return the client.
+
+This is a click in the overview: the region selects the group, the group focuses the
+client's tab, the layout is applied and the keyboard moves there.  An entry whose
+client has gone is a no-op answered with NIL."
+  (let ((client (overview-entry-client entry)))
+    (when (live-window-p client)
+      (let ((region (overview-entry-region entry))
+            (group (overview-entry-group entry)))
+        (region-select region group)
+        (workspace-focus-window group client)
+        (setf (focused-output compositor)
+              (or (region-output region) (focused-output compositor)))
+        (apply-layout compositor)
+        (cf:focus-surface compositor client)
+        (cf:request-frame compositor)
+        client))))
+
+(defun overview-move (entry region &key group frame (compositor *compositor*))
+  "Drag ENTRY's client to REGION, GROUP and FRAME, and return it.
+
+GROUP defaults to REGION's selection.  The move is ASSIGN-CLIENT, so a client dragged
+from one layout to another leaves the groups it may no longer be in -- the one-display
+rule is what makes a drag between a :DESKTOPS region's groups a move and not a copy."
+  (move-client (overview-entry-client entry) region
+               (or group (region-selection region))
+               :frame frame :compositor compositor))
+
+(defun overview-close (entry)
+  "Ask ENTRY's client to close, the way its title bar's close button would.
+
+The request goes through XDG-TOPLEVEL.CLOSE; the client decides whether to obey, and
+the window leaves its group when it unmaps.  Returns the client, or NIL when it is
+already gone."
+  (let* ((client (overview-entry-client entry))
+         (shell (and client (live-window-p client)
+                     (srv:surface-shell-surface client)))
+         (toplevel (and shell (srv:xdg-surface-role shell))))
+    (when (typep toplevel 'srv:xdg-toplevel)
+      (srv:close-toplevel toplevel)
+      client)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Remembered state
@@ -189,8 +447,8 @@ without drawing them.  Returns WORKSPACE."
 (defun compositor-state (compositor)
   "COMPOSITOR's state as a plist the state file can write.
 
-Each output contributes its name and the name of the workspace it is showing, so a
-restart can show the same workspaces again.  Returns the plist."
+Each output contributes its name and the name of the group its primary region is
+showing, so a restart shows the same groups again.  Returns the plist."
   (make-state
    :outputs (loop for output in (compositor-outputs compositor)
                   for workspace = (output-current-workspace output)
@@ -209,37 +467,36 @@ write fails; callers that must not stop for a disk problem ignore it."
       (write-state path (compositor-state compositor)))))
 
 (defun restore-state (&optional (compositor *compositor*) state)
-  "Show the workspaces COMPOSITOR's state file records and return COMPOSITOR.
+  "Show the groups COMPOSITOR's state file records and return COMPOSITOR.
 
 STATE defaults to the result of reading the compositor's STATE-FILE.  An output whose
-recorded workspace no longer exists keeps the workspace it has, because a renamed or
-removed workspace is not a reason to refuse to start."
+recorded group no longer exists keeps the group it has, because a renamed or removed
+group is not a reason to refuse to start."
   (let ((state (or state
                    (and compositor
                         (compositor-state-file compositor)
                         (read-state (compositor-state-file compositor))))))
     (when state
       (dolist (output (compositor-outputs compositor))
-        (let ((name (state-output-workspace state (output-name output))))
-          (when name
-            (let ((workspace (find name (coerce (output-workspaces output) 'list)
-                                   :key #'workspace-name :test #'string=)))
-              (when (and workspace (not (eq workspace (output-current-workspace output))))
-                (show-workspace (output-current-workspace output) nil)
-                (setf (output-current-workspace output) workspace)
-                (show-workspace workspace t)))))))
+        (let* ((region (output-primary-region output))
+               (name (state-output-workspace state (output-name output)))
+               (group (and region name (region-group region name))))
+          (when (and group (not (eq group (region-selection region))))
+            (show-workspace (region-selection region) nil)
+            (region-select region group)
+            (show-workspace group t)))))
     compositor))
 
 (defun apply-layout (&optional (compositor *compositor*))
-  "Give every output's current workspace its layout at the output's size.
+  "Give every region of every output its selected group's layout.
 
 COMPOSITOR defaults to *COMPOSITOR*.  Windows move at once and clients are asked for
 their slots' sizes; the frame is requested so the new geometry is drawn even though
-no client committed anything.  Returns COMPOSITOR."
+no client committed anything.  A region's rectangle is its own, so a split screen has
+two of these running with different layouts.  Returns COMPOSITOR."
   (dolist (output (compositor-outputs compositor))
-    (let ((workspace (output-current-workspace output)))
-      (when workspace
-        (apply-workspace-layout workspace (output-width output) (output-height output)))))
+    (dolist (region (region-leaves (first (output-regions output))))
+      (region-apply-layout region)))
   (cf:request-frame compositor)
   compositor)
 
@@ -248,8 +505,8 @@ no client committed anything.  Returns COMPOSITOR."
 
 A nested session's window can be resized by its parent, and the framework updates the
 compositor's size while the output's cached layout size stays where it was.  This
-copies the new size to the output and returns true when it changed, so the caller can
-lay the workspace out again."
+copies the new size to the output, resizes its region tree to match and returns true
+when it changed, so the caller can lay the output out again."
   (let ((output (focused-output compositor)))
     (when output
       (let ((width (cf:compositor-width compositor))
@@ -258,78 +515,124 @@ lay the workspace out again."
                      (= height (output-height output)))
           (setf (output-width output) width
                 (output-height output) height)
+          (dolist (region (output-regions output))
+            (region-resize region 0 0 width height))
+          (apply-layout compositor)
           t)))))
 
-(defun switch-workspace (target &optional (compositor *compositor*))
-  "Show TARGET on COMPOSITOR's focused output and return the workspace.
+(defun switch-workspace (target &optional (compositor *compositor*) region)
+  "Show TARGET on REGION of COMPOSITOR and return the group.
 
 TARGET is a WORKSPACE, a name or a symbol naming one, or a zero-based index into the
-output's workspaces.  The windows of the workspace being left are hidden, the new ones are
-shown and laid out, and the new workspace's remembered window takes the keyboard; an
-empty workspace clears it.  Signals an error for a name or index that does not exist,
-because a binding or a script that asks for workspace 12 on a nine-workspace output
-has made a mistake worth hearing about."
-  (let* ((output (focused-output compositor))
-         (old (output-current-workspace output))
+region's groups.  REGION defaults to the focused one.  The clients of the group being
+left are hidden, the new ones are shown and laid out, and the new group's remembered
+window takes the keyboard; an empty group clears it.  Signals an error for a name or
+index that does not exist, because a binding or a script that asks for group 12 on a
+nine-group region has made a mistake worth hearing about."
+  (let* ((region (or region (current-region compositor)))
+         (old (region-selection region))
          (new (etypecase target
                 (workspace target)
-                (integer (or (and (<= 0 target (1- (length (output-workspaces output))))
-                                  (aref (output-workspaces output) target))
-                             (error "no workspace at index ~D on ~A" target (output-name output))))
-                (string (or (workspace-named target compositor)
-                            (error "no workspace named ~S on ~A" target (output-name output))))
-                (symbol (or (workspace-named (string target) compositor)
-                            (error "no workspace named ~S on ~A" target (output-name output)))))))
+                (integer (or (and (<= 0 target (1- (length (region-groups region))))
+                                  (aref (region-groups region) target))
+                             (error "no group at index ~D in ~S" target region)))
+                (string (or (region-group region target)
+                            (error "no group named ~S in ~S" target region)))
+                (symbol (or (region-group region (string target))
+                            (error "no group named ~S in ~S" target region))))))
     (unless (eq old new)
       (when old (show-workspace old nil))
-      (setf (output-current-workspace output) new)
+      (region-select region new)
       (show-workspace new t)
       (apply-layout compositor)
-      (let ((focus (or (workspace-focused new) (first (workspace-windows new)))))
+      (let ((focus (or (workspace-focused new)
+                       (first (remove nil (workspace-shown-windows new))))))
         (cf:focus-surface compositor (and (live-window-p focus) focus)))
       (when (compositor-state-file compositor)
         (ignore-errors (save-state compositor))))
     new))
 
+(defun split-region (region &key (direction :row) (ratio 1/2) grouping layout groups)
+  "Split REGION in two, give each side its own groups and return the new tree.
+
+This is the ultra-wide arrangement: a DWINDLE region on the left, a FLOATING one on the
+right, each with its own groups and its own selection.  The new side copies REGION's
+group names (empty), or takes GROUPS, GROUPING and LAYOUT when given.  The focused
+output's region tree is replaced.  Returns the new tree."
+  (let* ((compositor *compositor*)
+         (output (or (region-output region)
+                     (and compositor (focused-output compositor))))
+         (tree (first (output-regions output)))
+         (new-tree (region-split-area tree
+                                      :region region
+                                      :direction direction :ratio ratio
+                                      :grouping grouping :layout layout
+                                      :groups groups)))
+    (setf (output-regions output) (list new-tree))
+    new-tree))
+
 ;;; ---------------------------------------------------------------------------
 ;;; Focus
 ;;; ---------------------------------------------------------------------------
 
+(defun region-window-list (region)
+  "The clients REGION's selected group holds, live ones first, in layout order."
+  (let ((selection (region-selection region)))
+    (and selection
+         (remove-if-not #'live-window-p (workspace-windows selection)))))
+
 (defun focus-window (&key (direction :next) (compositor *compositor*))
-  "Focus the next or previous window of the current workspace and return it.
+  "Focus the next or previous client of the current group and return it.
 
 DIRECTION is :NEXT (the default) or :PREVIOUS and wraps at either end, so two keys
-visit every window without a separate first or last command.  The window is raised
-with its popups, takes the keyboard, and a frame is requested.  Returns the focused
-window, or NIL when the workspace has none."
-  (let* ((workspace (current-workspace compositor))
-         (windows (and workspace
-                       (remove-if-not #'live-window-p (workspace-windows workspace)))))
+visit every window without a separate first or last command.  A client that is a tab
+beside the focused one becomes the frame's shown tab, so this is also how tabs are
+cycled.  The window is raised with its popups, takes the keyboard, and a frame is
+requested.  Returns the focused window, or NIL when the group has none."
+  (let* ((region (current-region compositor))
+         (workspace (and region (region-selection region)))
+         (windows (and workspace (region-window-list region))))
     (when windows
       (let* ((current (and workspace (workspace-focused workspace)))
              (index (or (position current windows :test #'eq) 0))
              (step (ecase direction (:next 1) (:previous -1)))
              (target (nth (mod (+ index step) (length windows)) windows)))
         (workspace-focus-window workspace target)
-        (let ((node (cf:surface-scene-node target)))
+        (let ((node (scene-node target)))
           (when node (cf:raise-window-with-popups compositor node)))
         (cf:focus-surface compositor target)
         (cf:request-frame compositor)
         target))))
 
 (defun focus-next-window (&optional (compositor *compositor*))
-  "Focus the next window of the current workspace and return it.
+  "Focus the next window of the current group and return it.
 
 COMPOSITOR defaults to *COMPOSITOR*.  This is the command a binding calls; it is the
 same path as FOCUS-WINDOW with :DIRECTION :NEXT."
   (focus-window :direction :next :compositor compositor))
 
 (defun focus-previous-window (&optional (compositor *compositor*))
-  "Focus the previous window of the current workspace and return it.
+  "Focus the previous window of the current group and return it.
 
 COMPOSITOR defaults to *COMPOSITOR*.  This is the command a binding calls; it is the
 same path as FOCUS-WINDOW with :DIRECTION :PREVIOUS."
   (focus-window :direction :previous :compositor compositor))
+
+(defun rotate-frame (&key (direction :next) (compositor *compositor*))
+  "Show the next or previous tab of the focused client's frame and return the client.
+
+DIRECTION is :NEXT or :PREVIOUS.  A frame with one client rotates to itself, so the
+command is a no-op there rather than an error.  Returns NIL when the focused region
+has no focused client."
+  (let* ((region (current-region compositor))
+         (workspace (and region (region-selection region)))
+         (client (and workspace (workspace-focused workspace))))
+    (when (and client workspace)
+      (let ((shown (workspace-rotate-frame workspace :direction direction)))
+        (when shown
+          (cf:focus-surface compositor (and (live-window-p shown) shown))
+          (apply-layout compositor)
+          shown)))))
 
 (defun quit (&optional (compositor *compositor*))
   "Ask COMPOSITOR to stop at the end of the current cycle.
@@ -349,9 +652,12 @@ signal takes."
   "Install coppice's default bindings and return COMPOSITOR.
 
 Alt+Escape stops the compositor.  Alt+j and Alt+k focus the next and previous window.
-Alt along with a digit from 1 to 9 shows that workspace.  The workspace bindings stop
-at the number of workspaces the output actually has, so a key that would name a
-workspace nobody created is never bound."
+Alt along with a digit from 1 to 9 shows that group.  The group bindings stop at the
+number of groups the focused region actually has, so a key that would name a group
+nobody created is never bound.  Alt+Tab is left to the framework's window switcher;
+the tab command (ROTATE-FRAME) is a function a configuration binds, not a default,
+because which frames are tabbed is a user's structure and not a policy this file can
+guess."
   (cf:add-keybinding compositor "Escape"
                      (lambda () (cf:stop-compositor compositor))
                      :modifiers input:+modifier-mod1+
@@ -364,14 +670,14 @@ workspace nobody created is never bound."
                      (lambda () (focus-window :direction :previous :compositor compositor))
                      :modifiers input:+modifier-mod1+
                      :description "focus previous window")
-  (loop for index below (length (output-workspaces (focused-output compositor)))
+  (loop for index below (length (region-groups (current-region compositor)))
         for key = (format nil "~D" (1+ index))
         do (let ((index index))
              (cf:add-keybinding compositor key
                                 (lambda ()
                                   (switch-workspace index compositor))
                                 :modifiers input:+modifier-mod1+
-                                :description (format nil "workspace ~D" (1+ index)))))
+                                :description (format nil "group ~D" (1+ index)))))
   compositor)
 
 ;;; ---------------------------------------------------------------------------
@@ -379,20 +685,22 @@ workspace nobody created is never bound."
 ;;; ---------------------------------------------------------------------------
 
 (defun prune-workspaces (&optional (compositor *compositor*))
-  "Drop windows that have been destroyed or unmapped from every workspace.
+  "Drop clients that have been destroyed or unmapped from every group.
 
-The framework prunes its scene during the render pass, so a closed window is gone
-from the draw list but still in the workspace that placed it.  This is the matching
-half: a workspace that remembered a dead surface would keep a slot for it, and the
-layout would leave a hole where a window used to be.  Returns true when something was
+The framework prunes its scene during the render pass, so a closed window is gone from
+the draw list but still in the group that placed it.  This is the matching half: a
+group that remembered a dead surface would keep a slot for it, and the layout would
+leave a hole where a window used to be.  Every region's every group is checked,
+because a :TAGS client may be in several at once.  Returns true when something was
 removed."
   (let ((removed nil))
     (dolist (output (compositor-outputs compositor))
-      (dolist (workspace (coerce (output-workspaces output) 'list))
-        (dolist (window (copy-list (workspace-windows workspace)))
-          (unless (live-window-p window)
-            (workspace-remove-window workspace window)
-            (setf removed t)))))
+      (dolist (region (region-leaves (first (output-regions output))))
+        (dolist (workspace (coerce (region-groups region) 'list))
+          (dolist (window (copy-list (workspace-windows workspace)))
+            (unless (live-window-p window)
+              (workspace-remove-window workspace window)
+              (setf removed t))))))
     removed))
 
 ;;; ---------------------------------------------------------------------------
@@ -400,20 +708,22 @@ removed."
 ;;; ---------------------------------------------------------------------------
 
 (defmethod cf:on-new-toplevel ((compositor coppice-compositor) surface)
-  "Put a newly mapped window at the end of the current workspace.
+  "Put a newly mapped window into the current region's selected group.
 
-The window joins the focused output's current workspace, which lays it out at once;
-it is raised, takes the keyboard, and a frame is requested.  Returns its scene node.
-A window that maps while its workspace is hidden is placed by that workspace when it
-is next shown; the current one is the common case and the only one this policy
-chooses."
+The window joins the frame the group is set up to fill -- an empty frame the user
+focused, or a new one by the layout's rule -- is raised, takes the keyboard, and a
+frame is requested.  Returns its scene node.  A window that maps while its group is
+hidden is placed by that group when it is next shown; the current group is the common
+case and the only one this policy chooses."
   (let ((node (call-next-method))
-        (workspace (current-workspace compositor)))
-    (when workspace
-      (workspace-add-window workspace surface)
-      (apply-layout compositor)
-      (setf (scene:node-visible-p node) t)
-      (cf:raise-window-with-popups compositor node)
-      (cf:focus-surface compositor surface)
+        (region (current-region compositor)))
+    (when region
+      (assign-client :client surface :region region
+                     :group (region-selection region)
+                     :compositor compositor)
+      (let ((shown (scene-node surface)))
+        (when shown
+          (setf (scene:node-visible-p shown) t)
+          (cf:raise-window-with-popups compositor shown)))
       (cf:request-frame compositor))
     node))

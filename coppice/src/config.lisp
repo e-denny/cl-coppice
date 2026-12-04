@@ -199,11 +199,13 @@ Signals CONFIG-ERROR for a missing file and for any reader error."
 ;;; The schema
 ;;; ---------------------------------------------------------------------------
 
-(defparameter *layout-types* '(:master :master-stack)
+(defparameter *layout-types* '(:master :master-stack :dwindle :floating)
   "The layout types a configuration may name.
 
 :MASTER and :MASTER-STACK are the same layout; both spellings are accepted so that a
-config file can say whichever reads better.")
+config file can say whichever reads better.  :DWINDLE follows the frame tree's own
+splits and :FLOATING leaves each frame where the user put it; the master options
+(:master-count, :master-ratio) mean nothing to those two and are ignored.")
 
 (defparameter *layout-keys*
   '((:master-count . positive-integer)
@@ -491,7 +493,8 @@ does not allow."
         (ecase (intern (string-upcase section-name) :keyword)
           (:layout
            (list :kind :layout :line line
-                 :spec (list :master-count (getf options :master-count 1)
+                 :spec (list :type (second argument-values)
+                             :master-count (getf options :master-count 1)
                              :master-ratio (getf options :master-ratio 0.55)
                              :gaps (getf options :gaps 0)
                              :margin (getf options :margin 0))))
@@ -505,7 +508,8 @@ does not allow."
                             :got workspace))
              (list :kind :workspace-layout :line line
                  :workspace workspace
-                 :spec (list :master-count (getf options :master-count 1)
+                 :spec (list :type (second argument-values)
+                             :master-count (getf options :master-count 1)
                              :master-ratio (getf options :master-ratio 0.55)
                              :gaps (getf options :gaps 0)
                              :margin (getf options :margin 0)))))
@@ -625,12 +629,22 @@ workspaces the session will create, for the referential check."
 ;;; ---------------------------------------------------------------------------
 
 (defun layout-from-spec (spec)
-  "A MASTER-STACK layout from SPEC, a plist of layout options."
-  (make-master-stack-layout
-   :master-count (getf spec :master-count 1)
-   :master-ratio (getf spec :master-ratio 0.55)
-   :gap (getf spec :gaps 0)
-   :margin (getf spec :margin 0)))
+  "The layout SPEC describes, as an object.
+
+SPEC is a plist of layout options whose :TYPE is one of *LAYOUT-TYPES*.  A MASTER or
+MASTER-STACK spec becomes master and stack with its count and ratio; DWINDLE and
+FLOATING take only the gaps and the margin, because neither has a master column."
+  (ecase (getf spec :type :master)
+    ((:master :master-stack)
+     (make-master-stack-layout
+      :master-count (getf spec :master-count 1)
+      :master-ratio (getf spec :master-ratio 0.55)
+      :gap (getf spec :gaps 0)
+      :margin (getf spec :margin 0)))
+    (:dwindle
+     (make-dwindle-layout :gap (getf spec :gaps 0) :margin (getf spec :margin 0)))
+    (:floating
+     (make-floating-layout :gap (getf spec :gaps 0) :margin (getf spec :margin 0)))))
 
 (defun apply-config (compositor config)
   "Apply CONFIG to COMPOSITOR and return COMPOSITOR.
