@@ -590,7 +590,7 @@ WL_COMPOSITOR.CREATE_SURFACE makes in a real session."
   (with-coppice (compositor :width 1200 :height 600)
     (multiple-value-bind (surface) (fake-window compositor)
       (let* ((region (coppice:current-region compositor))
-             (tree (coppice:split-region region :direction :row :ratio 1/2))
+             (tree (coppice:split-region :region region :direction :row :ratio 1/2))
              (right (second (coppice:region-leaves tree)))
              (right-group (coppice:region-selection right)))
         (ok (= 2 (length (coppice:screens compositor)))
@@ -666,7 +666,7 @@ WL_COMPOSITOR.CREATE_SURFACE makes in a real session."
   (with-coppice (compositor :width 1200 :height 600)
     (multiple-value-bind (surface) (fake-window compositor)
       (let* ((region (coppice:current-region compositor))
-             (tree (coppice:split-region region :direction :row :ratio 1/2))
+             (tree (coppice:split-region :region region :direction :row :ratio 1/2))
              (right (second (coppice:region-leaves tree)))
              (left (first (coppice:region-leaves tree)))
              (entry (find-if (lambda (entry)
@@ -840,7 +840,8 @@ WL_COMPOSITOR.CREATE_SURFACE makes in a real session."
 
 (defun split-two-ways (compositor &key (ratio 1/2))
   "Split COMPOSITOR's output into two regions side by side and return the tree."
-  (coppice:split-region (coppice:current-region compositor)
+  (coppice:split-region :region (coppice:current-region compositor)
+                        :compositor compositor
                         :direction :row :ratio ratio))
 
 (deftest super-drag-moves-a-region-boundary
@@ -886,7 +887,7 @@ WL_COMPOSITOR.CREATE_SURFACE makes in a real session."
   (with-coppice (compositor :width 800 :height 600 :workspace-count 2)
     (let* ((tree (split-two-ways compositor))
            (right (second (coppice:region-leaves tree)))
-           (inner (coppice:split-region right :direction :column :ratio 1/2)))
+           (inner (coppice:split-region :region right :direction :column :ratio 1/2)))
       (declare (ignore tree))
       (let ((leaves (coppice:region-leaves inner)))
         (ok (= 300 (coppice:region-height (second leaves)))
@@ -1137,3 +1138,29 @@ WL_COMPOSITOR.CREATE_SURFACE makes in a real session."
           "and the column is that wide")
       (cf:inject-pointer-button compositor :left :released)
       (cf:inject-key compositor "Super_L" :released))))
+
+(deftest a-config-binding-can-walk-the-windows
+  (with-coppice (compositor :width 800 :height 600 :workspace-count 2)
+    (let* ((directory (make-test-directory))
+           (path (merge-pathnames "bindings.lisp" directory)))
+      (unwind-protect
+           (progn
+             (with-open-file (stream path :direction :output :if-exists :supersede
+                                          :if-does-not-exist :create)
+               (write-string "(bind \"Super+n\" (focus-window :direction :next))" stream))
+             (multiple-value-bind (first-surface) (fake-window compositor)
+               (multiple-value-bind (second-surface) (fake-window compositor)
+                 (let ((group (coppice:current-workspace compositor)))
+                   (coppice:apply-config
+                    compositor
+                    (coppice:parse-config path :known-workspaces '("1" "2")))
+                   (ok (eq second-surface (coppice:workspace-focused group))
+                       "the second window has the keyboard")
+                   (cf:inject-key compositor "Super_L" :pressed)
+                   (ok (eq t (cf:inject-key compositor "n" :pressed))
+                       "the binding consumed the key")
+                   (cf:inject-key compositor "n" :released)
+                   (cf:inject-key compositor "Super_L" :released)
+                   (ok (eq first-surface (coppice:workspace-focused group))
+                       "and the command moved the focus to the other window")))))
+        (ignore-errors (uiop:delete-directory-tree (pathname directory) :validate t))))))

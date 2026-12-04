@@ -591,14 +591,16 @@ nine-group region has made a mistake worth hearing about."
         (ignore-errors (save-state compositor))))
     new))
 
-(defun split-region (region &key (direction :row) (ratio 1/2) grouping layout groups)
+(defun split-region (&key region (direction :row) (ratio 1/2) grouping layout groups
+                          (compositor *compositor*))
   "Split REGION in two, give each side its own groups and return the new tree.
 
-This is the ultra-wide arrangement: a DWINDLE region on the left, a FLOATING one on the
-right, each with its own groups and its own selection.  The new side copies REGION's
-group names (empty), or takes GROUPS, GROUPING and LAYOUT when given.  The focused
-output's region tree is replaced.  Returns the new tree."
-  (let* ((compositor *compositor*)
+REGION defaults to the focused one, which is what a binding means by splitting the screen
+when it names no side.  This is the ultra-wide arrangement: a DWINDLE region on the left, a
+FLOATING one on the right, each with its own groups and its own selection.  The new side
+copies REGION's group names (empty), or takes GROUPS, GROUPING and LAYOUT when given.  The
+focused output's region tree is replaced.  Returns the new tree."
+  (let* ((region (or region (current-region compositor)))
          (output (or (region-output region)
                      (and compositor (focused-output compositor))))
          (tree (first (output-regions output)))

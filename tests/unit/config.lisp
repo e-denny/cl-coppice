@@ -526,3 +526,56 @@ When HINT is given, the condition's hint must contain it."
 (deftest a-binding-may-cancel-a-drag
   (ok (parse-text "(bind \"Super+Escape\" (end-grab))")
       "end-grab is a command a configuration may bind"))
+
+;;; ---------------------------------------------------------------------------
+;;; Commands that take keyword arguments
+;;; ---------------------------------------------------------------------------
+
+(deftest a-binding-action-can-name-keyword-arguments
+  (ok (parse-text "(bind \"Super+r\" (rotate-frame :direction :next))")
+      "rotate-frame takes a direction and nothing else")
+  (ok (parse-text "(bind \"Super+s\" (split-region :direction :row :ratio 1/2))")
+      "split-region takes a direction and a ratio")
+  (ok (parse-text "(bind \"Super+f\" (focus-window :direction :previous))")
+      "focus-window takes a direction")
+  (ok (parse-text "(bind \"Super+1\" (switch-workspace \"1\"))")
+      "a command with no keys still takes its positional argument"))
+
+(deftest a-command-option-is-checked-with-its-type
+  (check-fails "(bind \"Super+r\" (rotate-frame :direction :sideways))"
+               :hint ":NEXT")
+  (check-fails "(bind \"Super+s\" (split-region :direction :diagonal))"
+               :hint ":ROW")
+  (check-fails "(bind \"Super+s\" (split-region :ratio 2))"
+               :hint "0.6")
+  (check-fails "(bind \"Super+s\" (split-region :grouping :spaces))"
+               :hint ":TAGS"))
+
+(deftest a-command-names-the-options-it-does-not-take
+  (let ((condition (check-fails "(bind \"Super+r\" (rotate-frame :directions :next))")))
+    (ok (search "DIRECTION" (or (coppice:config-error-hint condition) "")
+                :test #'char-equal)
+        "the unknown key names the close one"))
+  (check-fails "(bind \"Super+1\" (switch-workspace \"1\" :direction :next))"))
+
+(deftest a-command-option-needs-a-value
+  (check-fails "(bind \"Super+r\" (rotate-frame :direction))"))
+
+(deftest a-binding-with-a-keyword-argument-runs-the-command
+  (with-compositor (compositor)
+    (with-directory (directory)
+      (let* ((path (write-config directory
+                                 "(bind \"Super+s\" (split-region :direction :row :ratio 1/2))"))
+             (config (coppice:parse-config path :known-workspaces '("1" "2" "3"))))
+        (coppice:apply-config compositor config)
+        (ok (= 1 (length (coppice:screens compositor)))
+            "the screen is one region before the key")
+        (cf:inject-key compositor "Super_L" :pressed)
+        (ok (eq t (cf:inject-key compositor "s" :pressed))
+            "the binding consumed the key")
+        (cf:inject-key compositor "s" :released)
+        (cf:inject-key compositor "Super_L" :released)
+        (let ((regions (coppice:screens compositor)))
+          (ok (= 2 (length regions)) "the command split the screen")
+          (ok (= 400 (coppice:region-width (first regions)))
+              "at the ratio the binding named"))))))

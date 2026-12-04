@@ -281,17 +281,28 @@ Matching in the compositor is exact on the modifier mask, so the order names app
 does not matter; the last name in a key specification is the key itself.")
 
 (defparameter *command-schema*
-  '(("QUIT" :function coppice:quit :arguments ())
+  '(("QUIT" :function coppice:quit :arguments () :keys ())
     ("SWITCH-WORKSPACE" :function coppice:switch-workspace
-     :arguments (workspace))
-    ("FOCUS-NEXT-WINDOW" :function coppice:focus-next-window :arguments ())
-    ("FOCUS-PREVIOUS-WINDOW" :function coppice:focus-previous-window :arguments ())
-    ("END-GRAB" :function coppice:end-grab :arguments ()))
+     :arguments (workspace) :keys ())
+    ("FOCUS-NEXT-WINDOW" :function coppice:focus-next-window :arguments () :keys ())
+    ("FOCUS-PREVIOUS-WINDOW" :function coppice:focus-previous-window :arguments () :keys ())
+    ("FOCUS-WINDOW" :function coppice:focus-window
+     :arguments () :keys ((:direction . step-direction)))
+    ("ROTATE-FRAME" :function coppice:rotate-frame
+     :arguments () :keys ((:direction . step-direction)))
+    ("SPLIT-REGION" :function coppice:split-region
+     :arguments ()
+     :keys ((:direction . split-direction) (:ratio . ratio) (:grouping . grouping)))
+    ("END-GRAB" :function coppice:end-grab :arguments () :keys ()))
   "The commands a binding action may call.
 
-An action is `(COMMAND ARGUMENT...)`, and the command must be one of these with the
-argument count its entry lists.  A command form is data until APPLY-CONFIG turns it
-into a closure, which is what keeps a config file from being code.")
+An action is `(COMMAND ARGUMENT... :KEY VALUE ...)`: the positional arguments are what
+the command needs to be told, and the keyword arguments are what it may also be told --
+(DIRECTION :NEXT), (RATIO 1/2).  The command must be one of these with the argument
+count its :ARGUMENTS lists and only the keys its :KEYS lists, each checked against the
+same types a section's values are.  A command form is data until APPLY-CONFIG turns it
+into a closure, which is what keeps a config file from being code; an argument that
+names a group is checked against the group names the session and the file declare.")
 
 ;;; ---------------------------------------------------------------------------
 ;;; Suggestions and small checks
@@ -424,7 +435,12 @@ was found, and FILE and LINE locate it for the report."
          (wrong "a non-negative integer"))
        value)
       (ratio
-       (unless (and (realp value) (<= 0.1 value 0.9)) (wrong "a number from 0.1 to 0.9"))
+       (unless (and (realp value) (<= 0.1 value 0.9))
+         (config-fail (format nil "~A ~A must be a number from 0.1 to 0.9, not ~S"
+                              key section value)
+                      :file file :line line
+                      :expected "a share from 0.1 to 0.9" :got value
+                      :hint "a share such as 0.6 or 1/2"))
        (coerce value 'single-float))
       (grouping
        (let ((keyword (and (name-string value)
@@ -467,6 +483,16 @@ was found, and FILE and LINE locate it for the report."
                                  :file file :line line
                                  :expected "distinct group names" :got value))
          names))
+      (step-direction
+       (let ((keyword (and (name-string value)
+                           (intern (string-upcase (name-string value)) :keyword))))
+         (unless (member keyword '(:next :previous))
+           (config-fail (format nil "~A ~A must be :NEXT or :PREVIOUS, not ~S"
+                                key section value)
+                        :file file :line line
+                        :expected "one of :NEXT, :PREVIOUS" :got value
+                        :hint (enumeration-hint value '(":NEXT" ":PREVIOUS"))))
+         keyword))
       (split-direction
        (let ((keyword (and (name-string value)
                            (intern (string-upcase (name-string value)) :keyword))))
@@ -493,12 +519,46 @@ was found, and FILE and LINE locate it for the report."
       (key-spec (progn (check-key-spec value file line) value))
       (command-form value))))
 
+(defun check-command-options (options allowed name file line)
+  "Check OPTIONS, the keyword arguments of a command form, against ALLOWED.
+
+ALLOWED is the alist of keys and types the command declares in *COMMAND-SCHEMA*.  An odd
+list, a non-keyword and an unknown key are CONFIG-ERRORS, and an unknown key names the
+closest known one.  Returns the checked plist, in the order the file wrote it."
+  (unless (evenp (length options))
+    (config-fail (format nil "~A has a key with no value" name)
+                 :file file :line line :form options
+                 :expected "keyword/value pairs" :got options))
+  (let ((checked '()))
+    (loop for (key value) on options by #'cddr
+          do (unless (keywordp key)
+               (config-fail (format nil "~A's options are keywords, and ~S is not one"
+                                    name key)
+                            :file file :line line :expected "a keyword" :got key))
+             (let ((type (cdr (assoc key allowed))))
+               (unless type
+                 (config-fail (format nil "~A takes no option ~S" name key)
+                              :file file :line line
+                              :expected (mapcar #'car allowed) :got key
+                              :hint (let ((close (closest-name
+                                                  (symbol-name key)
+                                                  (mapcar (lambda (pair)
+                                                            (symbol-name (car pair)))
+                                                          allowed))))
+                                      (and close (format nil "did you mean :~A?"
+                                                         (string-downcase close))))))
+               (push key checked)
+               (push (check-value type value name key file line) checked)))
+    (nreverse checked)))
+
 (defun check-command (form known-workspaces file line)
   "Check that FORM is an allowed command form and return its function and arguments.
 
 KNOWN-WORKSPACES, when non-NIL, is the list of workspace names that exist, so that a
-:SWITCH-WORKSPACE argument can be checked against them.  Returns two values, the
-function designator and the argument list."
+:SWITCH-WORKSPACE argument can be checked against them.  The form is the command, its
+positional arguments and then its keyword arguments -- (ROTATE-FRAME :DIRECTION :NEXT) --
+each checked against what the command declares.  Returns three values, the function
+designator, the positional argument list and the checked keyword plist."
   (unless (and (config:proper-list-p form) (consp form) (symbolp (first form)))
     (config-fail "a binding action must be a command form such as (quit)"
                  :file file :line line :expected "a command form" :got form))
@@ -511,12 +571,14 @@ function designator and the argument list."
                    :got (first form)
                    :hint (let ((close (closest-name name (mapcar #'first *command-schema*))))
                            (and close (format nil "did you mean ~A?" close)))))
-    (let ((arguments (rest form))
-          (validators (getf (rest entry) :arguments)))
-      (unless (= (length arguments) (length validators))
+    (let* ((given (rest form))
+           (validators (getf (rest entry) :arguments))
+           (arguments (subseq given 0 (min (length given) (length validators))))
+           (options (nthcdr (length validators) given)))
+      (unless (>= (length given) (length validators))
         (config-fail (format nil "~A takes ~D argument~:P, not ~D"
-                             name (length validators) (length arguments))
-                     :file file :line line :expected validators :got arguments))
+                             name (length validators) (length given))
+                     :file file :line line :expected validators :got given))
       (loop for argument in arguments
             for validator in validators
             do (ecase validator
@@ -540,7 +602,10 @@ function designator and the argument list."
                     (t (config-fail "a workspace argument is a name or an index"
                                     :file file :line line
                                     :expected "a string or an integer" :got argument))))))
-      (values (getf (rest entry) :function) arguments))))
+      (values (getf (rest entry) :function)
+              arguments
+              (check-command-options options (getf (rest entry) :keys)
+                                     name file line)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Parsing
@@ -764,11 +829,11 @@ anything the schema does not allow."
           (:bind
            (multiple-value-bind (modifiers key-name)
                (check-key-spec (first argument-values) file line)
-             (multiple-value-bind (function arguments)
+             (multiple-value-bind (function arguments keys)
                  (check-command (second argument-values) known-workspaces file line)
                (list :kind :bind :line line
                      :key key-name :modifiers modifiers
-                     :function function :arguments arguments
+                     :function function :arguments arguments :keys keys
                      :description (string-downcase
                                    (symbol-name (first (second argument-values)))))))))))))
 
@@ -1013,10 +1078,12 @@ exactly once."
                       (config-fail (format nil "~S is bound more than once" key)
                                    :file file :line line :form form))
                     (let ((function (getf section :function))
-                          (arguments (copy-list (getf section :arguments))))
-                      (push (make-config-binding key modifiers
-                                                 (lambda () (apply function arguments))
-                                                 (getf section :description))
+                          (arguments (copy-list (getf section :arguments)))
+                          (keys (copy-list (getf section :keys))))
+                      (push (make-config-binding
+                             key modifiers
+                             (lambda () (apply function (append arguments keys)))
+                             (getf section :description))
                             bindings))))))
       (multiple-value-bind (tree group-layouts)
           (check-region-forms regions splits group-sections file)
