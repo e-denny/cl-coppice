@@ -177,7 +177,9 @@ What exists:
   `workspace-layout`, `region`, `split`, `group`, `rule` and `bind` sections are supported
   today --
   a region describes a leaf, a split joins two of them into the screen's tree and a group
-  gives one group its own layout, with the tree checked as a whole (D149), a rule names a
+  gives one group its own layout, with the tree checked as a whole (D149), an `(output ...)`
+  block gives one output its own tree -- named after the connector a VT session programmed --
+  and an output the file does not name keeps a one-region screen (D162), a rule names a
   window by its application id or title and says which region, group or floating frame it
   belongs in (D157), and a binding's
   action may pass keyword arguments, name a region or a group and step a divider's value, so

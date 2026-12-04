@@ -586,7 +586,11 @@ Layouts
 - [x] per-group layout on top of the region's: a group carries its own rule, and a
       `(workspace-layout ...)` by group name reaches both sides of a split; group names and
       switching (D148, D149)
-- [ ] per-output regions: a tree named separately for each output
+- [x] per-output regions: an `(output "eDP-1" ...)` block gives one output its own tree,
+      named after the connector a VT session programmed; an output the file does not name
+      keeps a one-region screen, and a rule may name an output (D162)
+- [ ] an output name a binding can use, and hotplug: a second output added to a running
+      session gets a tree when the configuration is applied again, not when it appears
 - [ ] hotplug restore of group→output mapping, and a region tree in the state file
 - [x] config sections for a split screen and for a tag set: `(region ...)`, `(split ...)` and
       `(group ...)`, checked together as one tree (D149)

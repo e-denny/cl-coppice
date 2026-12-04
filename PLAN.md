@@ -997,9 +997,11 @@ gestures -- a replaceable compositor cursor image that can outrank a client's (D
 the keys that move and resize a floating window, a nudge landing on the region's edge when
 it comes within the pointer's own tolerance of it (D160), and the overview drawn as a grid of
 every group of every region -- each arrangement scaled into its tile, a picture of each
-window, and keys, click, drag and a close box acting on what is drawn (D161): 113
-tests across the nine slices, 67 more in these six, suite at 869.  Not implemented: a tree
-named separately for each output (there is no `(output ...)` section yet), an argument type
+window, and keys, click, drag and a close box acting on what is drawn (D161), and the
+per-output `(output ...)` block that divides each screen its own way, named after the
+connector a VT session programmed (D162): 113
+tests across the nine slices, 80 more in these seven, suite at 882.  Not implemented: an
+output name a binding can use and hotplug for a second output, an argument type
 that names a client or an overview entry, a dragged `master-count`, a themed cursor and
 `cursor-shape-v1`, snapping to another window's edge or to a grid, a default key for a
 floating window, a rule that names an output, a size

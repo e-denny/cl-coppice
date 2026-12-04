@@ -452,6 +452,32 @@ own, so the screen's division is the same tree the compositor resizes when the o
 changes size, and a split still has no gap (D143).  The sections may appear in any order;
 the tree is checked once the whole file has been read.
 
+An `(output ...)` block holds one output's share of those sections, so two screens can be
+divided differently (D162).  Its one argument is the output's name -- a DRM session names its
+output after the connector it programmed, `eDP-1` or `HDMI-A-1`, and a headless or nested
+session calls it `output-1` -- and its body is checked as that output's one tree, by the
+same rule a whole file obeys:
+
+```lisp
+(output "eDP-1"                                   ; the laptop panel
+  (region main :groups ("1" "2" "3"))
+  (region aux :layout :dwindle)
+  (split :row 0.7 main aux))
+
+(output "HDMI-A-1" (region main :groups ("1" "2") :layout :scrolling))
+```
+
+With no `(output ...)` block the top-level regions are one tree that describes every output,
+as before; a file may not do both, because this dialect has one answer per output.  An output
+the file does not name keeps a one-region screen with the groups it already had, so a file
+written for a docked machine still starts on a laptop.  A rule may name an output, and its
+region then means that output's region:
+
+```lisp
+(rule :app-id "mpv" :output "HDMI-A-1")             ; play on the big screen
+(rule :app-id "org.gnome.Nautilus" :output "eDP-1" :region "aux")
+```
+
 ```lisp
 ;; Two arrangements on one screen: dwindle left with desktops, floating right with tags.
 (region :left  :grouping :desktops :lifecycle :fixed
@@ -488,8 +514,9 @@ the tree is checked once the whole file has been read.
   split may only name a region the file declares, and the split sections must join into one
   tree.  A split's operands are region names or nested splits, which is how three regions
   become one tree.
-- Every output is divided the way the file says, with its own region objects sized to that
-  output.  Naming a different tree per output is not implemented.
+- Every output gets its own region objects, sized to that output.  A file with no
+  `(output ...)` block divides every output the same way; a file with blocks divides each
+  named output its own way and leaves an unnamed one on a one-region screen.
 - A `:dynamic` region prunes as D147 says, and a group declared by `:groups` or `(group ...)`
   is a seed like any other: it can be removed once it is empty, unselected and above the
   minimum.  A region that must keep an empty group needs a larger `:minimum`, or `:fixed`.
@@ -509,7 +536,9 @@ what the window calls itself -- and says where it belongs:
 ```
 
 `:region` sends the window to a named side of a split even when another region has the
-keyboard, which is the point of writing a rule; the first rule in file order that matches
+keyboard, which is the point of writing a rule, and `:output` sends it to another screen --
+the region name is then looked up on that output, so two outputs may each have a `main`.  An
+output or region name the session does not have is ignored; the first rule in file order that matches
 decides and a later one never overrides it, so a specific rule belongs above a general one.
 `:workspace` names a group of the destination region and falls back to the group the region is
 showing; `:layout` is given to that group, which is per-group state, so the next window the rule
@@ -586,7 +615,7 @@ overview key is
 bound by default: the built-in set stays small, and these are for a file to pick, such as
 `(bind "Super+o" (overview-toggle))`.
 
-What exists today (D142-D161): the model, the commands and the configuration.  `(screens)`,
+What exists today (D142-D162): the model, the commands and the configuration.  `(screens)`,
 `(workspaces)`, `(overview)`, `(overview-frames)`, `(split-region ...)`,
 `(workspace-split-frame ...)`, `(workspace-focus-frame ...)`,
 `(workspace-add-window group client :frame frame :float t)`, `(workspace-tiled-frames ...)`,
@@ -594,20 +623,23 @@ What exists today (D142-D161): the model, the commands and the configuration.  `
 `(move-client ...)`, `(matching-rule ...)`, `(end-grab)`, the group lifecycle
 (`(region-add-group ...)`, `(region-remove-group ...)`, `(region-prune-groups ...)`,
 `(region-ensure-empty-ahead ...)`, `(switch-workspace :next)`), every layout type in the
-registry as a `(layout ...)` type, the `region`, `split`, `group` and `rule` sections that
-build and populate the tree, the pointer drag of a region split's line and of a group's lines
+registry as a `(layout ...)` type, the `region`, `split`, `group`, `output` and `rule`
+sections that build and populate the tree, the pointer drag of a region split's line and of a group's lines
 under dwindle, master/stack and scrolling, the bindings that name a region, a group or a step
 (D150-D154), the floating frame, the rules that fill it, the drag that moves and resizes
 it (D156-D158), the keys that nudge and resize it with snapping to the region's edge
 (D160), and the overview, drawn as a grid of every group with pictures and drop targets and
-chosen by keys, click, drag or a close box (D161).  What does not: a themed cursor or `cursor-shape-v1`, so
+chosen by keys, click, drag or a close box (D161), and a tree per output, named after the
+connector the session programmed, with an unnamed output left on a one-region screen (D162).
+What does not: a themed cursor or `cursor-shape-v1`, so
 a client cannot ask for an arrow of its own, a way to name a client or an overview entry, so
 the drag and the overview's commands stay REPL calls, a dragged `master-count` (a count is discrete, not a line), snapping to another
 window's edge or to a grid, a default key for moving a floating window or for the overview, a
 tab strip in an overview tile (a stacked frame shows only its shown tab), a titled frame, an
 animation or a drag ghost, a tiled grid that paginates, the overview opening when a window
 closes behind it, `:reapply`,
-a rule that names an output, a size or a layer surface, a state file that remembers a region
+a rule that names a size or a layer surface, a region name that a binding can qualify by
+output, a state file that remembers a region
 tree -- structure belongs to the configuration, so a restart rebuilds it from the file -- and a
 session with two outputs walked on a real card.
 
