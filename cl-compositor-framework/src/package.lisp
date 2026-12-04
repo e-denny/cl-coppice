@@ -1836,6 +1836,9 @@ defines it.")
    #:update-pointer
    #:on-pointer-button
    #:on-pointer-motion
+   ;; The modal-overlay seam, asked before a grab or a binding: a compositor's own
+   ;; overlay answers it, as the framework's switcher does.
+   #:switcher-key
    #:window-node-p
    #:surface-scene-node
    #:compositor-grab

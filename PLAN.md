@@ -995,14 +995,16 @@ Super-drag that moves and resizes a floating window, with a client's own move or
 request ending as the same rectangle (D158), the pointer shape that announces those
 gestures -- a replaceable compositor cursor image that can outrank a client's (D159) -- and
 the keys that move and resize a floating window, a nudge landing on the region's edge when
-it comes within the pointer's own tolerance of it (D160): 113
-tests across the nine slices, 50 more in these five, suite at 852.  Not implemented: a tree
+it comes within the pointer's own tolerance of it (D160), and the overview drawn as a grid of
+every group of every region -- each arrangement scaled into its tile, a picture of each
+window, and keys, click, drag and a close box acting on what is drawn (D161): 113
+tests across the nine slices, 67 more in these six, suite at 869.  Not implemented: a tree
 named separately for each output (there is no `(output ...)` section yet), an argument type
 that names a client or an overview entry, a dragged `master-count`, a themed cursor and
 `cursor-shape-v1`, snapping to another window's edge or to a grid, a default key for a
 floating window, a rule that names an output, a size
-or a layer surface, `:reapply`, the overview's rendering, and remembering a region tree in
-the state file (structure belongs to the configuration, D143).
+or a layer surface, `:reapply`, an overview tile's tab strip and frame titles, and remembering
+a region tree in the state file (structure belongs to the configuration, D143).
 
 **Exit gate — the daily-driver checklist** (a week of real use)
 

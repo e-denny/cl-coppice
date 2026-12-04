@@ -937,7 +937,12 @@ neither is the other's business."
 
 BASE-X and BASE-Y are NODE's parent's accumulated position in layout
 coordinates, and SCALE is the output scale.  ITEMS accumulates in reverse draw
-order because PUSH prepends, so the caller reverses the result."
+order because PUSH prepends, so the caller reverses the result.
+
+A node that is not visible contributes nothing and leaves ITEMS alone: a hidden
+window in the middle of a group must not take the items collected before it with
+it, which is why the accumulator is returned outside the visibility test rather
+than as the body of it."
   (when (node-visible-p node)
     (let ((x (+ base-x (node-x node)))
           (y (+ base-y (node-y node))))
@@ -987,8 +992,8 @@ order because PUSH prepends, so the caller reverses the result."
                                     :source-width width
                                     :source-height height
                                     :cursor-p nil)
-                   items))))))
-    items))
+                   items)))))))
+  items)
 
 (defun scene-draw-list (scene &key (scale nil))
   "Return every draw item the scene would draw this frame, back to front, in

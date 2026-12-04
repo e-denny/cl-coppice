@@ -55,7 +55,7 @@ cl-wayland-project/
 ├── cl-tinywl/       tinywl.lisp  main.lisp
 ├── coppice/         package.lisp  layout.lisp  frame.lisp  workspace.lisp
 │                    region.lisp  state.lisp  compositor.lisp  cursor.lisp
-│                    drag.lisp  config.lisp  session.lisp  main.lisp
+│                    drag.lisp  overview.lisp  config.lisp  session.lisp  main.lisp
 │                    layouts/   master-stack.lisp  dwindle.lisp  floating.lisp
 │                               scrolling.lisp  monocle.lisp  stacking.lisp
 ├── tests/           cl-wayland-tests.asd  runner.lisp  unit/  fuzz/  interop/

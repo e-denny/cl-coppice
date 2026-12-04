@@ -616,7 +616,10 @@ focus stack, cursor shapes and touch are still ahead.*
   is open: not the stack, not the keyboard, not the stacking order. A window that closed while it
   was up is not chosen. The modal part is two
   generic functions with no-op defaults -- `switcher-key`, asked before grabs and bindings, and
-  `switcher-pointer-press` -- so a compositor with no switcher pays one dispatch per key. The
+  `switcher-pointer-press` -- so a compositor with no switcher pays one dispatch per key.
+  `switcher-key` is exported from `cf` as well as from the backend package, because a
+  compositor's own modal overlay (coppice's rendered overview, D161) answers the same seam
+  rather than being handed the keys twice. The
   *rules* are the key list below: Tab walks (Shift walks backwards), a modifier press cancels
   nothing, Escape cancels and is consumed (Alt is down and Alt+Escape quits), any other press
   cancels and is not consumed, and the release that commits is not consumed either -- a client

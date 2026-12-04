@@ -427,6 +427,24 @@ drop targets.  `(overview-select entry)`, `(overview-move entry region :group g 
 and `(overview-close entry)` are the click, the drag and the close; the drag is
 `ASSIGN-CLIENT`, so the single-display rule is what a drag obeys (D146).
 
+**The overview is drawn, and it is modal while it is up.**  `(overview-toggle)` -- or
+`(overview-show)` and `(overview-hide)` -- covers the screen with a grid of tiles, one tile for
+every group of every region, including the groups that are not on screen: that is the point of
+opening it, since a region's other group is otherwise a switch away.  Inside a tile the group's
+own arrangement is scaled to fit, each frame is a rectangle, an empty frame is a rectangle and
+nothing else, and a window's frame carries a snapshot of its picture with a title-free label
+strip above it naming the region and group.  While it is up the overview owns the keyboard and
+the pointer: Tab and j/k walk every client, h/l jump to the next tile with a client, Return
+chooses the window under the ring, `c` closes it, Escape hides the overview, and a key it does
+not use is swallowed rather than typed into a window the person cannot see.  The pointer
+presses and releases are its too: a click chooses the picture it landed on, a drag of more than
+four pixels carries the window to the frame under the pointer (a drop into another region is a
+membership change, so the single-display rule applies), a press on a frame's close box asks the
+window to close, and a click on the background closes the overview.  Every tile is built from
+the model when the overview opens, so it cannot disagree with the screen, and the pictures are
+snapshots taken then -- a window dragged to another tile is the picture the person picked up
+(D161).
+
 A configuration describes the tree with three sections: a `region` for a leaf, a `split`
 that joins two operands, and a `group` that names a group of a region and may give it its
 own layout.  A region is placed by the split that names it rather than by a rectangle of its
@@ -559,13 +577,16 @@ clamped to the range the layout accepts, and `(move-floating :left :step 24)` or
 `(resize-floating :right :snap nil)` nudge a floating window (D160).  The commands a binding may call are `quit`,
 `switch-workspace`, `focus-next-window`, `focus-previous-window`, `focus-window`,
 `rotate-frame`, `split-region`, `resize-column`, `adjust-master-ratio`, `consume-frame`,
-`expel-frame`, `end-grab`, `move-floating` and `resize-floating`; each declares the arguments
+`expel-frame`, `end-grab`, `move-floating`, `resize-floating` and `overview-toggle`; each
+declares the arguments
 and the keys it takes, and a
 region name is checked against the regions the file declares.  Everything else in the image is still reachable from the
-REPL, which is the same call without the binding in front of it.  No floating-window key is
-bound by default: the built-in set stays small, and these two are for a file to pick.
+REPL, which is the same call without the binding in front of it.  No floating-window key and no
+overview key is
+bound by default: the built-in set stays small, and these are for a file to pick, such as
+`(bind "Super+o" (overview-toggle))`.
 
-What exists today (D142-D160): the model, the commands and the configuration.  `(screens)`,
+What exists today (D142-D161): the model, the commands and the configuration.  `(screens)`,
 `(workspaces)`, `(overview)`, `(overview-frames)`, `(split-region ...)`,
 `(workspace-split-frame ...)`, `(workspace-focus-frame ...)`,
 `(workspace-add-window group client :frame frame :float t)`, `(workspace-tiled-frames ...)`,
@@ -577,11 +598,15 @@ registry as a `(layout ...)` type, the `region`, `split`, `group` and `rule` sec
 build and populate the tree, the pointer drag of a region split's line and of a group's lines
 under dwindle, master/stack and scrolling, the bindings that name a region, a group or a step
 (D150-D154), the floating frame, the rules that fill it, the drag that moves and resizes
-it (D156-D158), and the keys that nudge and resize it with snapping to the region's edge
-(D160).  What does not: a themed cursor or `cursor-shape-v1`, so
+it (D156-D158), the keys that nudge and resize it with snapping to the region's edge
+(D160), and the overview, drawn as a grid of every group with pictures and drop targets and
+chosen by keys, click, drag or a close box (D161).  What does not: a themed cursor or `cursor-shape-v1`, so
 a client cannot ask for an arrow of its own, a way to name a client or an overview entry, so
 the drag and the overview's commands stay REPL calls, a dragged `master-count` (a count is discrete, not a line), snapping to another
-window's edge or to a grid, a default key for moving a floating window, the overview's rendering, `:reapply`,
+window's edge or to a grid, a default key for moving a floating window or for the overview, a
+tab strip in an overview tile (a stacked frame shows only its shown tab), a titled frame, an
+animation or a drag ghost, a tiled grid that paginates, the overview opening when a window
+closes behind it, `:reapply`,
 a rule that names an output, a size or a layer surface, a state file that remembers a region
 tree -- structure belongs to the configuration, so a restart rebuilds it from the file -- and a
 session with two outputs walked on a real card.

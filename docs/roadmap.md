@@ -606,8 +606,14 @@ Window management
       splits before launching into them (D144)
 - [x] a client is displayed once across all outputs, enforced where membership changes (D145)
 - [x] the overview: every client of every group of every region, with the layout's own
-      rectangles, selectable, draggable between layouts, closable -- as data and commands;
-      its rendering is phase 7 (D146)
+      rectangles, selectable, draggable between layouts, closable -- as data and commands
+      (D146)
+- [x] the overview drawn as a grid of every group of every region: each group's arrangement
+      scaled into its tile, a frame's window as a snapshot picture, empty frames as drop
+      targets, and keys, click, drag and a close box acting on what is drawn; modal through
+      the framework's switcher and pointer seams (D161)
+- [ ] an overview tile's tab strip and frame titles, a drag ghost, and an overview that
+      follows a window closing while it is up
 - [x] window rules (app-id/title → region/group/layout/float): checked with the schema's
       suggestions, applied when a window maps, first match wins, and a rule's layout goes to
       the destination group (D157)
@@ -650,7 +656,7 @@ Session
       above), `-listenfd` on-demand activation, `DISPLAY` for children, crash restart
 - [ ] input methods (`text-input`, `input-method`), tablet, gestures, pointer constraints
 - [ ] multi-GPU, output leasing, virtual outputs, DRM leasing
-- [ ] overview/exposé, tab groups, title bars, drop zones
+- [ ] overview tab strips and title bars, animated transitions
 - [ ] sandboxed client sockets, per-client logging, crash reporting
 
 ---
