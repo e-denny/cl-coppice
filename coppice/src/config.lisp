@@ -283,7 +283,7 @@ does not matter; the last name in a key specification is the key itself.")
 (defparameter *command-schema*
   '(("QUIT" :function coppice:quit :arguments () :keys ())
     ("SWITCH-WORKSPACE" :function coppice:switch-workspace
-     :arguments (workspace) :keys ())
+     :arguments (workspace) :keys ((:region . region-name)))
     ("FOCUS-NEXT-WINDOW" :function coppice:focus-next-window :arguments () :keys ())
     ("FOCUS-PREVIOUS-WINDOW" :function coppice:focus-previous-window :arguments () :keys ())
     ("FOCUS-WINDOW" :function coppice:focus-window
@@ -292,7 +292,12 @@ does not matter; the last name in a key specification is the key itself.")
      :arguments () :keys ((:direction . step-direction)))
     ("SPLIT-REGION" :function coppice:split-region
      :arguments ()
-     :keys ((:direction . split-direction) (:ratio . ratio) (:grouping . grouping)))
+     :keys ((:region . region-name)
+            (:direction . split-direction) (:ratio . ratio) (:grouping . grouping)))
+    ("RESIZE-COLUMN" :function coppice:resize-column
+     :arguments (delta) :keys ((:group . group-name)))
+    ("ADJUST-MASTER-RATIO" :function coppice:adjust-master-ratio
+     :arguments (delta) :keys ((:group . group-name)))
     ("END-GRAB" :function coppice:end-grab :arguments () :keys ()))
   "The commands a binding action may call.
 
@@ -483,6 +488,13 @@ was found, and FILE and LINE locate it for the report."
                                  :file file :line line
                                  :expected "distinct group names" :got value))
          names))
+      (delta
+       (unless (and (realp value) (not (zerop value)) (<= -4096 value 4096))
+         (config-fail (format nil "~A ~A must be a non-zero number, not ~S"
+                              key section value)
+                      :file file :line line
+                      :expected "a step such as 0.05 or 40" :got value))
+       value)
       (step-direction
        (let ((keyword (and (name-string value)
                            (intern (string-upcase (name-string value)) :keyword))))
@@ -551,6 +563,35 @@ closest known one.  Returns the checked plist, in the order the file wrote it."
                (push (check-value type value name key file line) checked)))
     (nreverse checked)))
 
+(defun check-workspace-argument (argument known-workspaces name file line)
+  "Check ARGUMENT, a group a command names, against the group names that exist.
+
+KNOWN-WORKSPACES, when non-NIL, is what the session and the file declare, so a command
+that names a group nobody has is refused with the list of names it could have meant.  A
+number is an index into the focused region's groups.  NAME is the command, for the
+report."
+  (cond
+    ((stringp argument)
+     (when (and known-workspaces
+                (not (member argument known-workspaces :test #'string=)))
+       (config-fail (format nil "there is no workspace named ~S" argument)
+                    :file file :line line
+                    :expected (format nil "one of ~{~S~^, ~}" known-workspaces)
+                    :got argument))
+     argument)
+    ((integerp argument)
+     (when (and known-workspaces
+                (not (<= 0 argument (1- (length known-workspaces)))))
+       (config-fail (format nil "there is no workspace at index ~D" argument)
+                    :file file :line line
+                    :expected (format nil "an index from 0 to ~D"
+                                      (1- (length known-workspaces)))
+                    :got argument))
+     argument)
+    (t (config-fail (format nil "~A takes a group name or an index" name)
+                    :file file :line line
+                    :expected "a string or an integer" :got argument))))
+
 (defun check-command (form known-workspaces file line)
   "Check that FORM is an allowed command form and return its function and arguments.
 
@@ -581,27 +622,9 @@ designator, the positional argument list and the checked keyword plist."
                      :file file :line line :expected validators :got given))
       (loop for argument in arguments
             for validator in validators
-            do (ecase validator
-                 (workspace
-                  (cond
-                    ((stringp argument)
-                     (when (and known-workspaces
-                                (not (member argument known-workspaces :test #'string=)))
-                       (config-fail (format nil "there is no workspace named ~S" argument)
-                                    :file file :line line
-                                    :expected (format nil "one of ~{~S~^, ~}" known-workspaces)
-                                    :got argument)))
-                    ((integerp argument)
-                     (when (and known-workspaces
-                                (not (<= 0 argument (1- (length known-workspaces)))))
-                       (config-fail (format nil "there is no workspace at index ~D" argument)
-                                    :file file :line line
-                                    :expected (format nil "an index from 0 to ~D"
-                                                      (1- (length known-workspaces)))
-                                    :got argument)))
-                    (t (config-fail "a workspace argument is a name or an index"
-                                    :file file :line line
-                                    :expected "a string or an integer" :got argument))))))
+            do (if (eq validator 'workspace)
+                   (check-workspace-argument argument known-workspaces name file line)
+                   (check-value validator argument name validator file line)))
       (values (getf (rest entry) :function)
               arguments
               (check-command-options options (getf (rest entry) :keys)
@@ -1040,6 +1063,7 @@ exactly once."
            (regions '())
            (splits '())
            (group-sections '())
+           (region-references '())
            (bindings '())
            (count 0))
       (loop for form in forms
@@ -1069,6 +1093,9 @@ exactly once."
                  (:group
                   (setf group-sections (append group-sections (list section))))
                  (:bind
+                  (let ((named (getf (getf section :keys) :region)))
+                    (when named
+                      (push (cons named line) region-references)))
                   (let ((key (getf section :key))
                         (modifiers (getf section :modifiers)))
                     (when (find-if (lambda (binding)
@@ -1087,6 +1114,16 @@ exactly once."
                             bindings))))))
       (multiple-value-bind (tree group-layouts)
           (check-region-forms regions splits group-sections file)
+        ;; A binding may name a region because a region tree is configuration (D143),
+        ;; so the names it may use are the ones the file declares; with no region
+        ;; section there is nothing to check and a name resolves when it runs.
+        (dolist (reference region-references)
+          (when (and regions
+                     (not (region-description regions (car reference))))
+            (config-fail (format nil "there is no region named ~S" (car reference))
+                         :file file :line (cdr reference)
+                         :expected (region-names regions)
+                         :hint (closest-from (car reference) (region-names regions)))))
         (make-instance 'config
                        :path (pathname path)
                        :default-layout default-layout

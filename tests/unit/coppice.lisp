@@ -320,14 +320,14 @@ WL_COMPOSITOR.CREATE_SURFACE makes in a real session."
     (multiple-value-bind (surface node) (fake-window compositor)
       (declare (ignore node))
       (let* ((first (coppice:current-workspace compositor))
-             (second (coppice:switch-workspace "2" compositor)))
+             (second (coppice:switch-workspace "2" :compositor compositor)))
         (ok (eq second (coppice:current-workspace compositor))
             "workspace 2 is current after the switch")
         (ok (null (scene:node-visible-p (cf:surface-scene-node surface)))
             "the window of workspace 1 is hidden")
         (ok (member surface (coppice:workspace-windows first))
             "but it is still in workspace 1")
-        (coppice:switch-workspace "1" compositor)
+        (coppice:switch-workspace "1" :compositor compositor)
         (ok (scene:node-visible-p (cf:surface-scene-node surface))
             "switching back shows it again")
         (ok (eq surface (coppice:workspace-focused first))
@@ -336,20 +336,20 @@ WL_COMPOSITOR.CREATE_SURFACE makes in a real session."
 (deftest a-workspace-can-be-chosen-by-name-or-index
   (with-coppice (compositor :workspace-count 3)
     (ok (eq (coppice:workspace-named "3" compositor)
-            (coppice:switch-workspace 2 compositor))
+            (coppice:switch-workspace 2 :compositor compositor))
         "index 2 is workspace 3")
     (ok (eq (coppice:workspace-named "1" compositor)
-            (coppice:switch-workspace "1" compositor))
+            (coppice:switch-workspace "1" :compositor compositor))
         "a name switches back")
-    (ok (signals (coppice:switch-workspace "12" compositor))
+    (ok (signals (coppice:switch-workspace "12" :compositor compositor))
         "a workspace that does not exist is an error worth hearing about")
-    (ok (signals (coppice:switch-workspace 7 compositor))
+    (ok (signals (coppice:switch-workspace 7 :compositor compositor))
         "so is an index past the end")))
 
 (deftest switching-to-an-empty-workspace-clears-the-keyboard
   (with-coppice (compositor)
     (fake-window compositor)
-    (coppice:switch-workspace "2" compositor)
+    (coppice:switch-workspace "2" :compositor compositor)
     (ok (null (srv:seat-keyboard-focus
                (cf:compositor-seat compositor)))
         "an empty workspace focuses nothing")))
@@ -373,7 +373,7 @@ WL_COMPOSITOR.CREATE_SURFACE makes in a real session."
 
 (deftest a-new-window-goes-to-the-workspace-that-is-showing
   (with-coppice (compositor :workspace-count 3)
-    (coppice:switch-workspace "2" compositor)
+    (coppice:switch-workspace "2" :compositor compositor)
     (multiple-value-bind (surface) (fake-window compositor)
       (ok (member surface (coppice:workspace-windows
                            (coppice:workspace-named "2" compositor)))
@@ -496,7 +496,7 @@ WL_COMPOSITOR.CREATE_SURFACE makes in a real session."
                                            :state-file path)))
     (unwind-protect
          (progn
-           (coppice:switch-workspace "2" compositor)
+           (coppice:switch-workspace "2" :compositor compositor)
            (ok (equal "2" (coppice:state-output-workspace
                            (coppice:read-state path) "output-1"))
                "the state file says which workspace is showing"))
@@ -534,7 +534,7 @@ WL_COMPOSITOR.CREATE_SURFACE makes in a real session."
                                         :runtime-dir directory
                                         :state-file path
                                         :config-path nil))
-           (coppice:switch-workspace "3" (coppice:session-compositor session))
+           (coppice:switch-workspace "3" :compositor (coppice:session-compositor session))
            (coppice:stop session)
            (ok (equal "3" (coppice:state-output-workspace
                            (coppice:read-state path) "output-1"))
@@ -582,7 +582,7 @@ WL_COMPOSITOR.CREATE_SURFACE makes in a real session."
             "and tag 2 arranges it too")
         (ok (coppice:client-displayed-p surface compositor)
             "it is displayed once, in the selected tag")
-        (coppice:switch-workspace one compositor)
+        (coppice:switch-workspace one :compositor compositor)
         (ok (coppice:client-displayed-p surface compositor)
             "and switching tags keeps it displayed once")))))
 
@@ -632,7 +632,7 @@ WL_COMPOSITOR.CREATE_SURFACE makes in a real session."
         (coppice:assign-client :client surface :region region :group two
                                :compositor compositor)
         (fake-window compositor)
-        (coppice:switch-workspace one compositor)
+        (coppice:switch-workspace one :compositor compositor)
         (let ((entries (remove-if-not (lambda (entry)
                                         (eq surface (coppice:overview-entry-client entry)))
                                       (coppice:overview compositor))))
@@ -651,7 +651,7 @@ WL_COMPOSITOR.CREATE_SURFACE makes in a real session."
              (two (coppice:region-group region "2")))
         (coppice:assign-client :client surface :region region :group two
                                :compositor compositor)
-        (coppice:switch-workspace (coppice:region-group region "1") compositor)
+        (coppice:switch-workspace (coppice:region-group region "1") :compositor compositor)
         (let ((entry (find-if (lambda (entry)
                                 (eq surface (coppice:overview-entry-client entry)))
                               (coppice:overview compositor))))
@@ -717,10 +717,10 @@ WL_COMPOSITOR.CREATE_SURFACE makes in a real session."
     (multiple-value-bind (surface node) (fake-window compositor)
       (declare (ignore node))
       (let ((region (coppice:current-region compositor)))
-        (coppice:switch-workspace (coppice:region-group region "2") compositor)
+        (coppice:switch-workspace (coppice:region-group region "2") :compositor compositor)
         (ok (not (scene:node-visible-p (cf:surface-scene-node surface)))
             "the left group's window is hidden")
-        (coppice:switch-workspace (coppice:region-group region "1") compositor)
+        (coppice:switch-workspace (coppice:region-group region "1") :compositor compositor)
         (ok (scene:node-visible-p (cf:surface-scene-node surface))
             "and shown again when its group comes back")))))
 
@@ -757,7 +757,7 @@ WL_COMPOSITOR.CREATE_SURFACE makes in a real session."
                     (coppice:workspace-windows (coppice:region-group region "2"))
                     :test #'eq)
             "the client is in the group it moved to")
-        (coppice:switch-workspace (coppice:region-group region "1") compositor)
+        (coppice:switch-workspace (coppice:region-group region "1") :compositor compositor)
         (setf (srv:surface-mapped-p surface) nil)
         (ok (coppice:prune-workspaces compositor)
             "the closed window is noticed")
@@ -773,7 +773,7 @@ WL_COMPOSITOR.CREATE_SURFACE makes in a real session."
       (multiple-value-bind (surface) (fake-window compositor)
         (coppice:assign-client :client surface :region region :group two
                                :compositor compositor)
-        (coppice:switch-workspace (coppice:region-group region "1") compositor)
+        (coppice:switch-workspace (coppice:region-group region "1") :compositor compositor)
         (setf (srv:surface-mapped-p surface) nil)
         (coppice:prune-workspaces compositor)
         (ok (= 2 (coppice:region-group-count region))
@@ -1164,3 +1164,31 @@ WL_COMPOSITOR.CREATE_SURFACE makes in a real session."
                    (ok (eq first-surface (coppice:workspace-focused group))
                        "and the command moved the focus to the other window")))))
         (ignore-errors (uiop:delete-directory-tree (pathname directory) :validate t))))))
+
+(deftest a-key-can-widen-the-master-column
+  (with-coppice (compositor :width 800 :height 600 :workspace-count 2)
+    (let ((group (coppice:current-workspace compositor)))
+      (setf (coppice:workspace-layout group) (coppice:make-layout :master))
+      (fake-window compositor)
+      (fake-window compositor)
+      (ok (<= 0.54 (coppice:adjust-master-ratio 0.1 :compositor compositor) 0.66)
+          "the ratio moves by the delta")
+      (ok (= 520 (fourth (first (coppice:workspace-frame-rects group 0 0 800 600))))
+          "and the master column is laid out wider")
+      (ok (<= 0.09 (coppice:adjust-master-ratio -0.9 :compositor compositor) 0.11)
+          "a delta past the range clamps at 0.1")
+      (ok (<= 0.09 (coppice:workspace-layout-setting group :master-ratio) 0.11)
+          "the value is the group's own setting"))))
+
+(deftest a-key-can-widen-a-scrolling-column
+  (with-coppice (compositor :width 800 :height 600 :workspace-count 2)
+    (let ((group (coppice:current-workspace compositor)))
+      (setf (coppice:workspace-layout group) (coppice:make-layout :scrolling))
+      (fake-window compositor)
+      (fake-window compositor)
+      (ok (= 500 (coppice:resize-column 100 :compositor compositor))
+          "the default column width is half the region, plus the delta")
+      (ok (= 500 (coppice:workspace-layout-setting group :column-width))
+          "stored as the group's own setting")
+      (ok (= 100 (coppice:resize-column -400 :compositor compositor))
+          "and a narrow drag stops at a tenth of the region"))))

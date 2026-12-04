@@ -115,8 +115,11 @@ on a VT -- and START/STOP own the lifetime of both.")
    #:output-workspaces
    #:output-current-workspace
    #:current-region
+   #:region-named
    #:screens
    #:split-region
+   #:resize-column
+   #:adjust-master-ratio
    #:end-grab
    #:workspace
    #:make-workspace

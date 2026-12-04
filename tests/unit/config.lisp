@@ -579,3 +579,50 @@ When HINT is given, the condition's hint must contain it."
           (ok (= 2 (length regions)) "the command split the screen")
           (ok (= 400 (coppice:region-width (first regions)))
               "at the ratio the binding named"))))))
+
+(deftest a-binding-may-name-a-regions-group
+  (let ((config (parse-text "(region left :groups (\"1\" \"2\"))
+(region right :groups (\"1\" \"2\"))
+(split :row 0.5 left right)
+(bind \"Super+2\" (switch-workspace \"2\" :region :right))")))
+    (ok (= 2 (length (coppice:config-regions config)))
+        "the file declares the sides the binding names"))
+  (ok (parse-text "(bind \"Super+2\" (switch-workspace \"2\" :region :right))"
+                  :known-workspaces '("1" "2"))
+      "with no region section there is nothing to check the name against")
+  (check-fails "(region left :groups (\"1\"))
+(region right :groups (\"1\"))
+(split :row 0.5 left right)
+(bind \"Super+2\" (switch-workspace \"1\" :region :rght))"
+               :hint "right"))
+
+(deftest a-delta-is-a-non-zero-number
+  (ok (parse-text "(bind \"Super+h\" (adjust-master-ratio -0.05))"))
+  (ok (parse-text "(bind \"Super+l\" (resize-column 40))"))
+  (ok (parse-text "(bind \"Super+l\" (resize-column 40 :group \"2\"))")
+      "a column resize may name the group")
+  (check-fails "(bind \"Super+h\" (adjust-master-ratio 0))")
+  (check-fails "(bind \"Super+l\" (resize-column \"wide\"))"))
+
+(deftest a-binding-switches-the-group-of-the-region-it-names
+  (with-compositor (compositor)
+    (with-directory (directory)
+      (let* ((path (write-config directory
+                                 "(region left :groups (\"1\" \"2\"))
+(region right :groups (\"1\" \"2\"))
+(split :row 0.5 left right)
+(bind \"Super+2\" (switch-workspace \"2\" :region :right))"))
+             (config (coppice:parse-config path :known-workspaces '("1" "2" "3"))))
+        (coppice:apply-config compositor config)
+        (let* ((regions (coppice:screens compositor))
+               (left (find "left" regions :key #'coppice:region-name :test #'string=))
+               (right (find "right" regions :key #'coppice:region-name :test #'string=)))
+          (cf:inject-key compositor "Super_L" :pressed)
+          (ok (eq t (cf:inject-key compositor "2" :pressed))
+              "the binding consumed the key")
+          (cf:inject-key compositor "2" :released)
+          (cf:inject-key compositor "Super_L" :released)
+          (ok (string= "2" (coppice:workspace-name (coppice:region-selection right)))
+              "the named side switched to group 2")
+          (ok (string= "1" (coppice:workspace-name (coppice:region-selection left)))
+              "and the other side did not"))))))

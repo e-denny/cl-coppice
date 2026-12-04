@@ -192,6 +192,46 @@ right half, because the focused window is there."
                      return region))
         (output-primary-region output))))
 
+(defun region-named (name &optional (compositor *compositor*))
+  "The leaf region of COMPOSITOR called NAME, or NIL.
+
+A region's name is what a configuration calls it; a region made by a command has none.
+Names are compared case-insensitively and the search covers every output, so a binding
+can name a side of a split without knowing which output it is on."
+  (and name
+       (find name (screens compositor) :key #'region-name :test #'string-equal)))
+
+(defun region-designator (region &optional (compositor *compositor*))
+  "REGION as a region object: the object itself, or the name of a leaf.
+
+NIL stays NIL, so a caller can write (or (region-designator ...) (current-region ...)).
+A name with no region behind it is an error that names the regions there are, because a
+binding that names the wrong side of a split has made a mistake worth hearing about."
+  (cond
+    ((null region) nil)
+    ((typep region 'region-node) region)
+    (t (let ((name (typecase region
+                     (string region)
+                     (symbol (string region))
+                     (t (error "~S is not a region or a region name" region)))))
+         (or (region-named name compositor)
+             (error "no region named ~S; the regions are ~{~A~^, ~}"
+                    name (loop for leaf in (screens compositor)
+                               collect (or (region-name leaf) "unnamed"))))))))
+
+(defun group-designator (group &optional (compositor *compositor*))
+  "GROUP as a WORKSPACE: the object itself, or the name of one, or NIL.
+
+A name is looked up in COMPOSITOR's focused region, which is the group a binding
+means when it says a name; NIL stays NIL so a caller can write
+(or (group-designator ...) (current-workspace ...)).  A name with no group behind it is
+an error, because a key that names group 4 on a two-group region has made a mistake."
+  (cond
+    ((null group) nil)
+    ((typep group 'workspace) group)
+    (t (or (workspace-named group compositor)
+           (error "no group named ~S in the focused region" group)))))
+
 (defun current-workspace (&optional (compositor *compositor*)
                                     (region (current-region compositor)))
   "The group REGION is showing, or NIL when it has none.
@@ -556,16 +596,19 @@ region always wraps, because its groups were decided when it was made.  Returns 
       (return-from switch-group-by (region-add-group region)))
     (aref groups target)))
 
-(defun switch-workspace (target &optional (compositor *compositor*) region)
+(defun switch-workspace (target &key region (compositor *compositor*))
   "Show TARGET on REGION of COMPOSITOR and return the group.
 
 TARGET is a WORKSPACE, a name or a symbol naming one, or a zero-based index into the
-region's groups.  REGION defaults to the focused one.  The clients of the group being
-left are hidden, the new ones are shown and laid out, and the new group's remembered
-window takes the keyboard; an empty group clears it.  Signals an error for a name or
-index that does not exist, because a binding or a script that asks for group 12 on a
-nine-group region has made a mistake worth hearing about."
-  (let* ((region (or region (current-region compositor)))
+region's groups.  REGION is a region or the name of one and defaults to the focused
+region, so (switch-workspace \"code\" :region :left) is a binding that shows the group
+called code on the left of a split.  The clients of the group being left are hidden, the
+new ones are shown and laid out, and the new group's remembered window takes the
+keyboard; an empty group clears it.  Signals an error for a name or index that does not
+exist, because a binding or a script that asks for group 12 on a nine-group region has
+made a mistake worth hearing about."
+  (let* ((region (or (region-designator region compositor)
+                     (current-region compositor)))
          (old (region-selection region))
          (new (typecase target
                 (workspace target)
@@ -600,7 +643,8 @@ when it names no side.  This is the ultra-wide arrangement: a DWINDLE region on 
 FLOATING one on the right, each with its own groups and its own selection.  The new side
 copies REGION's group names (empty), or takes GROUPS, GROUPING and LAYOUT when given.  The
 focused output's region tree is replaced.  Returns the new tree."
-  (let* ((region (or region (current-region compositor)))
+  (let* ((region (or (region-designator region compositor)
+                     (current-region compositor)))
          (output (or (region-output region)
                      (and compositor (focused-output compositor))))
          (tree (first (output-regions output)))
@@ -659,6 +703,37 @@ COMPOSITOR defaults to *COMPOSITOR*.  This is the command a binding calls; it is
 same path as FOCUS-WINDOW with :DIRECTION :PREVIOUS."
   (focus-window :direction :previous :compositor compositor))
 
+(defun resize-column (delta &key group (compositor *compositor*))
+  "Widen (positive DELTA pixels) or narrow GROUP's scrolling columns.
+
+GROUP is a group, the name of one, or NIL for the focused region's group.  The width is
+stored as the group's own :COLUMN-WIDTH setting, so the other groups of the region keep
+theirs (D148); the value is clamped by ADJUST-COLUMN-WIDTH, which this is the
+binding-shaped name for -- a key passes a delta and the focused group, not a group and a
+delta.  Returns the new width."
+  (adjust-column-width (or (group-designator group compositor)
+                           (current-workspace compositor))
+                       delta))
+
+(defun adjust-master-ratio (delta &key group (compositor *compositor*))
+  "Change the master share of GROUP's region by DELTA and return the new ratio.
+
+GROUP is a group, the name of one, or NIL for the focused region's group.  The ratio is
+stored as the group's own :MASTER-RATIO setting (D152), so a binding that widens the
+master column in one group leaves the others alone.  It is clamped to 0.1 to 0.9, the
+range a master-and-stack layout accepts, and takes effect on the next layout, which a
+command that has just run is about to do.  Returns the new ratio."
+  (let* ((group (or (group-designator group compositor)
+                    (current-workspace compositor)))
+         (layout (workspace-effective-layout group))
+         (current (or (workspace-layout-setting group :master-ratio)
+                      (and (typep layout 'master-stack) (master-ratio layout))
+                      0.55))
+         (new (coerce (max 0.1 (min 0.9 (+ current delta))) 'single-float)))
+    (setf (workspace-layout-setting group :master-ratio) new)
+    (apply-layout compositor)
+    new))
+
 (defun rotate-frame (&key (direction :next) (compositor *compositor*))
   "Show the next or previous tab of the focused client's frame and return the client.
 
@@ -716,7 +791,7 @@ guess."
         do (let ((index index))
              (cf:add-keybinding compositor key
                                 (lambda ()
-                                  (switch-workspace index compositor))
+                                  (switch-workspace index :compositor compositor))
                                 :modifiers input:+modifier-mod1+
                                 :description (format nil "group ~D" (1+ index)))))
   compositor)
