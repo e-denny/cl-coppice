@@ -477,7 +477,7 @@
       (ok (= 2 (length rects)) "the tile and the floating frame are both reported")
       (ok (equal '(0 0 1000 600) (rest (first rects)))
           "the tile is the whole region, as the layout says")
-      (ok (equal '(32 32 666 400) (rest (second rects)))
+      (ok (equal '(0 0 666 400) (rest (second rects)))
           "the floating frame is cascaded, not tiled")
       (ok (eq 'dialog (coppice:frame-shown-client (first (second rects))))
           "and the second rectangle belongs to the floating frame"))))

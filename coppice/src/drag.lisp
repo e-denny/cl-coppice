@@ -18,6 +18,11 @@
 ;;;;   divides by them answers with them (D152).  Both are written as the group's own
 ;;;;   settings, never as the layout's: a region shares its layout object among its
 ;;;;   groups, so dragging the divider in one group must not move it in every group.
+;;;
+;;;;   A FLOATING FRAME's RECTANGLE is the fifth, and it is not a line at all: a floating
+;;;;   window is outside the tree a layout divides, so the press that moves or resizes it
+;;;;   is the press that would otherwise be its own.  The grab writes the frame's
+;;;;   rectangle, which is the floating frame's whole place and size (D156, D158).
 ;;;;
 ;;;; Enumerating all of them through the same description keeps one hit test and one
 ;;;; grab: a boundary is a line (its axis, its position, its own extent) and a value to
@@ -211,23 +216,274 @@ settings -- both the group's own arrangement, not the region's."))
                     :compositor compositor
                     :offset (- (getf boundary :position) pointer)))))
 
-(defmethod cf:on-pointer-button ((compositor coppice-compositor) button state)
-  "Super and the left button on a boundary drag it; everything else is the client's.
+;;; ---------------------------------------------------------------------------
+;;; Moving and resizing a floating window
+;;;
+;; A floating frame is outside the tree a layout divides, so the arrangement cannot say
+;; where the press inside it belongs: the window's own rectangle is what a drag changes.
+;; The grab writes the frame's RECT, which is the same slot a floating layout uses
+;; (D156), and lays the screen out again, so the model and the pixels cannot disagree.
+;; ---------------------------------------------------------------------------
 
-The press that starts a drag is consumed, and so is the release: the grab owns the
-pointer until then, which is why a client never sees a press it should not act on.  A
-press that is not on a boundary, or without the modifier, takes the framework's path --
-focus what is under the pointer and let the client hear the click.  A drag-and-drop in
-flight owns the pointer, so the press belongs to the drag that is carrying something."
+(defparameter +floating-resize-tolerance+ 8
+  "How close to a floating window's edge a press resizes rather than moves, in pixels.
+
+Wider than a boundary's five because a floating window's edge is also where its shadow
+and its client-side decoration live, so a person aiming at the edge is less exact there.")
+
+(defparameter +floating-minimum-size+ 64
+  "The smallest a drag may make a floating window, in both directions.
+
+A window smaller than this has no title area left to grab and nothing to read, so a drag
+stops here rather than at a sliver.")
+
+(defun floating-frame-at (compositor x y)
+  "The floating frame under (X, Y), as a plist, or NIL.
+
+Only the selected group of each region is on screen, so only those groups are searched.
+The rectangles are the ones WORKSPACE-FRAME-RECTS reports, so the press lands where the
+window is drawn.  A later floating frame is stacked over an earlier one, so the search
+runs from the top of the list down."
+  (dolist (output (compositor-outputs compositor))
+    (dolist (region (region-leaves (first (output-regions output))))
+      (let ((group (region-selection region)))
+        (when group
+          (dolist (entry (reverse (workspace-frame-rects group
+                                                          (region-x region)
+                                                          (region-y region)
+                                                          (region-width region)
+                                                          (region-height region))))
+            (destructuring-bind (frame frame-x frame-y frame-width frame-height) entry
+              (when (and (member frame (workspace-floating-frames group) :test #'eq)
+                         (<= frame-x x (+ frame-x frame-width))
+                         (<= frame-y y (+ frame-y frame-height)))
+                (return-from floating-frame-at
+                  (list :frame frame :group group :region region
+                        :rect (list frame-x frame-y frame-width frame-height))))))))))
+  nil)
+
+(defun floating-edges (rect x y)
+  "The edges or corner of RECT the pointer at (X, Y) is close enough to resize from.
+
+Returns a list of :LEFT, :RIGHT, :TOP and :BOTTOM; two of them is a corner.  The empty
+list means the press moves the window instead.  A window narrower than twice the
+tolerance matches both of its edges, which is harmless: the drag then resizes the whole
+width."
+  (destructuring-bind (rect-x rect-y width height) rect
+    (let ((edges '()))
+      (when (<= (abs (- x rect-x)) +floating-resize-tolerance+)
+        (push :left edges))
+      (when (<= (abs (- x (+ rect-x width))) +floating-resize-tolerance+)
+        (push :right edges))
+      (when (<= (abs (- y rect-y)) +floating-resize-tolerance+)
+        (push :top edges))
+      (when (<= (abs (- y (+ rect-y height))) +floating-resize-tolerance+)
+        (push :bottom edges))
+      (nreverse edges))))
+
+(defclass floating-grab (cf.grab:grab)
+  ((frame :initarg :frame :reader floating-grab-frame)
+   (group :initarg :group :reader floating-grab-group)
+   (region :initarg :region :reader floating-grab-region)
+   (compositor :initarg :compositor :reader floating-grab-compositor)
+   ;; :MOVE when the press was inside the window, :RESIZE when it was on an edge.
+   (mode :initarg :mode :reader floating-grab-mode)
+   (edges :initarg :edges :initform nil :reader floating-grab-edges)
+   (start-x :initarg :start-x :reader floating-grab-start-x)
+   (start-y :initarg :start-y :reader floating-grab-start-y)
+   ;; The rectangle the drag started from, so the movement is applied to it each time
+   ;; rather than accumulated: a lost motion event cannot leave the window drifting.
+   (origin-rect :initarg :origin-rect :reader floating-grab-origin-rect))
+  (:documentation
+   "A drag of one floating window: its position when the press was inside it, its size
+when the press was on an edge.
+
+The grab writes the frame's rectangle and lays the screen out again, so the window's
+place is model state that the next layout pass agrees with -- the same contract a
+boundary drag has with a ratio.  There is nothing to commit on release: the rectangle
+is the state.  It is not written to the state file, so a restart cascades the window
+again (D156)."))
+
+(defun move-floating-rect (rect dx dy region)
+  "RECT moved by (DX, DY) on REGION, kept inside the region."
+  (destructuring-bind (x y width height) rect
+    (clamp-frame-rect (list (+ x dx) (+ y dy) width height)
+                      (region-x region) (region-y region)
+                      (region-width region) (region-height region))))
+
+(defun resize-floating-rect (rect edges dx dy region)
+  "RECT resized from EDGES by (DX, DY), with the opposite edges held still.
+
+The edge or edges the drag started on follow the pointer; the others stay where they
+were, so dragging the left edge moves the left side under the hand and lets the right
+side alone.  The result stays inside REGION and no side goes below
++FLOATING-MINIMUM-SIZE+.  A drag that cannot move a side as far as the pointer asks
+stops that side at the limit and lets the other axis keep following."
+  (destructuring-bind (x y width height) rect
+    (let* ((left (region-x region))
+           (top (region-y region))
+           (right (+ left (region-width region)))
+           (bottom (+ top (region-height region)))
+           (new-x x) (new-y y) (new-width width) (new-height height))
+      (when (member :left edges)
+        (setf new-x (max left (min (+ x dx) (+ x width (- +floating-minimum-size+))))
+              new-width (- (+ x width) new-x)))
+      (when (member :right edges)
+        (setf new-width (max +floating-minimum-size+
+                             (min (+ width dx) (- right x)))))
+      (when (member :top edges)
+        (setf new-y (max top (min (+ y dy) (+ y height (- +floating-minimum-size+))))
+              new-height (- (+ y height) new-y)))
+      (when (member :bottom edges)
+        (setf new-height (max +floating-minimum-size+
+                              (min (+ height dy) (- bottom y)))))
+      (list new-x new-y new-width new-height))))
+
+(defmethod cf.grab:grab-motion ((grab floating-grab) x y)
+  "Move or resize the floating frame GRAB holds, and lay the screen out again."
+  (let* ((rect (floating-grab-origin-rect grab))
+         (dx (- x (floating-grab-start-x grab)))
+         (dy (- y (floating-grab-start-y grab)))
+         (region (floating-grab-region grab))
+         (moved (if (eq (floating-grab-mode grab) :move)
+                    (move-floating-rect rect dx dy region)
+                    (resize-floating-rect rect (floating-grab-edges grab)
+                                          dx dy region))))
+    (setf (frame-rect (floating-grab-frame grab)) moved)
+    (apply-layout (floating-grab-compositor grab))))
+
+(defun begin-floating-grab (compositor floating x y)
+  "Start moving or resizing the window FLOATING describes, with the pointer at (X, Y).
+
+A press within +FLOATING-RESIZE-TOLERANCE+ of an edge or corner resizes from it, and a
+press anywhere else inside the window moves it.  Returns the grab."
+  (let* ((rect (getf floating :rect))
+         (edges (floating-edges rect x y)))
+    (cf:start-grab
+     compositor
+     (make-instance 'floating-grab
+                    :frame (getf floating :frame)
+                    :group (getf floating :group)
+                    :region (getf floating :region)
+                    :compositor compositor
+                    :mode (if edges :resize :move)
+                    :edges edges
+                    :start-x x
+                    :start-y y
+                    :origin-rect rect))))
+
+(defun floating-frame-of-client (compositor client)
+  "The floating frame holding CLIENT, and the group and region it belongs to.
+
+Returns three values: the frame, or NIL when the client is tiled or not placed; the
+group; the region.  Every group of every region is searched, not only the selected
+ones, because a client that asked to move is on screen but the model does not have to
+agree about which group is showing to say where it lives."
+  (dolist (output (compositor-outputs compositor))
+    (dolist (region (region-leaves (first (output-regions output))))
+      (dolist (group (coerce (region-groups region) 'list))
+        (let ((frame (workspace-frame-of group client)))
+          (when (and frame
+                     (member frame (workspace-floating-frames group) :test #'eq))
+            (return-from floating-frame-of-client
+              (values frame group region)))))))
+  nil)
+
+(defun coppice-compositor-of-grab (grab)
+  "The coppice compositor owning GRAB, or NIL when another system's compositor does.
+
+The framework's move and resize grabs are used by every compositor built on it --
+tinywl, the framework's own tests -- so the write-back that ends a drag must answer only
+for a compositor whose windows are coppice's regions and frames."
+  (let ((compositor (cf.grab:grab-owner grab)))
+    (and (typep compositor 'coppice-compositor) compositor)))
+
+(defun client-of-node (node)
+  "The surface drawn by scene NODE, or NIL when NODE is not a client's buffer."
+  (and (typep node 'scene:buffer-node) (scene:buffer-node-surface node)))
+
+(defun commit-floating-rect (compositor client rect)
+  "Set the floating frame holding CLIENT to RECT, clamped inside its region, or do nothing.
+
+This is how a drag that the framework ran ends in the model: the grab moved a scene node,
+and a floating window's place is the frame's rectangle, so the node becomes the rectangle
+rather than the next layout pass undoing the move.  A tiled client has no floating frame,
+so nothing is committed and the layout pass is what puts it back where the arrangement
+says.  Returns the frame it wrote, or NIL."
+  (multiple-value-bind (frame group region) (floating-frame-of-client compositor client)
+    (declare (ignore group))
+    (when frame
+      (setf (frame-rect frame)
+            (clamp-frame-rect rect
+                              (region-x region) (region-y region)
+                              (region-width region) (region-height region))))))
+
+(defmethod cf.grab:grab-ended :after ((grab cf.grab:move-grab) reason)
+  "A client-requested move of a floating window becomes the frame's rectangle.
+
+A client moves itself with xdg_toplevel.move from a title bar it drew, and the framework
+runs that as a move grab on the scene node.  For a floating window the node's position is
+not the state -- the frame's rectangle is -- so the drag is written back here; a tiled
+window is arranged by its layout, which the layout pass restores.  A move that was
+superseded commits what it had done rather than losing it, so REASON is not consulted."
+  (declare (ignore reason))
+  (let ((compositor (coppice-compositor-of-grab grab))
+        (node (cf.grab:grab-node grab)))
+    (when compositor
+      (let ((client (client-of-node node)))
+        (when client
+          (multiple-value-bind (frame group region)
+              (floating-frame-of-client compositor client)
+            (declare (ignore group region))
+            (when frame
+              (let ((rect (frame-rect frame)))
+                (commit-floating-rect compositor client
+                                      (list (scene:node-x node) (scene:node-y node)
+                                            (third rect) (fourth rect))))))))
+      (apply-layout compositor))))
+
+(defmethod cf.grab:grab-ended :after ((grab cf.grab:resize-grab) reason)
+  "A client-requested resize of a floating window becomes the frame's rectangle.
+
+The size is the one the drag asked for, which the grab has already sent as a configure;
+the client's own buffer may still be on its way, and the frame's rectangle is what the
+next layout pass asks for.  A tiled window is put back by the layout pass as above."
+  (declare (ignore reason))
+  (let ((compositor (coppice-compositor-of-grab grab))
+        (node (cf.grab:grab-node grab)))
+    (when compositor
+      (let ((client (client-of-node node)))
+        (when client
+          (commit-floating-rect compositor client
+                                (list (scene:node-x node) (scene:node-y node)
+                                      (cf.grab:resize-grab-requested-width grab)
+                                      (cf.grab:resize-grab-requested-height grab)))))
+      (apply-layout compositor))))
+
+(defmethod cf:on-pointer-button ((compositor coppice-compositor) button state)
+  "Super and the left button drag a floating window or a boundary; everything else is the client's.
+
+A press on a floating window moves it, or resizes it from the edge or corner it landed
+on; a floating window is drawn over the tiles, so it hears the press before a boundary
+line behind it does.  A press on a boundary line resizes the two sides as before.  The
+press that starts a drag is consumed, and so is the release: the grab owns the pointer
+until then, which is why a client never sees a press it should not act on.  A press that
+is on neither, or without the modifier, takes the framework's path -- focus what is
+under the pointer and let the client hear the click.  A drag-and-drop in flight owns the
+pointer, so the press belongs to the drag that is carrying something."
   (if (and (eq button :left) (eq state :pressed)
            (not (srv:data-drag-active-p (cf:compositor-seat compositor)))
            (drag-modifier-p compositor))
       (let* ((x (cf:compositor-cursor-x compositor))
              (y (cf:compositor-cursor-y compositor))
-             (boundary (boundary-at compositor x y)))
-        (if boundary
-            (progn (begin-boundary-grab compositor boundary x y) t)
-            (call-next-method)))
+             (floating (floating-frame-at compositor x y)))
+        (cond
+          (floating (begin-floating-grab compositor floating x y) t)
+          (t
+           (let ((boundary (boundary-at compositor x y)))
+             (if boundary
+                 (progn (begin-boundary-grab compositor boundary x y) t)
+                 (call-next-method))))))
       (call-next-method)))
 
 (defun end-grab (&optional (compositor *compositor*))

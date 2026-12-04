@@ -136,6 +136,7 @@ on a VT -- and START/STOP own the lifetime of both.")
    #:workspace-shown-windows
    #:workspace-tiled-frames
    #:workspace-floating-frames
+   #:window-preferred-size
    #:workspace-focused
    #:workspace-frames
    #:workspace-target-frame

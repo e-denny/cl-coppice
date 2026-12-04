@@ -177,22 +177,69 @@ DIRECTION defaults to :ROW and only a layout that reads the tree (DWINDLE) cares
 A floating window would otherwise arrive exactly where the last one is, which makes the
 second one look as if it never appeared.")
 
+(defun window-size-hints (window)
+  "WINDOW's xdg_toplevel minimum and maximum size hints.
+
+Returns four values, the minimum width and height and the maximum width and height.  A
+zero maximum means the client set no limit, which is what the protocol says.  A window
+with no toplevel role answers zeroes, so a caller can treat the hints as absent."
+  (let* ((shell (and (typep window 'srv:surface)
+                     (srv:surface-shell-surface window)))
+         (toplevel (and shell (srv:xdg-surface-role shell))))
+    (if (typep toplevel 'srv:xdg-toplevel)
+        (values (srv:xdg-toplevel-min-width toplevel)
+                (srv:xdg-toplevel-min-height toplevel)
+                (srv:xdg-toplevel-max-width toplevel)
+                (srv:xdg-toplevel-max-height toplevel))
+        (values 0 0 0 0))))
+
+(defun window-preferred-size (window)
+  "The size WINDOW's client chose for itself, as (WIDTH HEIGHT), or NIL.
+
+The surface's current buffer is the client's own idea of its size -- what it picked
+before the compositor asked for anything -- which is the honest first rectangle for a
+window that floats, where nothing else decides a size.  The xdg_toplevel's minimum and
+maximum hints bound it, because a client that states a range means it.  A surface with
+no buffer yet -- or something that is not a surface at all, which is what a test's
+pseudo-client is -- answers NIL, and the caller falls back to its own geometry."
+  (let* ((buffer (and (typep window 'srv:surface)
+                      (srv:surface-current-buffer window)))
+         (width (and buffer (cf.render:buffer-pixel-width buffer)))
+         (height (and buffer (cf.render:buffer-pixel-height buffer))))
+    (when (and width height (plusp width) (plusp height))
+      (multiple-value-bind (minimum-width minimum-height maximum-width maximum-height)
+          (window-size-hints window)
+        (list (max (or minimum-width 0)
+                   (if (and maximum-width (plusp maximum-width))
+                       (min maximum-width width)
+                       width))
+              (max (or minimum-height 0)
+                   (if (and maximum-height (plusp maximum-height))
+                       (min maximum-height height)
+                       height)))))))
+
 (defun workspace-add-floating-window (workspace window)
   "Put WINDOW in a new floating frame of WORKSPACE and return the frame.
 
-The frame is made outside the group's tiled tree, so no layout divides the space for it,
-and is given a cascade rectangle over the group's region: the layout never sees it, and
-WORKSPACE-FRAME-RECTS reports it after the tiles.  The client joins the frame as its
-tab, which is what makes a dialog with a floating window of its own fit the model.
-Returns the frame."
+The frame is made outside the group's tiled tree, so no layout divides the space for it.
+It is cascaded from the group's region and sized to what the client asked for -- the
+surface's buffer, bounded by its size hints -- because a floating window's size is the
+client's, not the compositor's; a client with no buffer yet gets the cascade's own two
+thirds.  The client joins the frame as its tab, which is what makes a dialog with a
+floating window of its own fit the model.  Returns the frame."
   (let* ((frames (workspace-floating-frames workspace))
          (rect (workspace-region-rect workspace))
+         (cascade (cascade-rect (length frames)
+                                (first rect) (second rect)
+                                (third rect) (fourth rect)
+                                :offset +floating-cascade-offset+))
+         (size (or (window-preferred-size window)
+                   (list (third cascade) (fourth cascade))))
          (frame (make-frame
-                 :rect (cascade-rect (+ (length (workspace-tiled-frames workspace))
-                                        (length frames))
-                                     (first rect) (second rect)
-                                     (third rect) (fourth rect)
-                                     :offset +floating-cascade-offset+))))
+                 :rect (clamp-frame-rect (list (first cascade) (second cascade)
+                                               (first size) (second size))
+                                         (first rect) (second rect)
+                                         (third rect) (fourth rect)))))
     (frame-add-client frame window)
     (setf (workspace-floating-frames workspace) (append frames (list frame)))
     frame))

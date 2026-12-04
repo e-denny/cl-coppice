@@ -1303,8 +1303,10 @@ which is the link WL_COMPOSITOR.CREATE_SURFACE makes in a real session."
             "holding the window the rule named")
         (ok (= 1 (length (coppice:workspace-tiled-frames group)))
             "beside the one tile the group already had")
-        (ok (equal '(32 32) (node-position surface))
-            "cascaded over the tile rather than given a share of it")
+        (ok (equal '(0 0) (node-position surface))
+            "at the region's origin, over the tile rather than given a share of it")
+        (ok (equal '(0 0 200 150) (coppice:frame-rect (first floating)))
+            "and sized to what the client asked for")
         (ok (scene:node-visible-p (cf:surface-scene-node surface))
             "and on screen")))))
 
@@ -1379,3 +1381,159 @@ which is the link WL_COMPOSITOR.CREATE_SURFACE makes in a real session."
                 "and leaves the tiled tree")
             (ok (= 1 (length (coppice:workspace-tiled-frames group)))
                 "which keeps its one empty frame for the next launch")))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Moving and resizing a floating window (D158)
+;;; ---------------------------------------------------------------------------
+;;
+;; Super and the left button is the same gesture that drags a boundary (D150); on a
+;; floating window the press is inside the rectangle rather than on a line, so the
+;; window moves, and on its edge or corner it resizes.  The floating window's size is
+;; the client's, so the first rectangle comes from the buffer it committed.
+
+(defun launch-a-floating-window (compositor &key (width 200) (height 150))
+  "Launch a window the rules float, and return (values SURFACE FRAME TOPLEVEL)."
+  (multiple-value-bind (surface node toplevel) (fake-window compositor :app-id "dialog"
+                                                             :width width
+                                                             :height height)
+    (declare (ignore node))
+    (values surface
+            (first (coppice:workspace-floating-frames
+                    (coppice:current-workspace compositor)))
+            toplevel)))
+
+(deftest a-floating-window-starts-at-the-size-its-client-asked-for
+  (with-coppice (compositor :width 800 :height 600)
+    (apply-rule-config compositor "(rule :app-id \"dialog\" :float t)")
+    (multiple-value-bind (surface frame) (launch-a-floating-window compositor
+                                                                    :width 320 :height 240)
+      (ok (equal '(0 0 320 240) (coppice:frame-rect frame))
+          "the frame is the client's own size at the cascade's origin")
+      (ok (equal '(0 0) (node-position surface))
+          "and the window is drawn there"))))
+
+(deftest a-floating-window-is-dragged-with-super-and-the-left-button
+  (with-coppice (compositor :width 800 :height 600)
+    (apply-rule-config compositor "(rule :app-id \"dialog\" :float t)")
+    (multiple-value-bind (surface frame) (launch-a-floating-window compositor)
+      (cf:inject-key compositor "Super_L" :pressed)
+      (cf:inject-pointer-motion compositor 100 75)
+      (ok (eq t (cf:inject-pointer-button compositor :left :pressed))
+          "a press inside the window starts a drag")
+      (cf:inject-pointer-motion compositor 150 100)
+      (ok (equal '(50 25 200 150) (coppice:frame-rect frame))
+          "the rectangle follows the pointer's movement")
+      (ok (equal '(50 25) (node-position surface))
+          "and the window is drawn where the rectangle says")
+      (cf:inject-pointer-button compositor :left :released)
+      (cf:inject-key compositor "Super_L" :released)
+      (ok (null (cf:compositor-grab compositor)) "the release ends the drag")
+      (cf:inject-pointer-motion compositor 400 400)
+      (ok (equal '(50 25 200 150) (coppice:frame-rect frame))
+          "and a later motion does not move it"))))
+
+(deftest a-floating-window-is-resized-from-its-corner
+  (with-coppice (compositor :width 800 :height 600)
+    (apply-rule-config compositor "(rule :app-id \"dialog\" :float t)")
+    (multiple-value-bind (surface frame) (launch-a-floating-window compositor)
+      (cf:inject-key compositor "Super_L" :pressed)
+      (cf:inject-pointer-motion compositor 198 148)
+      (cf:inject-pointer-button compositor :left :pressed)
+      (cf:inject-pointer-motion compositor 300 250)
+      (ok (equal '(0 0 302 252) (coppice:frame-rect frame))
+          "the bottom-right corner follows the pointer")
+      (ok (equal '(0 0) (node-position surface)) "the opposite corner stayed put")
+      (cf:inject-pointer-button compositor :left :released)
+      (cf:inject-key compositor "Super_L" :released))))
+
+(deftest a-floating-window-resized-from-the-left-edge-keeps-its-right-edge
+  (with-coppice (compositor :width 800 :height 600)
+    (apply-rule-config compositor "(rule :app-id \"dialog\" :float t)")
+    (multiple-value-bind (surface frame) (launch-a-floating-window compositor)
+      (declare (ignore surface))
+      (cf:inject-key compositor "Super_L" :pressed)
+      (cf:inject-pointer-motion compositor 2 75)
+      (cf:inject-pointer-button compositor :left :pressed)
+      (cf:inject-pointer-motion compositor 50 75)
+      (ok (equal '(48 0 152 150) (coppice:frame-rect frame))
+          "the left edge moves while the right edge stays where it was")
+      (cf:inject-pointer-button compositor :left :released)
+      (cf:inject-key compositor "Super_L" :released))))
+
+(deftest a-floating-window-cannot-be-dragged-out-of-the-region
+  (with-coppice (compositor :width 800 :height 600)
+    (apply-rule-config compositor "(rule :app-id \"dialog\" :float t)")
+    (multiple-value-bind (surface frame) (launch-a-floating-window compositor)
+      (declare (ignore surface))
+      (cf:inject-key compositor "Super_L" :pressed)
+      (cf:inject-pointer-motion compositor 100 75)
+      (cf:inject-pointer-button compositor :left :pressed)
+      (cf:inject-pointer-motion compositor 900 700)
+      (ok (equal '(600 450 200 150) (coppice:frame-rect frame))
+          "the far edge stops at the region's")
+      (cf:inject-pointer-motion compositor 0 0)
+      (ok (equal '(0 0 200 150) (coppice:frame-rect frame))
+          "and the near corner at the region's origin")
+      (cf:inject-pointer-button compositor :left :released)
+      (cf:inject-key compositor "Super_L" :released))))
+
+(deftest a-press-on-a-floating-window-without-the-modifier-is-the-clients
+  (with-coppice (compositor :width 800 :height 600)
+    (apply-rule-config compositor "(rule :app-id \"dialog\" :float t)")
+    (multiple-value-bind (surface frame) (launch-a-floating-window compositor)
+      (cf:inject-pointer-motion compositor 100 75)
+      (cf:inject-pointer-button compositor :left :pressed)
+      (ok (null (cf:compositor-grab compositor)) "no drag started")
+      (cf:inject-pointer-motion compositor 150 100)
+      (ok (equal '(0 0 200 150) (coppice:frame-rect frame))
+          "the window did not move")
+      (ok (eq surface (first (cf:compositor-focus-stack compositor)))
+          "the click focused the window, as before")
+      (cf:inject-pointer-button compositor :left :released))))
+
+(deftest a-client-move-request-of-a-floating-window-becomes-its-rectangle
+  (with-coppice (compositor :width 800 :height 600)
+    (apply-rule-config compositor "(rule :app-id \"dialog\" :float t)")
+    (multiple-value-bind (surface frame toplevel) (launch-a-floating-window compositor)
+      (cf:inject-pointer-motion compositor 100 75)
+      (cf:inject-pointer-button compositor :left :pressed)
+      (ok (srv:toplevel-move-requested surface toplevel 1
+                                       (cf:compositor-seat compositor))
+          "the client's xdg_toplevel.move starts a drag")
+      (cf:inject-pointer-motion compositor 200 150)
+      (cf:inject-pointer-button compositor :left :released)
+      (ok (equal '(100 75 200 150) (coppice:frame-rect frame))
+          "the release writes the drag into the frame's rectangle")
+      (coppice:apply-layout compositor)
+      (ok (equal '(100 75) (node-position surface))
+          "so a later layout pass leaves the window where it was dragged"))))
+
+(deftest a-client-resize-request-of-a-floating-window-becomes-its-rectangle
+  (with-coppice (compositor :width 800 :height 600)
+    (apply-rule-config compositor "(rule :app-id \"dialog\" :float t)")
+    (multiple-value-bind (surface frame toplevel) (launch-a-floating-window compositor)
+      (cf:inject-pointer-motion compositor 198 148)
+      (cf:inject-pointer-button compositor :left :pressed)
+      (ok (srv:toplevel-resize-requested
+           surface toplevel 1
+           (cf:compositor-seat compositor)
+           (logior cf.grab:+edge-right+ cf.grab:+edge-bottom+))
+          "the client's xdg_toplevel.resize starts a resize")
+      (cf:inject-pointer-motion compositor 300 250)
+      (cf:inject-pointer-button compositor :left :released)
+      (ok (equal '(0 0 302 252) (coppice:frame-rect frame))
+          "the size the drag asked for is the frame's rectangle"))))
+
+(deftest a-client-move-request-of-a-tiled-window-is-undone-by-the-layout
+  (with-coppice (compositor :width 800 :height 600)
+    (multiple-value-bind (surface node toplevel) (fake-window compositor)
+      (declare (ignore node))
+      (cf:inject-pointer-motion compositor 100 75)
+      (cf:inject-pointer-button compositor :left :pressed)
+      (ok (srv:toplevel-move-requested surface toplevel 1
+                                       (cf:compositor-seat compositor))
+          "a tiled client may ask to move as well")
+      (cf:inject-pointer-motion compositor 300 300)
+      (cf:inject-pointer-button compositor :left :released)
+      (ok (equal '(0 0) (node-position surface))
+          "but the layout owns a tile's place, so the pass puts it back"))))
