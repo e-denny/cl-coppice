@@ -160,7 +160,8 @@ What exists:
   `.resize` request ends as the same rectangle (D156, D158); the pointer shows what the
   gesture under it would do -- a double arrow on a line's axis, the diagonal at a floating
   window's corner -- and that picture can outrank a client's own cursor while it does
-  (D159).  A session is
+  (D159); the keyboard moves and resizes a floating window too, with a nudge that lands on
+  the region's edge when it comes within eight pixels of it (D160).  A session is
   headless, nested inside another compositor, or on a VT: `coppice:main` nests by default
   when WAYLAND_DISPLAY names a live compositor, and `--headless`/`--nested`/`--drm` choose
   explicitly. A new window joins the focused region's selected group and is tiled

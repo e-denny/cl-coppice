@@ -534,6 +534,17 @@ four-way arrow on its body, and an arrow everywhere else -- a shape only while t
 would happen, because without the modifier the press is the client's (D159).  A region split's ratio is not saved: a region tree
 is configuration, so a restart rebuilds the division from the file (D150-D152).
 
+The keyboard does the same two things, with the drag's own arithmetic.  `move-floating` and
+`resize-floating` act on the focused window when it is floating: a move translates it, and a
+resize moves the edge the direction names (`:up` is the top edge) while the opposite edges stay
+put, so a negative step pulls that edge in.  The step is eight pixels by default -- the distance
+at which the pointer would be said to be on the edge -- and a nudge that brings an edge within
+that distance of the region's edge, moving towards it, lands flush against it, so one press
+reaches the edge without counting pixels.  `:step` names the distance, `:snap nil` moves by
+exactly the step every time, and a tiled window is left alone rather than refused, so the same
+keys are harmless in a group of tiles.  A pointer drag does not snap: a continuous gesture that
+jumps fights the hand, while a discrete one that lands helps it (D160).
+
 ```lisp
 (bind "Super+Escape" (end-grab))   ; the drag's own way out; not bound by default
 ```
@@ -544,14 +555,17 @@ A binding names a command and its arguments, positionally and by keyword:
 group and a step are how a key says where and how much: `(switch-workspace "code" :region
 :left)` shows a group on the side of a split a binding names, and
 `(adjust-master-ratio -0.05)` or `(resize-column 40)` move a divider's value by a step,
-clamped to the range the layout accepts.  The commands a binding may call are `quit`,
+clamped to the range the layout accepts, and `(move-floating :left :step 24)` or
+`(resize-floating :right :snap nil)` nudge a floating window (D160).  The commands a binding may call are `quit`,
 `switch-workspace`, `focus-next-window`, `focus-previous-window`, `focus-window`,
 `rotate-frame`, `split-region`, `resize-column`, `adjust-master-ratio`, `consume-frame`,
-`expel-frame` and `end-grab`; each declares the arguments and the keys it takes, and a
+`expel-frame`, `end-grab`, `move-floating` and `resize-floating`; each declares the arguments
+and the keys it takes, and a
 region name is checked against the regions the file declares.  Everything else in the image is still reachable from the
-REPL, which is the same call without the binding in front of it.
+REPL, which is the same call without the binding in front of it.  No floating-window key is
+bound by default: the built-in set stays small, and these two are for a file to pick.
 
-What exists today (D142-D158): the model, the commands and the configuration.  `(screens)`,
+What exists today (D142-D160): the model, the commands and the configuration.  `(screens)`,
 `(workspaces)`, `(overview)`, `(overview-frames)`, `(split-region ...)`,
 `(workspace-split-frame ...)`, `(workspace-focus-frame ...)`,
 `(workspace-add-window group client :frame frame :float t)`, `(workspace-tiled-frames ...)`,
@@ -562,11 +576,12 @@ What exists today (D142-D158): the model, the commands and the configuration.  `
 registry as a `(layout ...)` type, the `region`, `split`, `group` and `rule` sections that
 build and populate the tree, the pointer drag of a region split's line and of a group's lines
 under dwindle, master/stack and scrolling, the bindings that name a region, a group or a step
-(D150-D154), the floating frame, the rules that fill it, and the drag that moves and resizes
-it (D156-D158).  What does not: a themed cursor or `cursor-shape-v1`, so
+(D150-D154), the floating frame, the rules that fill it, the drag that moves and resizes
+it (D156-D158), and the keys that nudge and resize it with snapping to the region's edge
+(D160).  What does not: a themed cursor or `cursor-shape-v1`, so
 a client cannot ask for an arrow of its own, a way to name a client or an overview entry, so
-the drag and the overview's commands stay REPL calls, a dragged `master-count` (a count is discrete, not a line), keyboard move and resize of
-a floating window, snapping it to a region edge, the overview's rendering, `:reapply`,
+the drag and the overview's commands stay REPL calls, a dragged `master-count` (a count is discrete, not a line), snapping to another
+window's edge or to a grid, a default key for moving a floating window, the overview's rendering, `:reapply`,
 a rule that names an output, a size or a layer surface, a state file that remembers a region
 tree -- structure belongs to the configuration, so a restart rebuilds it from the file -- and a
 session with two outputs walked on a real card.

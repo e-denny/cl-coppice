@@ -992,12 +992,15 @@ screen and the two dividers on keys too (D154), and scrolling's consume and expe
 the floating frame that sits outside a group's tiled tree (D156), the window rules that fill
 it -- app-id or title to region, group, layout and float, first match wins (D157) -- and the
 Super-drag that moves and resizes a floating window, with a client's own move or resize
-request ending as the same rectangle (D158), and the pointer shape that announces those
-gestures -- a replaceable compositor cursor image that can outrank a client's (D159): 113
-tests across the nine slices, 43 more in these four, suite at 845.  Not implemented: a tree
+request ending as the same rectangle (D158), the pointer shape that announces those
+gestures -- a replaceable compositor cursor image that can outrank a client's (D159) -- and
+the keys that move and resize a floating window, a nudge landing on the region's edge when
+it comes within the pointer's own tolerance of it (D160): 113
+tests across the nine slices, 50 more in these five, suite at 852.  Not implemented: a tree
 named separately for each output (there is no `(output ...)` section yet), an argument type
 that names a client or an overview entry, a dragged `master-count`, a themed cursor and
-`cursor-shape-v1`, keyboard move and resize, snapping, a rule that names an output, a size
+`cursor-shape-v1`, snapping to another window's edge or to a grid, a default key for a
+floating window, a rule that names an output, a size
 or a layer surface, `:reapply`, the overview's rendering, and remembering a region tree in
 the state file (structure belongs to the configuration, D143).
 

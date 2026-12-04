@@ -577,7 +577,11 @@ Layouts
       the same hit test the press uses, shown while the modifier is held, and kept by a drag
       in flight; the scene's cursor image is replaceable and can outrank a client's (D159)
 - [ ] a themed cursor and `cursor-shape-v1`, so a client can ask for its own arrow shape
-- [ ] snapping a floating window to a region edge, and keyboard move/resize
+- [x] keyboard move and resize of a floating window: `move-floating` and `resize-floating`
+      take a direction, a pixel step and whether to snap, and act on the focused window when
+      it is floating; an edge that comes within the pointer's own tolerance of the region's
+      edge lands flush against it (D160)
+- [ ] snapping a floating window to another window's edge or to a grid, and a default key
 - [ ] move/resize/swap/focus bindings
 - [x] per-group layout on top of the region's: a group carries its own rule, and a
       `(workspace-layout ...)` by group name reaches both sides of a split; group names and
