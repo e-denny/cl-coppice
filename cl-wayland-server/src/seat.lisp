@@ -275,7 +275,11 @@ drifting apart.  Returns the serial used."
       (when old
         (seat-focus-changed seat old nil))
       (when surface
-        (seat-focus-changed seat surface t)))
+        (seat-focus-changed seat surface t))
+      ;; The primary selection follows the keyboard: the client that lost focus
+      ;; is told its offer is gone and the one that gained it receives the
+      ;; current selection.  The protocol module owns the events.
+      (primary-selection-focus-changed seat old surface))
     serial))
 
 (defun set-pointer-focus (seat surface x y &optional serial)

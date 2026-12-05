@@ -344,6 +344,54 @@ transitions and error replies the protocol requires.")
                 #:+zxdg-toplevel-decoration-v1-error-invalid-mode+
                 #:+zxdg-toplevel-decoration-v1-mode-client-side+
                 #:+zxdg-toplevel-decoration-v1-mode-server-side+)
+  ;; Primary selection and data-control.  Their objects are in OBJECTS.LISP,
+  ;; the state machines in PRIMARY-SELECTION.LISP and DATA-CONTROL.LISP.
+  (:import-from #:wp-primary-selection-unstable-v1
+                #:zwp-primary-selection-device-manager-v1.destroy
+                #:zwp-primary-selection-device-manager-v1.create-source
+                #:zwp-primary-selection-device-manager-v1.get-device
+                #:zwp-primary-selection-device-v1.set-selection
+                #:zwp-primary-selection-device-v1.destroy
+                #:zwp-primary-selection-device-v1.data-offer
+                #:zwp-primary-selection-device-v1.selection
+                #:zwp-primary-selection-offer-v1.receive
+                #:zwp-primary-selection-offer-v1.destroy
+                #:zwp-primary-selection-offer-v1.offer
+                #:zwp-primary-selection-source-v1.offer
+                #:zwp-primary-selection-source-v1.destroy
+                #:zwp-primary-selection-source-v1.send
+                #:zwp-primary-selection-source-v1.cancelled
+                #:+zwp-primary-selection-device-v1-data-offer+
+                #:+zwp-primary-selection-device-v1-selection+
+                #:+zwp-primary-selection-offer-v1-offer+
+                #:+zwp-primary-selection-source-v1-send+
+                #:+zwp-primary-selection-source-v1-cancelled+)
+  (:import-from #:ext-data-control-v1
+                #:ext-data-control-manager-v1.destroy
+                #:ext-data-control-manager-v1.create-data-source
+                #:ext-data-control-manager-v1.get-data-device
+                #:ext-data-control-device-v1.set-selection
+                #:ext-data-control-device-v1.set-primary-selection
+                #:ext-data-control-device-v1.destroy
+                #:ext-data-control-device-v1.data-offer
+                #:ext-data-control-device-v1.selection
+                #:ext-data-control-device-v1.primary-selection
+                #:ext-data-control-offer-v1.receive
+                #:ext-data-control-offer-v1.destroy
+                #:ext-data-control-offer-v1.offer
+                #:ext-data-control-source-v1.offer
+                #:ext-data-control-source-v1.destroy
+                #:ext-data-control-source-v1.send
+                #:ext-data-control-source-v1.cancelled
+                #:+ext-data-control-device-v1-data-offer+
+                #:+ext-data-control-device-v1-selection+
+                #:+ext-data-control-device-v1-finished+
+                #:+ext-data-control-device-v1-primary-selection+
+                #:+ext-data-control-offer-v1-offer+
+                #:+ext-data-control-source-v1-send+
+                #:+ext-data-control-source-v1-cancelled+
+                #:+ext-data-control-device-v1-error-used-source+
+                #:+ext-data-control-source-v1-error-invalid-offer+)
   ;; xdg-shell has its own protocol XML, so its requests live in a generated
   ;; package of their own.  This server implements version 1 of it; see
   ;; XDG-SHELL.LISP for the state machine and the objects.
@@ -825,6 +873,49 @@ transitions and error replies the protocol requires.")
    #:+wl-data-offer-error-invalid-action-mask+
    #:+wl-data-offer-error-invalid-action+
    #:+wl-data-offer-error-invalid-offer+
+   ;; Primary selection: X11's middle-click clipboard, focus-gated.
+   #:+primary-selection-manager-version+
+   #:primary-selection-device-manager
+   #:primary-selection-device
+   #:primary-selection-source
+   #:primary-selection-offer
+   #:add-primary-selection-manager-global
+   #:seat-primary-selection
+   #:seat-primary-selection-devices
+   #:primary-selection-device-seat
+   #:primary-selection-device-offer
+   #:primary-selection-source-mime-types
+   #:primary-selection-source-seat
+   #:primary-selection-offer-mime-types
+   #:primary-selection-offer-source
+   #:primary-selection-offer-device
+   #:set-seat-primary-selection
+   #:send-primary-selection-to
+   #:primary-selection-focus-changed
+   ;; Data-control: a clipboard manager's view of both selections.
+   #:+data-control-manager-version+
+   #:ext-data-control-manager
+   #:ext-data-control-device
+   #:ext-data-control-source
+   #:ext-data-control-offer
+   #:add-data-control-manager-global
+   #:seat-data-control-devices
+   #:seat-selection-change-hooks
+   #:note-selection-change
+   #:note-data-control-device
+   #:notify-data-control-selection-change
+   #:ext-data-control-device-seat
+   #:ext-data-control-source-mime-types
+   #:ext-data-control-source-used-p
+   #:ext-data-control-source-seat
+   #:ext-data-control-source-purpose
+   #:ext-data-control-offer-mime-types
+   #:ext-data-control-offer-source
+   #:ext-data-control-offer-device
+   #:selection-source-mime-types
+   #:selection-source-send
+   #:selection-source-cancelled
+   #:selection-source-target
    ;; Globals: what the compositor offers, and the bind that hands it out.
    #:global
    #:global-name

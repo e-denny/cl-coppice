@@ -539,3 +539,370 @@ wl_data_device_manager (4) -- the globals a GTK client asks for."
                  "an expired serial still clears the clipboard")
              (ok (= 1 (length (srv:display-clients display))) "and the client lives"))
         (ffi:close-fd socket)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Primary selection and data-control
+;;;
+;;; The two protocols share the seat's selections with the data device, so the
+;;; tests here are mostly about who is told what: the primary selection is
+;;; focus-gated, and a data-control client sees both selections whichever
+;;; protocol set them.
+;;; ---------------------------------------------------------------------------
+
+(defmacro with-selection-display ((display &key (capabilities 3)) &body body)
+  "A display offering wl_shm, wl_compositor, wl_seat and all three selection
+managers, in the order the tests bind them."
+  `(with-data-device-display (,display :capabilities ,capabilities)
+     (srv:add-primary-selection-manager-global ,display)
+     (srv:add-data-control-manager-global ,display)
+     (locally ,@body)))
+
+(defun bind-selection-globals (display socket &key (seat-id 4) (data-manager-id 5)
+                                                  (primary-manager-id 6)
+                                                  (control-manager-id 7))
+  "Bind wl_seat, the data device and both selection managers on SOCKET."
+  (send-get-registry socket 2)
+  (run-server display)
+  (read-events socket)                          ; the global announcements
+  (send-bind socket 2 3 "wl_seat" 4 seat-id)
+  (send-bind socket 2 4 "wl_data_device_manager" 3 data-manager-id)
+  (send-bind socket 2 5 "zwp_primary_selection_device_manager_v1" 1
+             primary-manager-id)
+  (send-bind socket 2 6 "ext_data_control_manager_v1" 1 control-manager-id)
+  (run-server display)
+  (read-events socket))                         ; name, capabilities
+
+(defun make-test-surface (display socket &key (compositor-id 30) (surface-id 31))
+  "Bind wl_compositor on SOCKET and create one surface; returns the resource."
+  (send-bind socket 2 2 "wl_compositor" 1 compositor-id)
+  (send-message socket compositor-id 0
+                (lambda (buffer) (wire:put-new-id buffer surface-id)))
+  (run-server display)
+  (surface-object display surface-id))
+
+(defun get-primary-device (display socket &key (manager-id 6) (seat-id 4)
+                                             (device-id 8))
+  "zwp_primary_selection_device_manager_v1.get_device; returns the events."
+  (send-message socket manager-id 1
+                (lambda (buffer)
+                  (wire:put-new-id buffer device-id)
+                  (wire:put-object buffer seat-id)))
+  (run-server display)
+  (read-events socket))
+
+(defun create-primary-source (display socket &key (manager-id 6) (source-id 7)
+                                                (mime-types '("text/plain")))
+  "create_source then one offer request per mime type."
+  (send-message socket manager-id 0
+                (lambda (buffer) (wire:put-new-id buffer source-id)))
+  (dolist (mime-type mime-types)
+    (send-message socket source-id 0
+                  (lambda (buffer) (wire:put-string buffer mime-type))))
+  (run-server display))
+
+(defun set-primary-selection (display socket &key (device-id 8) (source-id 7) serial)
+  "zwp_primary_selection_device_v1.set_selection."
+  (send-message socket device-id 0
+                (lambda (buffer)
+                  (wire:put-object buffer source-id)
+                  (wire:put-uint buffer serial)))
+  (run-server display))
+
+(defun get-data-control-device (display socket &key (manager-id 7) (seat-id 4)
+                                                  (device-id 9))
+  "ext_data_control_manager_v1.get_data_device; returns the events."
+  (send-message socket manager-id 1
+                (lambda (buffer)
+                  (wire:put-new-id buffer device-id)
+                  (wire:put-object buffer seat-id)))
+  (run-server display)
+  (read-events socket))
+
+(defun create-data-control-source (display socket &key (manager-id 7) (source-id 10)
+                                                     (mime-types '("text/plain")))
+  "create_data_source then one offer request per mime type."
+  (send-message socket manager-id 0
+                (lambda (buffer) (wire:put-new-id buffer source-id)))
+  (dolist (mime-type mime-types)
+    (send-message socket source-id 0
+                  (lambda (buffer) (wire:put-string buffer mime-type))))
+  (run-server display))
+
+(defun set-data-control-selection (display socket &key (device-id 9) (source-id 10))
+  "ext_data_control_device_v1.set_selection."
+  (send-message socket device-id 0
+                (lambda (buffer) (wire:put-object buffer source-id)))
+  (run-server display))
+
+(defun set-data-control-primary-selection (display socket &key (device-id 9)
+                                                          (source-id 10))
+  "ext_data_control_device_v1.set_primary_selection."
+  (send-message socket device-id 2
+                (lambda (buffer) (wire:put-object buffer source-id)))
+  (run-server display))
+
+(deftest only-the-focused-client-is-shown-the-primary-selection
+  (with-selection-display (display)
+    (let ((owner (raw-connect display))
+          (target (raw-connect display)))
+      (unwind-protect
+           (let ((seat (seat-of display)))
+             (bind-selection-globals display owner)
+             (bind-selection-globals display target :seat-id 34 :data-manager-id 35
+                                               :primary-manager-id 36
+                                               :control-manager-id 37)
+             (make-test-surface display owner :compositor-id 30 :surface-id 31)
+             (let ((target-surface (make-test-surface display target
+                                                      :compositor-id 40
+                                                      :surface-id 41)))
+               (get-primary-device display owner :manager-id 6 :seat-id 4
+                                             :device-id 8)
+               (get-primary-device display target :manager-id 36 :seat-id 34
+                                              :device-id 38)
+               (create-primary-source display owner :manager-id 6 :source-id 20)
+               (set-primary-selection display owner :device-id 8
+                                      :source-id 20
+                                      :serial (srv:display-next-serial display))
+               (ok (null (read-events target :timeout 0.05))
+                   "a client without focus is offered nothing")
+               (srv:set-keyboard-focus seat target-surface)
+               (run-server display)
+               (let ((events (read-events target)))
+                 (ok (= 3 (length events)) "data_offer, offer, selection")
+                 (let ((offer (offer-of events)))
+                   (destructuring-bind ((id0 op0 r0) (id1 op1 r1) (id2 op2 r2))
+                       events
+                     (declare (ignore r0))
+                     (ok (= 38 id0) "the offer arrives on the focused client's device")
+                     (ok (= 0 op0) "zwp_primary_selection_device_v1.data_offer")
+                     (ok (= offer id1) "and is named before any event about it")
+                     (ok (string= "text/plain" (wire:read-string r1)))
+                     (ok (= 1 op2) "zwp_primary_selection_device_v1.selection")
+                     (ok (= offer (wire:read-uint r2))
+                         "which names the offer just introduced"))))
+               (srv:set-keyboard-focus seat nil)
+               (run-server display)
+               (let ((events (read-events target)))
+                 (ok (= 1 (length events)) "losing focus takes the offer away")
+                 (destructuring-bind (id opcode reader) (first events)
+                   (ok (= 38 id))
+                   (ok (= 1 opcode))
+                   (ok (= 0 (wire:read-uint reader)) "selection with a null id")))))
+        (ffi:close-fd owner)
+        (ffi:close-fd target)))))
+
+(deftest a-primary-offer-forwards-its-descriptor-to-the-source
+  (with-selection-display (display)
+    (let ((owner (raw-connect display))
+          (target (raw-connect display)))
+      (unwind-protect
+           (let ((seat (seat-of display)))
+             (bind-selection-globals display owner)
+             (bind-selection-globals display target :seat-id 34 :data-manager-id 35
+                                               :primary-manager-id 36
+                                               :control-manager-id 37)
+             (let ((target-surface (make-test-surface display target
+                                                      :compositor-id 40
+                                                      :surface-id 41)))
+               (get-primary-device display owner :manager-id 6 :seat-id 4
+                                             :device-id 8)
+               (get-primary-device display target :manager-id 36 :seat-id 34
+                                              :device-id 38)
+               (create-primary-source display owner :manager-id 6 :source-id 20)
+               (set-primary-selection display owner :device-id 8
+                                      :source-id 20
+                                      :serial (srv:display-next-serial display))
+               (srv:set-keyboard-focus seat target-surface)
+               (run-server display)
+               (let ((offer (offer-of (read-events target))))
+                 (multiple-value-bind (fd size) (make-client-pool 8 4 #xFF00FF00)
+                   (declare (ignore size))
+                   (unwind-protect
+                        (progn
+                          (send-message target offer 0
+                                        (lambda (buffer)
+                                          (wire:put-string buffer "text/plain")
+                                          (wire:put-fd buffer fd)))
+                          (run-server display)
+                          (multiple-value-bind (messages fds)
+                              (read-events-and-fds owner)
+                            (ok (= 1 (length messages)) "the source hears the receive")
+                            (destructuring-bind (id opcode reader) (first messages)
+                              (ok (= 20 id))
+                              (ok (= 0 opcode)
+                                  "zwp_primary_selection_source_v1.send")
+                              (ok (string= "text/plain" (wire:read-string reader)))
+                              (ok (= 1 (length fds))
+                                  "the descriptor crossed between the two clients"))
+                            (dolist (received fds) (ffi:close-fd received))))
+                     (ffi:close-fd fd))))))
+        (ffi:close-fd owner)
+        (ffi:close-fd target)))))
+
+(deftest a-data-control-client-sees-both-selections
+  (with-selection-display (display)
+    (let ((normal (raw-connect display))
+          (manager (raw-connect display)))
+      (unwind-protect
+           (let ((seat (seat-of display)))
+             (bind-selection-globals display normal)
+             (bind-selection-globals display manager :seat-id 34 :data-manager-id 35
+                                               :primary-manager-id 36
+                                               :control-manager-id 37)
+             (make-test-surface display normal :compositor-id 30 :surface-id 31)
+             (get-data-device display normal :manager-id 5 :seat-id 4
+                                       :device-id 9)
+             (let ((initial (get-data-control-device display manager
+                                                     :manager-id 37 :seat-id 34
+                                                     :device-id 39)))
+               (ok (= 2 (length initial))
+                   "binding the device announces both selections")
+               (destructuring-bind ((id0 op0 r0) (id1 op1 r1)) initial
+                 (declare (ignore r0 r1))
+                 (ok (= 39 id0))
+                 (ok (= 1 op0) "ext_data_control_device_v1.selection")
+                 (ok (= 39 id1))
+                 (ok (= 3 op1) "ext_data_control_device_v1.primary_selection"))
+               (ok (null (srv:seat-selection seat)) "and the normal selection is empty")
+               (ok (null (srv:seat-primary-selection seat))
+                   "as is the primary one"))
+             ;; A normal selection set through wl_data_device.  Device 6 was made
+             ;; above and is the one that will set it.
+             (create-data-source display normal :manager-id 5 :source-id 20)
+             (set-device-selection display normal :device-id 9 :source-id 20
+                                   :serial (srv:display-next-serial display))
+             (let ((events (read-events manager)))
+               (ok (= 3 (length events)) "data_offer, offer, selection")
+               (let ((offer (offer-of events)))
+                 (destructuring-bind ((id0 op0 r0) (id1 op1 r1) (id2 op2 r2))
+                     events
+                   (declare (ignore r0))
+                   (ok (= 39 id0))
+                   (ok (= 0 op0) "data_offer")
+                   (ok (= offer id1))
+                   (ok (string= "text/plain" (wire:read-string r1)))
+                   (ok (= 1 op2) "selection")
+                   (ok (= offer (wire:read-uint r2))))))
+             ;; A primary selection set through the primary selection protocol.
+             (get-primary-device display normal :manager-id 6 :seat-id 4
+                                          :device-id 8)
+             (create-primary-source display normal :manager-id 6 :source-id 21)
+             (set-primary-selection display normal :device-id 8 :source-id 21
+                                    :serial (srv:display-next-serial display))
+             (let ((events (read-events manager)))
+               (ok (= 3 (length events))
+                   "the manager is told about the primary selection too")
+               (destructuring-bind ((id0 op0 r0) (id1 op1 r1) (id2 op2 r2))
+                   events
+                 (declare (ignore op1))
+                 (let ((offer (wire:read-uint r0)))
+                   (ok (= 39 id0))
+                   (ok (= 0 op0) "data_offer")
+                   (ok (= offer id1) "the offer is named before any event about it")
+                   (ok (string= "text/plain" (wire:read-string r1)))
+                   (ok (= 3 op2) "ext_data_control_device_v1.primary_selection")
+                   (ok (= offer (wire:read-uint r2)))))))
+        (ffi:close-fd normal)
+        (ffi:close-fd manager)))))
+
+(deftest a-data-control-source-becomes-the-selection-for-normal-clients
+  (with-selection-display (display)
+    (let ((target (raw-connect display))
+          (manager (raw-connect display)))
+      (unwind-protect
+           (let ((seat (seat-of display)))
+             (bind-selection-globals display target)
+             (bind-selection-globals display manager :seat-id 34 :data-manager-id 35
+                                               :primary-manager-id 36
+                                               :control-manager-id 37)
+             (get-data-device display target :manager-id 5 :seat-id 4
+                                       :device-id 9)
+             (get-data-control-device display manager :manager-id 37 :seat-id 34
+                                               :device-id 39)
+             (read-events manager)                ; the two initial null selections
+             (create-data-control-source display manager :manager-id 37
+                                                  :source-id 10)
+             (set-data-control-selection display manager :device-id 39
+                                                  :source-id 10)
+             (ok (typep (srv:seat-selection seat) 'srv:ext-data-control-source)
+                 "the seat holds the manager's source")
+             (let ((events (read-events target)))
+               (ok (= 4 (length events))
+                   "data_offer, offer, source_actions, selection")
+               (let ((offer (offer-of events)))
+                 (destructuring-bind ((id0 op0 r0) (id1 op1 r1) (id2 op2 r2)
+                                      (id3 op3 r3))
+                     events
+                   (declare (ignore r0))
+                   (ok (= 9 id0))
+                   (ok (= 0 op0) "data_offer")
+                   (ok (= offer id1))
+                   (ok (string= "text/plain" (wire:read-string r1)))
+                   (ok (= 0 (wire:read-uint r2))
+                       "source_actions is `none' for a selection with no drag")
+                   (ok (= 5 op3) "wl_data_device.selection")
+                   (ok (= offer (wire:read-uint r3))))
+                 (multiple-value-bind (fd size) (make-client-pool 8 4 #xFF00FF00)
+                   (declare (ignore size))
+                   (unwind-protect
+                        (progn
+                          (send-message target offer 0
+                                        (lambda (buffer)
+                                          (wire:put-string buffer "text/plain")
+                                          (wire:put-fd buffer fd)))
+                          (run-server display)
+                          (multiple-value-bind (messages fds)
+                              (read-events-and-fds manager)
+                            (ok (some (lambda (message)
+                                        (= 0 (second message)))
+                                      messages)
+                                "the data-control source hears the receive")
+                            (dolist (received fds) (ffi:close-fd received))))
+                     (ffi:close-fd fd))))))
+        (ffi:close-fd target)
+        (ffi:close-fd manager)))))
+
+(deftest a-data-control-source-used-twice-is-refused
+  (with-selection-display (display)
+    (let ((socket (raw-connect display)))
+      (unwind-protect
+           (progn
+             (bind-selection-globals display socket)
+             (get-data-control-device display socket :manager-id 7 :seat-id 4
+                                                 :device-id 9)
+             (read-events socket)
+             (create-data-control-source display socket :manager-id 7 :source-id 10)
+             (set-data-control-selection display socket :device-id 9 :source-id 10)
+             (read-events socket)                 ; the device's own mirrored selection
+             (set-data-control-primary-selection display socket :device-id 9
+                                                            :source-id 10)
+             (destructuring-bind (object-id code message)
+                 (error-reply (read-events socket))
+               (ok (= 9 object-id) "the error names the data-control device")
+               (ok (= 1 code) "ext_data_control_device_v1.error.used_source")
+               (ok (search "already used" message)))
+             (ok (null (srv:display-clients display)) "the client is disconnected"))
+        (ffi:close-fd socket)))))
+
+(deftest an-offer-after-a-data-control-source-is-used-is-refused
+  (with-selection-display (display)
+    (let ((socket (raw-connect display)))
+      (unwind-protect
+           (progn
+             (bind-selection-globals display socket)
+             (get-data-control-device display socket :manager-id 7 :seat-id 4
+                                                 :device-id 9)
+             (read-events socket)
+             (create-data-control-source display socket :manager-id 7 :source-id 10)
+             (set-data-control-selection display socket :device-id 9 :source-id 10)
+             (read-events socket)                 ; the device's own mirrored selection
+             ;; offer after use, on the source itself.
+             (send-message socket 10 0
+                           (lambda (buffer) (wire:put-string buffer "text/html")))
+             (run-server display)
+             (destructuring-bind (object-id code message)
+                 (error-reply (read-events socket))
+               (ok (= 10 object-id) "the error names the source")
+               (ok (= 1 code) "ext_data_control_source_v1.error.invalid_offer")
+               (ok (search "after the source was used" message))))
+        (ffi:close-fd socket)))))

@@ -377,6 +377,12 @@ global stays at version 3 rather than naming a device that does not exist."
     ;; wl_compositor *and* wl_data_device_manager, so a compositor without this global
     ;; hands every GTK client a window it cannot type into.
     (srv:add-data-device-manager-global display)
+    ;; Primary selection is X11's middle-click clipboard; a toolkit that offers
+    ;; it binds this global and a click pastes without Ctrl+V.  Data-control is
+    ;; the clipboard manager's view of both selections; this server has no
+    ;; privilege separation yet, so the global is offered to every client.
+    (srv:add-primary-selection-manager-global display)
+    (srv:add-data-control-manager-global display)
     (srv:set-seat-keymap seat (input:make-keymap) :repeat-rate 25 :repeat-delay 600)
     ;; Three default bindings, installed here because this compositor is the
     ;; tinywl-shaped default.  A compositor removes them or adds its own.

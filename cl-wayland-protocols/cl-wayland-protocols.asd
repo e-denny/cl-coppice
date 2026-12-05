@@ -23,7 +23,14 @@ system is written by hand."
           :components ((:wayland-protocol "xdg-shell")))
          (:module "linux-dmabuf"
           :components ((:wayland-protocol "linux-dmabuf-v1")))))
+       (:module "staging"
+        :components
+        ((:module "ext-data-control"
+          :components ((:wayland-protocol "ext-data-control-v1")))))
        (:module "unstable"
         :components
         ((:module "xdg-decoration"
-          :components ((:wayland-protocol "xdg-decoration-unstable-v1")))))))))))
+          :components ((:wayland-protocol "xdg-decoration-unstable-v1")))
+         (:module "primary-selection"
+          :components ((:wayland-protocol "primary-selection-unstable-v1"))))))))))
+)

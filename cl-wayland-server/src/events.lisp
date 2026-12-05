@@ -305,3 +305,60 @@ reaching the wire."
 
 (defmethod wl-data-offer.action ((offer data-offer) action)
   (send-event offer +wl-data-offer-action+ action))
+
+;;; ---------------------------------------------------------------------------
+;;; Primary selection, and data-control
+;;;
+;;; The events are the data device's shape with different names: an offer is
+;;; introduced before it is described, and a selection event names it or carries
+;;; null.  Data-control's device hears both selections; the primary selection's
+;;; own device hears only the one it is entitled to.
+;;; ---------------------------------------------------------------------------
+
+(defmethod zwp-primary-selection-device-v1.data-offer
+    ((device primary-selection-device) id)
+  (send-event device +zwp-primary-selection-device-v1-data-offer+ id))
+
+(defmethod zwp-primary-selection-device-v1.selection
+    ((device primary-selection-device) id)
+  (send-event device +zwp-primary-selection-device-v1-selection+ id))
+
+(defmethod zwp-primary-selection-offer-v1.offer
+    ((offer primary-selection-offer) mime-type)
+  (send-event offer +zwp-primary-selection-offer-v1-offer+ mime-type))
+
+(defmethod zwp-primary-selection-source-v1.send
+    ((source primary-selection-source) mime-type fd)
+  (send-event source +zwp-primary-selection-source-v1-send+ mime-type fd))
+
+(defmethod zwp-primary-selection-source-v1.cancelled
+    ((source primary-selection-source))
+  (send-event source +zwp-primary-selection-source-v1-cancelled+))
+
+(defmethod ext-data-control-device-v1.data-offer
+    ((device ext-data-control-device) id)
+  (send-event device +ext-data-control-device-v1-data-offer+ id))
+
+(defmethod ext-data-control-device-v1.selection
+    ((device ext-data-control-device) id)
+  (send-event device +ext-data-control-device-v1-selection+ id))
+
+(defmethod ext-data-control-device-v1.finished
+    ((device ext-data-control-device))
+  (send-event device +ext-data-control-device-v1-finished+))
+
+(defmethod ext-data-control-device-v1.primary-selection
+    ((device ext-data-control-device) id)
+  (send-event device +ext-data-control-device-v1-primary-selection+ id))
+
+(defmethod ext-data-control-offer-v1.offer
+    ((offer ext-data-control-offer) mime-type)
+  (send-event offer +ext-data-control-offer-v1-offer+ mime-type))
+
+(defmethod ext-data-control-source-v1.send
+    ((source ext-data-control-source) mime-type fd)
+  (send-event source +ext-data-control-source-v1-send+ mime-type fd))
+
+(defmethod ext-data-control-source-v1.cancelled
+    ((source ext-data-control-source))
+  (send-event source +ext-data-control-source-v1-cancelled+))

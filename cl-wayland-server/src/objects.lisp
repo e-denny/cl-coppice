@@ -595,14 +595,28 @@ and it does not: what changed, and whether anything changed at all."))
    ;; not be able to wedge the seat.
    (selection :initform nil :accessor seat-selection)
    (data-devices :initform nil :accessor seat-data-devices)
-   (drag :initform nil :accessor seat-drag))
+   (drag :initform nil :accessor seat-drag)
+   ;; The primary selection, its per-client devices, and the clipboard managers
+   ;; that bound data-control.  The primary selection is focus-gated: only the
+   ;; client with the keyboard hears a non-null offer, so the devices and their
+   ;; current offers are kept here with the focus they answer to.
+   (primary-selection :initform nil :accessor seat-primary-selection)
+   (primary-selection-devices :initform nil
+                              :accessor seat-primary-selection-devices)
+   (data-control-devices :initform nil :accessor seat-data-control-devices)
+   ;; Functions called after any selection changes, with (SEAT SOURCE PRIMARY-P).
+   ;; Data-control registers its mirror here, so a selection set through
+   ;; wl_data_device or the primary selection protocol reaches a clipboard
+   ;; manager without either module knowing about the other.
+   (selection-change-hooks :initform nil :accessor seat-selection-change-hooks))
   (:documentation
    "A seat: capabilities, one keymap, focus, and the modifier state.
 
 SEAT-CAPABILITIES is a bitmask of what the seat can do now, and SEAT-KEYMAP is
 the XKB text every keyboard is given.  Keyboard and pointer focus live here,
 with the pointer position, the pressed keys and buttons, and the modifier state;
-so do the selection and the one drag in flight.  The seat is deliberately not a
+so do the selection, the primary selection, the drag in flight, and the devices
+and clipboard managers that mirror them.  The seat is deliberately not a
 resource: resources are per client and die with it, while focus and modifier
 state outlive any one client, and two clients binding the same global must see
 the same seat."))
@@ -765,3 +779,192 @@ destroy one, and its lifetime is a button being down.  SOURCE is NIL for a drag
 with no source (the protocol allows one, a compositor dragging its own icon).
 ORIGIN is the surface the drag started from, ICON the icon surface, which is
 recorded and not drawn, and SERIAL the input event that began the drag."))
+
+;;; ---------------------------------------------------------------------------
+;;; The primary selection, and data-control
+;;;
+;;; Both protocols are the same idea as the data device with a different
+;;; audience:
+;;;
+;;;   PRIMARY SELECTION  X11's middle-click clipboard.  It is focus-gated: the
+;;;                      client with the keyboard is the only one that hears a
+;;;                      non-null offer, and every other device hears null when
+;;;                      it loses focus.
+;;;
+;;;   DATA CONTROL       a clipboard manager's view.  Its client sees both the
+;;;                      normal selection and the primary one and may set
+;;;                      either, whichever client originally owns it.
+;;;
+;;; A source is no longer always a wl_data_source.  The shared generics below
+;;; let an offer of any kind forward a receive to whatever kind of source is
+;;; behind it, which is what makes a selection set through data-control visible
+;;; to wl_data_device clients and the other way round.
+;;; ---------------------------------------------------------------------------
+
+(defclass primary-selection-device-manager (resource)
+  ()
+  (:documentation
+   "zwp_primary_selection_device_manager_v1: the global, and nothing else.
+
+Like the data device manager it is stateless: a source belongs to a client, an
+offer to a target, and the primary selection to a seat."))
+
+(defclass primary-selection-source (resource)
+  ((mime-types :initform nil :accessor primary-selection-source-mime-types)
+   (seat :initform nil :accessor primary-selection-source-seat))
+  (:documentation
+   "zwp_primary_selection_source_v1: one client's offer of a primary selection.
+
+MIME-TYPES is newest first, as the offer requests arrive; an offer handed to a
+target reverses it into the order the client sent.  SEAT is the seat the source
+was set on, so destroying it can clear exactly that selection."))
+
+(defclass primary-selection-device (resource)
+  ((seat :initarg :seat :initform nil :accessor primary-selection-device-seat)
+   ;; The offer this device was last told about, or NIL.  It is how a focus
+   ;; change knows whether the client is still holding a stale offer and needs
+   ;; a null selection event, instead of sending null on every change.
+   (offer :initform nil :accessor primary-selection-device-offer))
+  (:documentation
+   "zwp_primary_selection_device_v1: one client's handle on a seat's primary
+selection.
+
+Its events are data_offer, the offer's mime types, and selection.  Only the
+client with keyboard focus is sent a non-null selection."))
+
+(defclass primary-selection-offer (resource)
+  ((mime-types :initform nil :accessor primary-selection-offer-mime-types)
+   (source :initarg :source :initform nil :accessor primary-selection-offer-source)
+   (device :initarg :device :initform nil :accessor primary-selection-offer-device))
+  (:documentation
+   "zwp_primary_selection_offer_v1: the target's view of a primary source.
+
+RECEIVE is forwarded to the source's own send event, whichever protocol created
+that source."))
+
+(defclass ext-data-control-manager (resource)
+  ()
+  (:documentation
+   "ext_data_control_manager_v1: the global a clipboard manager binds.
+
+The manager holds no state; the devices are per seat and the sources belong to
+the client that made them."))
+
+(defclass ext-data-control-source (resource)
+  ((mime-types :initform nil :accessor ext-data-control-source-mime-types)
+   (used-p :initform nil :accessor ext-data-control-source-used-p)
+   (seat :initform nil :accessor ext-data-control-source-seat)
+   ;; :SELECTION or :PRIMARY once the source has been handed to a seat.
+   (purpose :initform nil :accessor ext-data-control-source-purpose))
+  (:documentation
+   "ext_data_control_source_v1: a clipboard manager's offer of data.
+
+A source is used once, for either the normal selection or the primary one; a
+second use is the protocol error used_source, and an offer after use is
+invalid_offer."))
+
+(defclass ext-data-control-device (resource)
+  ((seat :initarg :seat :initform nil :accessor ext-data-control-device-seat))
+  (:documentation
+   "ext_data_control_device_v1: a clipboard manager's handle on one seat.
+
+It hears selection and primary_selection, each preceded by a data_offer and that
+offer's mime types, and may set either from a source of its own."))
+
+(defclass ext-data-control-offer (resource)
+  ((mime-types :initform nil :accessor ext-data-control-offer-mime-types)
+   (source :initarg :source :initform nil :accessor ext-data-control-offer-source)
+   (device :initarg :device :initform nil :accessor ext-data-control-offer-device))
+  (:documentation
+   "ext_data_control_offer_v1: a clipboard manager's view of a source.
+
+It is the same bridge a wl_data_offer is: RECEIVE forwards to the source's send
+event, and the two clients never name each other."))
+
+;;; ---------------------------------------------------------------------------
+;;; The shared source interface
+;;; ---------------------------------------------------------------------------
+;;
+;; A seat's selection can be a wl_data_source, a primary selection source or an
+;; ext data-control source.  These four generics are all an offer needs from it;
+;; the default methods make an unknown source inert rather than an error.
+
+(defgeneric selection-source-mime-types (source)
+  (:documentation
+   "The mime types SOURCE offers, oldest first, as the target hears them.
+
+SOURCE is any of the selection source objects.  The answer is a fresh list so a
+target cannot alter the source's own order.  Returns a list of strings."))
+
+(defgeneric selection-source-send (source mime-type fd)
+  (:documentation
+   "Ask SOURCE to write MIME-TYPE to FD, closing FD when it cannot.
+
+Each protocol has its own send event; this is the one call an offer of any kind
+makes.  Returns true when the event was queued, NIL when the descriptor was
+closed instead."))
+
+(defgeneric selection-source-cancelled (source)
+  (:documentation
+   "Tell SOURCE's client that it no longer owns the selection.
+
+The event name differs between the protocols and this is where that difference
+stays.  Returns the event's value."))
+
+(defgeneric selection-source-target (source mime-type)
+  (:documentation
+   "Tell SOURCE that a target accepted MIME-TYPE, when its protocol has target.
+
+wl_data_source has a target event; the primary and data-control sources do not,
+so their method does nothing.  Returns MIME-TYPE."))
+
+(defmethod selection-source-mime-types ((source t))
+  (declare (ignore source))
+  nil)
+
+(defmethod selection-source-send ((source t) mime-type fd)
+  (declare (ignore source mime-type))
+  (when (and fd (not (minusp fd)))
+    (close-fd fd))
+  nil)
+
+(defmethod selection-source-cancelled ((source t))
+  (declare (ignore source))
+  nil)
+
+(defmethod selection-source-target ((source t) mime-type)
+  (declare (ignore source))
+  mime-type)
+
+;;; ---------------------------------------------------------------------------
+;;; Selection changes, and who mirrors them
+;;; ---------------------------------------------------------------------------
+
+(defun note-selection-change (seat source primary-p)
+  "Tell SEAT's selection-change hooks that SOURCE is now the selection.
+
+PRIMARY-P says which of the seat's two selections changed.  The hooks are how
+data-control mirrors both of them without the data device or the primary
+selection protocol knowing that data-control exists.  Returns SOURCE."
+  (dolist (hook (seat-selection-change-hooks seat))
+    (funcall hook seat source primary-p))
+  source)
+
+(defun note-data-control-device (seat device)
+  "Register DEVICE on SEAT for both selections, installing the mirror hook.
+
+Returns DEVICE.  The hook is a symbol rather than a closure so it can be tested
+for membership: one per seat is enough however many devices the client makes."
+  (pushnew device (seat-data-control-devices seat))
+  (pushnew 'notify-data-control-selection-change
+           (seat-selection-change-hooks seat))
+  device)
+
+(defgeneric primary-selection-focus-changed (seat old-surface new-surface)
+  (:documentation
+   "The keyboard focus on SEAT moved from OLD-SURFACE to NEW-SURFACE.
+
+The primary selection is focus-gated, so the client that lost focus is told its
+offer is gone and the client that gained focus is given the current one.  The
+method lives in PRIMARY-SELECTION.LISP; SEAT.LISP calls it after the keyboard
+enter and leave events are out.  Returns NIL."))

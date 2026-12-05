@@ -967,8 +967,10 @@ gone; the control surface is exported functions plus a small eval channel.
   `xwayland-satellite` needs, so X support becomes almost free once it lands (D12).
 - **Data device:** clipboard, primary selection, drag and drop with serial validation.
   *Landed early (D64):* `wl_data_device_manager` v3 -- the selection, offers and DnD -- because
-  GDK refuses to bind a seat without it, which cost every GTK client its keyboard. Primary
-  selection and `data-control` remain.
+  GDK refuses to bind a seat without it, which cost every GTK client its keyboard.
+  *Landed (D165):* primary selection and `ext_data_control_v1`, sharing the seat's
+  selections through one source interface; a clipboard manager sees both and may set
+  either, and a normal client sees what the manager set.
 - **Session:** lock screen path, idle handling, child process supervision, logind
   integration (sleep/lid), output hotplug with re-layout.
 

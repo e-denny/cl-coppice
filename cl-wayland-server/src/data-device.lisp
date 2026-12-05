@@ -167,6 +167,25 @@ action the source never agreed to."
   (setf (data-source-actions source) actions)
   actions)
 
+;;; The shared source interface (OBJECTS.LISP): an offer of any protocol can
+;;; forward a receive or a cancellation to a wl_data_source through these.
+
+(defmethod selection-source-mime-types ((source data-source))
+  "The mime types SOURCE offers, oldest first.  Returns a fresh list."
+  (reverse (data-source-mime-types source)))
+
+(defmethod selection-source-send ((source data-source) mime-type fd)
+  "Ask SOURCE's client to write MIME-TYPE to FD; returns the send event's value."
+  (wl-data-source.send source mime-type fd))
+
+(defmethod selection-source-cancelled ((source data-source))
+  "Tell SOURCE's client it no longer owns the selection; returns it."
+  (wl-data-source.cancelled source))
+
+(defmethod selection-source-target ((source data-source) mime-type)
+  "Tell SOURCE that a target accepted MIME-TYPE; returns the target event's value."
+  (wl-data-source.target source mime-type))
+
 (defmethod wl-data-source.destroy ((source data-source))
   (destroy-resource source))
 
@@ -181,9 +200,7 @@ saying the clipboard is empty."
       (ecase (data-source-purpose source)
         (:selection
          (when (eq (seat-selection seat) source)
-           (setf (seat-selection seat) nil)
-           (dolist (device (seat-data-devices seat))
-             (wl-data-device.selection device nil))))
+           (set-seat-selection seat nil)))
         (:drag
          (let ((drag (seat-drag seat)))
            (when (and drag (eq (data-drag-source drag) source))
@@ -239,10 +256,17 @@ ends."
 
 Returns SOURCE.  The device whose client owns SOURCE is not told: a client
 already knows what it put on the clipboard, and GTK reads a `selection' naming
-its own source as `the selection went away'."
-  (setf (seat-selection seat) source)
-  (dolist (device (seat-data-devices seat))
-    (send-selection-to device source))
+its own source as `the selection went away'.  A source this replaces is told
+`cancelled' once it is no longer current, and the seat's selection-change hooks
+run last, which is how a data-control client sees a selection set by a normal
+one."
+  (let ((old (seat-selection seat)))
+    (setf (seat-selection seat) source)
+    (when (and old (not (eq old source)) (not (resource-destroyed-p old)))
+      (selection-source-cancelled old))
+    (dolist (device (seat-data-devices seat))
+      (send-selection-to device source))
+    (note-selection-change seat source nil))
   source)
 
 (defun send-selection-to (device source)
@@ -287,8 +311,11 @@ delete_id (which the server's range makes impossible by construction)."
     (setf (data-offer-source offer) source
           (data-offer-device offer) device
           (data-offer-drag-p offer) drag-p
-          (data-offer-mime-types offer) (reverse (data-source-mime-types source))
-          (data-offer-source-actions offer) (or (data-source-actions source) 0))
+          (data-offer-mime-types offer) (selection-source-mime-types source)
+          ;; Only a wl_data_source negotiates drag actions.  A selection set
+          ;; through data-control has none, and `none' is the honest answer.
+          (data-offer-source-actions offer)
+          (if (typep source 'data-source) (data-source-actions source) 0))
     offer))
 
 (defun announce-data-offer (device offer)
@@ -318,7 +345,7 @@ error code to refuse it with."
           (data-offer-accepted-mime offer) mime-type)
     (let ((source (data-offer-source offer)))
       (when (and source (not (resource-destroyed-p source)))
-        (wl-data-source.target source mime-type))))
+        (selection-source-target source mime-type))))
   mime-type)
 
 (defmethod wl-data-offer.receive ((offer data-offer) mime-type fd)
@@ -333,7 +360,7 @@ descriptor per receive."
   (let ((source (data-offer-source offer)))
     (if (and source (not (resource-destroyed-p source))
              (member mime-type (data-offer-mime-types offer) :test #'string=))
-        (wl-data-source.send source mime-type fd)
+        (selection-source-send source mime-type fd)
         (when (and fd (not (minusp fd)))
           (close-fd fd))))
   t)

@@ -171,7 +171,10 @@ What exists:
   several clients shows a tab strip and a press chooses the tab it lands on, and
   `zxdg_decoration_manager_v1` lets a client ask for the compositor's frames or draw its
   own (D163).  Title and tab text is shaped by Pango into a cached image at the output's
-  scale, with the 5x7 bitmap font as the fallback when Pango is not installed (D164).  A
+  scale, with the 5x7 bitmap font as the fallback when Pango is not installed (D164).
+  Primary selection and `ext_data_control_v1` share the seat's selections through one
+  source interface, so a clipboard manager sees both and may set either while a normal
+  client sees what it set (D165).  A
   session is headless, nested inside another compositor, or on a VT: `coppice:main` nests by default
   when WAYLAND_DISPLAY names a live compositor, and `--headless`/`--nested`/`--drm` choose
   explicitly. A new window joins the focused region's selected group and is tiled
