@@ -682,7 +682,8 @@ Protocols (PLAN §6 "phase 6" rows)
       the lock client the keyboard and restores the windows on unlock (D173).  The
       *flow* -- idle trigger, blanking, the lock request and its child, the unlock
       restore and the input policy while locked -- landed with D174; logind's sleep
-      and lid are the Session item below
+      and session lock signals landed with D175 (the D-Bus client in `src/dbus.lisp`,
+      the subscription in `src/logind.lisp`)
 - [ ] `wl_touch` if a touch device is available
 
 Decorations and text
@@ -706,7 +707,7 @@ Decorations and text
       bitmap as the no-Pango fallback (D164)
 
 Session
-- [ ] lock screen flow; idle timeouts; logind sleep/lid; child process supervision.
+- [x] lock screen flow; idle timeouts; logind sleep/lid; child process supervision.
       *Landed (D174):* the idle clock and its two delays, the blank (a frame with no
       items, the pointer hidden, buffers still released), the lock request hook and
       coppice's `(idle ...)` section, `(lock)` command and lock-client launcher with
@@ -714,8 +715,13 @@ Session
       focus restore, and the locked-session input policy (no switcher, grabs or
       bindings; presses and keys to the lock surface; the pointer hidden; a drag
       cancelled).  `scripts/lock-demo.sh` is the consumer that drives the whole flow
-      end to end.  *Remaining:* logind's `PrepareForSleep` and the session's `Lock`
-      signal for suspend and lid, which need a D-Bus client the tree does not have
+      end to end.  *Landed (D175):* a D-Bus client spoken over the socket
+      (`src/dbus.lisp`) and the subscription to logind's `PrepareForSleep` and the
+      session's `Lock`/`Unlock` (`src/logind.lisp`); coppice locks on sleep and on a
+      lock request through the same path, and leaves the unlock to the lock client.
+      *Remaining:* no delay inhibitor, so the machine is not held for the lock frame;
+      a product lock client that authenticates (PAM); the lid is not read directly,
+      because logind reports it as a sleep or a lock request
 - [x] screenshot tool: `scripts/screenshot.lisp` on `wayland.client`, run by
       `scripts/screenshot.sh`, writing a PNG of the first output or a region, with
       `scripts/screenshot-gate.sh` driving it as a separate process and checking the pixels

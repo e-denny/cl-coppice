@@ -13,6 +13,7 @@ scene graph, seat and focus policy, and the shell protocol state machines."
                "cl-wayland-client")
   :serial t
   :components ((:file "src/package")
+               (:file "src/dbus")
                (:file "src/render")
                (:file "src/render-pixman")
                (:file "src/render-gles2")
@@ -31,6 +32,7 @@ scene graph, seat and focus policy, and the shell protocol state machines."
                (:file "src/headless")
                (:file "src/layer-shell")
                (:file "src/idle")
+               (:file "src/logind")
                (:file "src/session-lock")
                (:file "src/idle-inhibit")
                (:file "src/presentation-time")

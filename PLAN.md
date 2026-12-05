@@ -1002,8 +1002,10 @@ gone; the control surface is exported functions plus a small eval channel.
   everything in the overlay, gives the lock client the keyboard and restores the windows on
   unlock.  *Landed (D174):* the flow -- idle clock and blanking, the lock request and the
   supervised child that holds the lock, the unlock focus restore, and the locked-session
-  input policy; `scripts/lock-demo.sh` drives it end to end.  logind's sleep and lid are
-  the session item below.
+  input policy; `scripts/lock-demo.sh` drives it end to end.  *Landed (D175):* logind --
+  a D-Bus client spoken over the socket, the `PrepareForSleep` and session `Lock`/`Unlock`
+  subscription, and coppice's policy that locks on sleep and on a lock request and leaves
+  the unlock to the lock client.
 - **Data device:** clipboard, primary selection, drag and drop with serial validation.
   *Landed early (D64):* `wl_data_device_manager` v3 -- the selection, offers and DnD -- because
   GDK refuses to bind a seat without it, which cost every GTK client its keyboard.
@@ -1011,7 +1013,7 @@ gone; the control surface is exported functions plus a small eval channel.
   selections through one source interface; a clipboard manager sees both and may set
   either, and a normal client sees what the manager set.
 - **Session:** lock screen path, idle handling, child process supervision, logind
-  integration (sleep/lid), output hotplug with re-layout.
+  integration (sleep/lid -- D175), output hotplug with re-layout.
 
 ### The window model (D142-D157)
 

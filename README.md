@@ -128,8 +128,11 @@ What exists:
   window closes, `cf.switcher` draws that stack as an `Alt+Tab` overlay (`cf.font` is a 5x7
   bitmap font with a validated table of printable ASCII), and the renderer tracks damage, applies
   buffer scale and the eight buffer
-  transforms, and culls what an opaque window hides. What is left of phase 4 is tinywl on
-  DRM and a cursor in the scanout buffer (4d); GPU rendering is phase 5.
+  transforms, and culls what an opaque window hides. `cf.dbus` is a D-Bus client spoken
+  over the socket rather than linked, and the headless backend's `logind.lisp` uses it to
+  subscribe to logind's `PrepareForSleep` and the session's `Lock`/`Unlock` (D175). What is
+  left of phase 4 is tinywl on DRM and a cursor in the scanout buffer (4d); GPU rendering is
+  phase 5.
 - `coppice` — the daily-driver compositor's first slices: a `coppice-compositor` over the
   framework, one output per session, and a window model of four nested objects (D142-D146).
   An output is divided into **regions**, each with its own grouping model, group set,
@@ -208,8 +211,10 @@ What exists:
   that program with this session's socket, blanking paints the screen black and gives
   every client its buffer back, while locked only the lock client hears keys and
   clicks, and unlocking returns the keyboard to the window that had it;
-  `scripts/lock-demo.sh` is the demonstration client that drives it
-  (suspend and lid, through logind, are still open).  A session is
+  `scripts/lock-demo.sh` is the demonstration client that drives it.  logind's sleep
+  and session lock signals arrive through a D-Bus client the tree speaks itself, so a
+  suspend or a `loginctl lock-session` locks through the same path, and a session with
+  no system bus simply has fewer signals (D175).  A session is
   headless, nested inside another compositor,
   or on a VT:
   `coppice:main` nests by default when WAYLAND_DISPLAY names a live compositor, and

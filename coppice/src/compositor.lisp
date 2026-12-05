@@ -108,7 +108,10 @@ follows the clients.  WORKSPACE-COUNT must be positive.  Returns the output."
    ;; has done its job, and saying it "exited without locking" when it does would be a
    ;; lie in the log; this is the difference between that and a client that failed.
    (lock-process-locked-p :initform nil
-                          :accessor compositor-lock-process-locked-p))
+                          :accessor compositor-lock-process-locked-p)
+   ;; The logind subscription: sleep and lock signals from the session manager, or NIL
+   ;; when this session has no system bus or no logind session (LOGIND.lisp).
+   (logind-monitor :initform nil :accessor compositor-logind-monitor))
   (:documentation
    "A headless compositor whose placement policy is regions, groups and frames.
 

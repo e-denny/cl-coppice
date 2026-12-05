@@ -1319,6 +1319,80 @@ SCROLL_* event, so reading both would scroll twice as fast as the finger moved."
    #:+cap-pointer+
    #:+cap-touch+))
 
+(defpackage #:cf.dbus
+  (:use #:cl)
+  (:local-nicknames (#:ffi #:wayland.ffi)
+                    (#:wire #:wayland.wire))
+  (:documentation
+   "The D-Bus wire protocol, as much of it as a session monitor needs.
+
+A message is a header of fields, 8-byte padding, and a body; encoding is one writer
+whose alignments are taken from the message's own start, and decoding is one reader over
+one complete message.  A CONNECTION adds the socket, the EXTERNAL handshake, serial
+matching for replies, and the input buffer that turns reads into whole messages.
+
+Only little-endian, the four message types and the argument types a logind subscription
+uses are implemented; anything else raises DBUS-ERROR naming it.")
+  (:export
+   ;; conditions
+   #:dbus-error
+   #:dbus-error-operation
+   #:dbus-error-detail
+   #:dbus-connection-error
+   #:dbus-connection-closed
+   #:dbus-call-error
+   #:dbus-call-error-name
+   #:dbus-call-error-message
+   ;; message types, the values a header carries
+   #:+method-call+
+   #:+method-return+
+   #:+error-message+
+   #:+signal-message+
+   ;; encoding and decoding
+   #:encode-message
+   #:decode-message
+   #:dbus-message
+   #:message-type
+   #:message-flags
+   #:message-serial
+   #:message-fields
+   #:message-field
+   #:message-path
+   #:message-interface
+   #:message-member
+   #:message-error-name
+   #:message-reply-serial
+   #:message-destination
+   #:message-sender
+   #:message-signature
+   #:message-reader
+   #:message-body-start
+   #:message-body-end
+   #:message-error-text
+   #:message-reference
+   ;; arguments
+   #:reader-string
+   #:reader-signature
+   #:reader-uint32
+   #:reader-boolean
+   ;; the connection
+   #:dbus-connection
+   #:connection-fd
+   #:connection-unique-name
+   #:next-serial
+   #:send-octets
+   #:drain-messages
+   #:next-message
+   #:call
+   #:add-match
+   #:authenticate
+   #:connect
+   #:connect-fd
+   #:disconnect
+   #:system-bus-address
+   #:*system-bus-address*
+   #:parse-address))
+
 (defpackage #:cf.backend.headless
   (:use #:cl)
   (:local-nicknames (#:render #:cf.render)
@@ -1330,6 +1404,7 @@ SCROLL_* event, so reading both would scroll twice as fast as the finger moved."
                     (#:kb #:cf.keybindings)
                     (#:dmabuf #:cf.dmabuf)
                     (#:srv #:wayland.server)
+                    (#:dbus #:cf.dbus)
                     (#:ffi #:wayland.ffi)
                     (#:reactor #:wayland.reactor))
   (:import-from #:wayland
@@ -1435,6 +1510,18 @@ the INJECT-* calls stand in for an input device.")
    #:request-session-lock
    #:blank-outputs
    #:unblank-outputs
+   ;; logind: the session's own sleep and lock signals
+   #:logind-monitor
+   #:logind-monitor-connection
+   #:logind-monitor-compositor
+   #:logind-monitor-session-path
+   #:logind-monitor-disabled-p
+   #:open-logind-monitor
+   #:poll-logind-monitor
+   #:close-logind-monitor
+   #:prepare-for-sleep
+   #:logind-session-lock-requested
+   #:logind-session-unlock-requested
    #:arrange-layer-surfaces
    #:layer-surface-placement
    #:layer-usable-area
@@ -1789,6 +1876,18 @@ START-SWITCHER; ADVANCE-SWITCHER lets its own policy move the selection.")
                 #:request-session-lock
                 #:blank-outputs
                 #:unblank-outputs
+                ;; logind: the session's own sleep and lock signals
+                #:logind-monitor
+                #:logind-monitor-connection
+                #:logind-monitor-compositor
+                #:logind-monitor-session-path
+                #:logind-monitor-disabled-p
+                #:open-logind-monitor
+                #:poll-logind-monitor
+                #:close-logind-monitor
+                #:prepare-for-sleep
+                #:logind-session-lock-requested
+                #:logind-session-unlock-requested
                 #:arrange-layer-surfaces
                 #:layer-surface-placement
                 #:layer-usable-area
@@ -1993,6 +2092,18 @@ defines it.")
                 #:request-session-lock
                 #:blank-outputs
                 #:unblank-outputs
+                ;; logind: the session's own sleep and lock signals
+                #:logind-monitor
+                #:logind-monitor-connection
+                #:logind-monitor-compositor
+                #:logind-monitor-session-path
+                #:logind-monitor-disabled-p
+                #:open-logind-monitor
+                #:poll-logind-monitor
+                #:close-logind-monitor
+                #:prepare-for-sleep
+                #:logind-session-lock-requested
+                #:logind-session-unlock-requested
    #:arrange-layer-surfaces
    #:layer-surface-placement
    #:layer-usable-area

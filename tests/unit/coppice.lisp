@@ -2687,3 +2687,63 @@ in the process table."))
               (setf launched t)))
       (ok (null (cf:lock-session compositor)) "a locked session is not locked again")
       (ok (not launched)))))
+
+;;; ---------------------------------------------------------------------------
+;;; The session manager's signals
+;;;
+;;; cf.backend.headless gets the signal off the bus and calls a hook; what this compositor
+;;; does with it is here.  Sleep and Lock both go through LOCK-NOW, so they are the idle
+;;; timeout's own path and are supervised the same way.
+
+(deftest going-to-sleep-locks-the-session-and-waking-does-not
+  (with-coppice (compositor)
+    (let ((launched '()))
+      (setf (coppice:compositor-lock-command compositor) '("swaylock")
+            (coppice:compositor-lock-launcher compositor)
+            (lambda (compositor command)
+              (declare (ignore compositor))
+              (push command launched)
+              (make-instance 'fake-lock-process)))
+      (cf:prepare-for-sleep compositor t)
+      (ok (equal '(("swaylock")) launched)
+          "the sleep signal starts the lock client before the machine goes down")
+      (cf:prepare-for-sleep compositor nil)
+      (ok (equal '(("swaylock")) launched)
+          "and waking starts nothing more"))))
+
+(deftest a-logind-lock-request-uses-the-idle-lock-path
+  (with-coppice (compositor)
+    (let ((launched 0))
+      (setf (coppice:compositor-lock-command compositor) '("swaylock")
+            (coppice:compositor-lock-launcher compositor)
+            (lambda (&rest arguments)
+              (declare (ignore arguments))
+              (incf launched)
+              (make-instance 'fake-lock-process)))
+      (cf:logind-session-lock-requested compositor)
+      (ok (= 1 launched) "Session.Lock starts the same client the timeout would")
+      (ok (cf:compositor-idle-lock-requested-p compositor)
+          "and sets the idle attempt flag, so the timeout does not ask again"))))
+
+(deftest a-logind-unlock-request-does-not-go-behind-the-client
+  (with-coppice (compositor)
+    (let ((process (make-instance 'fake-lock-process)))
+      (setf (coppice:compositor-lock-command compositor) '("swaylock")
+            (coppice:compositor-lock-launcher compositor)
+            (lambda (&rest arguments)
+              (declare (ignore arguments))
+              process))
+      (cf:lock-session compositor)
+      (ok (null (cf:logind-session-unlock-requested compositor))
+          "the signal is noted and nothing is returned")
+      (ok (eq process (coppice:compositor-lock-process compositor))
+          "the running client is left holding the session; the release is its own"))))
+
+(deftest a-session-without-a-logind-monitor-still-runs
+  (with-coppice (compositor)
+    (ok (null (coppice:compositor-logind-monitor compositor))
+        "START does not open the system bus; the program does")
+    (ok (eq compositor (coppice:poll-logind-monitor compositor))
+        "a cycle with no monitor is a cycle with nothing to read")
+    (ok (eq compositor (coppice:stop-logind-monitor compositor))
+        "and stopping a monitor that was never opened is harmless")))

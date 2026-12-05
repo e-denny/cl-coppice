@@ -45,7 +45,8 @@ decomposition is the part worth copying.
 | `cf.types.data-device` | `wlr_data_device_manager` | 6 | the v3 protocol (selection + DnD) lives in `cl-wayland-server/src/data-device.lisp` and is published by the compositor (D64); primary selection and data-control are beside it in `primary-selection.lisp` and `data-control.lisp` (D165), sharing one source interface; a drawn drag icon is still phase 6 |
 | `cf.types.decoration` | `wlr_xdg_decoration` | 6 | server-side decoration negotiation |
 | `cf.types.screencopy` | `wlr_screencopy` | 6 | capture, portals |
-| `cf.types.session-lock` | `wlr_session_lock` | 6 | lock screens; the state machine is `cl-wayland-server/src/session-lock.lisp`, the policy `cf.backend.headless`'s `src/session-lock.lisp` (D173), and the flow -- idle clock, blank, lock request, child supervision, unlock restore -- is `src/idle.lisp` and coppice's `src/lock.lisp` (D174); logind's sleep and lid remain the roadmap's |
+| `cf.types.session-lock` | `wlr_session_lock` | 6 | lock screens; the state machine is `cl-wayland-server/src/session-lock.lisp`, the policy `cf.backend.headless`'s `src/session-lock.lisp` (D173), and the flow -- idle clock, blank, lock request, child supervision, unlock restore -- is `src/idle.lisp` and coppice's `src/lock.lisp` (D174); logind's sleep and session lock signals arrive through `src/dbus.lisp` and `src/logind.lisp` (D175) |
+| `cf.dbus` | (none) | 6 | the D-Bus wire protocol, spoken rather than linked: authenticate, call, and listen for logind's signals (D175) |
 | `cf.types.activation`, `.foreign-toplevel`, `.output-management`, `.idle-inhibit`, `.shortcuts-inhibit` | same | 6 | desktop integration |
 | `cf.types.pointer-constraints`, `.relative-pointer`, `.tablet`, `.gestures`, `.ime`, `.syncobj`, `.color` | same | 7 | |
 | `cf.util` | `wlr_util` | 2 | box, region, matrix, edges, time, log, xcursor |
@@ -915,9 +916,21 @@ program that will hold the session.  While the session is locked the key path sk
 switcher, grabs and bindings, a press is delivered to the lock surface, the pointer is
 hidden, and a drag in flight is cancelled.  An idle inhibitor keeps the session awake and
 wakes a blanked screen; a locked session does not blank or ask again, and the unlock
-restarts the clock.  Reading the power key, the lid and logind's `PrepareForSleep` needs a
-D-Bus connection the tree does not have, so suspend and lid handling remain the session
-roadmap item.
+restarts the clock.
+
+**logind** (D175) is the session's other voice.  `src/dbus.lisp` is a D-Bus client, spoken
+rather than linked: it authenticates on the system bus, calls, and reads signals, with the
+wire's three sharp edges -- header fields aligned within the message, a body length with no
+trailing padding, and replies matched by serial because `NameAcquired` arrives first -- held
+in one place.  `src/logind.lisp` subscribes to `PrepareForSleep` and the session's `Lock`
+and `Unlock`, and turns them into `prepare-for-sleep`, `logind-session-lock-requested` and
+`logind-session-unlock-requested`.  The defaults log; a compositor with a lock program
+answers the sleep and the lock through the idle timeout's own path, and leaves the unlock to
+the lock client, because D173 makes the release the client's.  The monitor is best-effort:
+no system bus and no logind session are a session with fewer signals, said once in the log,
+not a failure to start.  The session is found by `XDG_SESSION_ID`, with `GetSessionByPID` as
+the fallback.  There is no delay inhibitor, so the machine is not held until the lock frame
+is on screen: the request is made before the sleep and the resume repaints.
 
 ## 7. Declaring globals
 

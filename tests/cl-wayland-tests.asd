@@ -69,6 +69,8 @@
                              (:file "layer-shell")
                              (:file "idle-inhibit")
                              (:file "idle")
+                             (:file "dbus")
+                             (:file "logind")
                              (:file "presentation-time")
                              (:file "cursor-shape")
                              (:file "output-protocols")

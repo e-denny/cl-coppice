@@ -169,6 +169,7 @@ ARGUMENTS defaults to the process command line.  Returns 0 after a normal stop o
            (report-config-check (second options)))
           (t
             (let ((session (apply #'start options)))
+              (start-logind-monitor (session-compositor session))
               (install-stop-signals session)
               (format t "coppice: ~A session on ~A, ~Dx~D, ~D workspace~:P~%"
                       (string-downcase (symbol-name (session-mode session)))

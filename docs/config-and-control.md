@@ -818,6 +818,16 @@ a tab out of a frame, and rich text in a title.
 - **An idle inhibitor** — a client such as a video player that asked the output not to blank
   or lock — keeps the session awake and wakes a blanked screen; the countdown restarts from
   the moment the last inhibitor went away.
+- **A sleep and a lock request are the same lock.**  logind's `PrepareForSleep` and a
+  `Session.Lock` request (from `loginctl lock-session`, a lid policy that asks for a lock, or
+  anything else that tells the session manager to lock) call `:lock-command` through the
+  same path as `(lock)`, so there is one program and one supervision.  A `Session.Unlock` is
+  noted in the log and left to the lock client, because the session lock is the client's to
+  release.  The subscription is best-effort: a container with no system bus, or a session
+  with no logind session, starts with no sleep signals and says so once at info level.  The
+  session is identified by `XDG_SESSION_ID`, falling back to this process's id.  There is no
+  delay inhibitor, so the session is locked before the sleep and is still locked when it
+  wakes, but the machine is not held for the lock frame.
 - **`(lock)`** is a command a key may be bound to: `(bind "Super+l" (lock))` locks now, as
   the timeout would.  While the session is locked no binding, grab or switcher runs, keys and
   clicks go to the lock client, and the pointer is hidden; unlocking returns the keyboard to

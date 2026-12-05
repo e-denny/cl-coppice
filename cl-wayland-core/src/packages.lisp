@@ -72,6 +72,9 @@ implements.")
    #:load-u64
    #:store-u32-at
    #:store-u64-at
+   ;; UTF-8, shared by anything that encodes a string for a wire
+   #:string-to-utf8
+   #:utf8-to-string
    ;; conditions
    #:wire-error
    #:encode-error

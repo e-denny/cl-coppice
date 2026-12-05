@@ -171,6 +171,11 @@ on a VT -- and START/STOP own the lifetime of both.")
    #:compositor-lock-launcher
    #:compositor-lock-process
    #:compositor-lock-process-locked-p
+   ;; logind: the session manager's sleep and lock signals
+   #:start-logind-monitor
+   #:poll-logind-monitor
+   #:stop-logind-monitor
+   #:compositor-logind-monitor
    #:overview-view
    #:overview-view-layout
    #:overview-view-index

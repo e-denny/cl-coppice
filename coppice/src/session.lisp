@@ -268,7 +268,10 @@ its parent gets a new layout."
               (cf:focus-surface compositor (and (live-window-p focus) focus)))))))
     ;; A lock client that has exited is noticed here, once per cycle, rather than when
     ;; the next lock is wanted: a lock screen that died has to be in the log.
-    (supervise-lock-client compositor))
+    (supervise-lock-client compositor)
+    ;; And logind's signals are read here, for the same reason: a sleep or a lock request
+    ;; that arrived while the compositor was drawing is acted on at the end of the cycle.
+    (poll-logind-monitor compositor))
   session)
 
 (defun run (session &key (timeout 0.05))
@@ -301,6 +304,7 @@ twice finds the work already done."
           (seat (session-seat session))
           (nested (session-nested session)))
       (ignore-errors (save-state compositor))
+      (stop-logind-monitor compositor)
       (when input
         (ignore-errors (cf:stop-input input)))
       (when vt-output

@@ -53,6 +53,8 @@
     wayland.test.layer-shell
     wayland.test.idle-inhibit
     wayland.test.idle
+    wayland.test.dbus
+    wayland.test.logind
     wayland.test.presentation-time
     wayland.test.cursor-shape
     wayland.test.output-protocols
