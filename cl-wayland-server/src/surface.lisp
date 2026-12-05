@@ -377,6 +377,14 @@ Returns NIL."
   ;; current buffer stays in place until the commit.
   (when buffer
     (claim-buffer buffer))
+  ;; A buffer attached and then replaced before any commit never reached the
+  ;; screen, so it is released now rather than dropped: a client that attached it
+  ;; is waiting to write into it again.  A synchronized sub-surface can commit
+  ;; several times before its parent does, which is exactly when this happens.
+  (let ((superseded (and (surface-pending-attach-p surface)
+                         (surface-pending-buffer surface))))
+    (when (and superseded (not (eq superseded buffer)))
+      (release-buffer superseded)))
   (setf (surface-pending-attach-p surface) t
         (surface-pending-buffer surface) buffer
         (surface-pending-x surface) (or x 0)
@@ -439,15 +447,49 @@ those rectangles.  Returns SURFACE."
         (surface-pending-input-region-p surface) t)
   surface)
 
-(defmethod wl-surface.commit ((surface surface))
-  "Make the pending state current, release what it replaced, and hand damage on.
+(defgeneric surface-commit-cached-p (surface)
+  (:documentation
+   "Whether SURFACE's commit caches its state instead of applying it.
+
+True only for a sub-surface that behaves as synchronized, which is the protocol's
+rule for a surface that is in synchronized mode or whose parent is.  The commit
+then waits for the parent's commit, where the state is applied.  The default is NIL,
+so every surface of a server without wl_subcompositor commits straight through.")
+  (:method (surface)
+    (declare (ignore surface))
+    nil))
+
+(defgeneric surface-commit-cached (surface)
+  (:documentation
+   "Note that SURFACE's commit is waiting for its parent's commit; returns SURFACE.
+
+Called only when SURFACE-COMMIT-CACHED-P is true.  The pending state is already the
+surface's own, so caching is a note rather than a copy: nothing is cleared and
+nothing is applied.  The default returns SURFACE.")
+  (:method (surface)
+    surface))
+
+(defgeneric surface-subsurface-lost (surface)
+  (:documentation
+   "SURFACE is no longer a sub-surface, because its wl_subsurface or its parent died.
+
+The association is gone immediately, as the protocol says a destroy is.  A
+compositor forgets the node it placed for SURFACE here; the default returns NIL.")
+  (:method (surface)
+    (declare (ignore surface))
+    nil))
+
+(defun apply-surface-commit (surface)
+  "Make SURFACE's pending state current, release what it replaced, and hand damage on.
 
 The order matters.  The new buffer becomes current first, so the release of the old
 one cannot be mistaken for the release of the new one.  Then the frame callbacks
 move to the committed set, because a callback committed *with* a buffer must not
 fire before that buffer was presented.  The damage goes to the shell role's hook
 and then to SURFACE-COMMITTED as a list of (X Y WIDTH HEIGHT) rectangles in
-surface-local coordinates.  Returns SURFACE."
+surface-local coordinates.  A sub-surface's own cached state is applied before the
+compositor is told, so a hook that reads the tree sees the whole commit.  Returns
+SURFACE."
   (let ((attached-p (surface-pending-attach-p surface))
         (damage (nreverse (surface-pending-damage surface)))
         (shell (surface-shell-surface surface)))
@@ -497,8 +539,35 @@ surface-local coordinates.  Returns SURFACE."
       (surface-shell-committed shell surface damage))
     (surface-viewport-commit surface)
     (surface-commit-noted surface)
+    ;; Nested sub-surfaces are part of the same commit: a grandchild that was
+    ;; cached because its parent is synchronized becomes current here too.
+    (surface-subsurfaces-commit surface)
     (surface-committed surface damage)
     surface))
+
+(defgeneric surface-subsurfaces-commit (surface)
+  (:documentation
+   "Apply SURFACE's pending sub-surface placement and its cached sub-surface state.
+
+Called from APPLY-SURFACE-COMMIT, before SURFACE-COMMITTED.  The protocol
+double-buffers a sub-surface's position and stacking on the parent, so the pending
+lists become current here; a sub-surface whose commit was cached because it is
+effectively synchronized is then applied, recursively.  The default does nothing:
+a server with no sub-surfaces has nothing to apply.")
+  (:method (surface)
+    (declare (ignore surface))
+    nil))
+
+(defmethod wl-surface.commit ((surface surface))
+  "Commit SURFACE: apply its state, or cache it for its parent if it is synchronized.
+
+A sub-surface that behaves as synchronized does not apply anything at its own
+commit: the protocol makes the parent's commit the moment its state becomes
+visible, which is what lets a client draw in step with a window.  Every other
+surface applies its pending state at once.  Returns SURFACE."
+  (if (surface-commit-cached-p surface)
+      (surface-commit-cached surface)
+      (apply-surface-commit surface)))
 
 (defmethod wl-surface.destroy ((surface surface))
   (destroy-resource surface))

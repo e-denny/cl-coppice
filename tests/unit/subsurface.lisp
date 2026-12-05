@@ -1,0 +1,560 @@
+;;;; SPDX-FileCopyrightText: 2026 Edgar Denny
+;;;; SPDX-License-Identifier: GPL-3.0-or-later
+;;;;
+;;;; subcompositor: the commit rule, the placement, and the pixels.
+;;;;
+;;;; The protocol's point is the commit rule, so most tests are about *when* a
+;;;; sub-surface's state becomes visible: a synchronized one waits for its parent's
+;;;; commit, a desynchronized one does not, and a desynchronized child of a
+;;;; synchronized parent waits anyway.  The pixel assertions use two solid colours, so
+;;;; which surface won the pixel says which state was current.
+;;;;
+;;;; A headless compositor is the fixture because the scene is where a sub-surface
+;;;; finally exists: the server half can say where a node should be, but only a frame
+;;;; can draw it.
+
+(in-package #:cl-user)
+
+(defpackage #:wayland.test.subsurface
+  (:use #:cl #:rove)
+  (:local-nicknames (#:srv #:wayland.server)
+                    (#:cf #:cf)
+                    (#:scene #:cf.scene)
+                    (#:wire #:wayland.wire)
+                    (#:ffi #:wayland.ffi))
+  (:import-from #:wayland.test.server
+                #:run-server
+                #:raw-connect
+                #:send-message
+                #:send-bind
+                #:send-get-registry
+                #:read-events
+                #:error-reply
+                #:server-object
+                #:make-client-pool)
+  (:documentation
+   "Tests for wl_subcompositor and wl_subsurface: state, placement, errors, pixels."))
+
+(in-package #:wayland.test.subsurface)
+
+;;; ---------------------------------------------------------------------------
+;;; Fixtures
+;;; ---------------------------------------------------------------------------
+
+(defvar *directory-counter* 0)
+
+(defun make-test-directory ()
+  (let ((path (format nil "/tmp/cl-wayland-subsurface-test-~D-~D/"
+                      (get-universal-time) (incf *directory-counter*))))
+    (ensure-directories-exist path)
+    (ffi:chmod-path (string-right-trim "/" path) #o700)
+    path))
+
+(defmacro with-subsurface-compositor ((compositor &key (width 100) (height 80))
+                                      &body body)
+  "A headless compositor on a private socket, with the pointer out of the way."
+  (let ((directory (gensym "DIRECTORY")))
+    `(let ((,directory (make-test-directory))
+           (srv:*log-level* :warn))
+       (unwind-protect
+            (let ((,compositor (cf:make-headless-compositor
+                                :width ,width :height ,height
+                                :display-name "subsurface-test-0"
+                                :runtime-dir ,directory)))
+              (setf (cf:compositor-cursor-visible-p ,compositor) nil)
+              (unwind-protect (locally ,@body)
+                (srv:close-display (cf:compositor-display ,compositor))))
+         (ignore-errors (uiop:delete-directory-tree (pathname ,directory)
+                                                    :validate t))))))
+
+(defun global-named (display interface)
+  (find interface (srv:display-globals display)
+        :key #'srv:global-interface :test #'string=))
+
+(defun bind-subcompositor (display socket &key (compositor-id 30) (shm-id 33)
+                                               (subcompositor-id 7) (surface-id 31)
+                                               (child-id 41))
+  "Bind the three globals and make two surfaces: a parent and a child.
+
+The parent is SURFACE-ID, the child CHILD-ID.  Nothing is committed and no
+sub-surface exists yet."
+  (send-get-registry socket 2)
+  (run-server display)
+  (read-events socket)                          ; the global announcements
+  (send-bind socket 2 (srv:global-name (global-named display "wl_compositor"))
+             "wl_compositor" 1 compositor-id)
+  (send-bind socket 2 (srv:global-name (global-named display "wl_shm"))
+             "wl_shm" 1 shm-id)
+  (send-bind socket 2 (srv:global-name (global-named display "wl_subcompositor"))
+             "wl_subcompositor" 1 subcompositor-id)
+  (send-message socket compositor-id 0
+                (lambda (buffer) (wire:put-new-id buffer surface-id)))
+  (send-message socket compositor-id 0
+                (lambda (buffer) (wire:put-new-id buffer child-id)))
+  (run-server display)
+  (read-events socket))
+
+(defun get-subsurface (display socket &key (subcompositor-id 7) (surface-id 41)
+                                        (parent-id 31) (subsurface-id 50))
+  "wl_subcompositor.get_subsurface (opcode 1), under a named id."
+  (send-message socket subcompositor-id 1
+                (lambda (buffer)
+                  (wire:put-new-id buffer subsurface-id)
+                  (wire:put-object buffer surface-id)
+                  (wire:put-object buffer parent-id)))
+  (run-server display))
+
+(defun create-buffer (display socket colour &key (shm-id 33) (pool-id 20)
+                                            (buffer-id 21) (width 8) (height 4))
+  "A wl_buffer of COLOUR, through a pool of its own, so ids never collide."
+  (multiple-value-bind (fd size) (make-client-pool width height colour)
+    (unwind-protect
+         (progn
+           (send-message socket shm-id 0
+                         (lambda (buffer)
+                           (wire:put-new-id buffer pool-id)
+                           (wire:put-fd buffer fd)
+                           (wire:put-int buffer size)))
+           (run-server display)
+           (send-message socket pool-id 0
+                         (lambda (buffer)
+                           (wire:put-new-id buffer buffer-id)
+                           (wire:put-int buffer 0)
+                           (wire:put-int buffer width)
+                           (wire:put-int buffer height)
+                           (wire:put-int buffer (* 4 width))
+                           (wire:put-uint buffer srv:+wl-shm-format-argb8888+)))
+           (run-server display))
+      (ffi:close-fd fd)))
+  buffer-id)
+
+(defun attach-and-commit (display socket surface-id buffer-id &key (x 0) (y 0))
+  "wl_surface.attach then commit, and give the server a cycle."
+  (send-message socket surface-id 1
+                (lambda (buffer)
+                  (wire:put-object buffer buffer-id)
+                  (wire:put-int buffer x)
+                  (wire:put-int buffer y)))
+  (send-message socket surface-id 6 nil)
+  (run-server display))
+
+(defun commit-surface (display socket surface-id)
+  (send-message socket surface-id 6 nil)
+  (run-server display))
+
+(defun set-position (display socket subsurface-id x y)
+  "wl_subsurface.set_position (opcode 1)."
+  (send-message socket subsurface-id 1
+                (lambda (buffer)
+                  (wire:put-int buffer x)
+                  (wire:put-int buffer y)))
+  (run-server display))
+
+(defun place-above (display socket subsurface-id sibling-id)
+  (send-message socket subsurface-id 2
+                (lambda (buffer) (wire:put-object buffer sibling-id)))
+  (run-server display))
+
+(defun place-below (display socket subsurface-id sibling-id)
+  (send-message socket subsurface-id 3
+                (lambda (buffer) (wire:put-object buffer sibling-id)))
+  (run-server display))
+
+(defun set-sync (display socket subsurface-id)
+  (send-message socket subsurface-id 4 nil)
+  (run-server display))
+
+(defun set-desync (display socket subsurface-id)
+  (send-message socket subsurface-id 5 nil)
+  (run-server display))
+
+(defun destroy-subsurface (display socket subsurface-id)
+  (send-message socket subsurface-id 0 nil)
+  (run-server display))
+
+(defun render-pixel (compositor x y)
+  "Draw a frame and answer the pixel at (X, Y)."
+  (cf:render-frame compositor)
+  (cf:frame-pixel compositor x y))
+
+(defun node-of (display surface-id)
+  (cf:surface-scene-node (server-object display surface-id)))
+
+(defun node-place (display surface-id)
+  "The scene node's position for SURFACE-ID, as a list."
+  (multiple-value-list (scene:node-position (node-of display surface-id))))
+
+;;; ---------------------------------------------------------------------------
+;;; The association and its errors
+;;; ---------------------------------------------------------------------------
+
+(deftest get-subsurface-gives-a-surface-the-role-under-its-parent
+  (with-subsurface-compositor (compositor)
+    (let* ((display (cf:compositor-display compositor))
+           (socket (raw-connect display)))
+      (unwind-protect
+           (progn
+             (bind-subcompositor display socket)
+             (get-subsurface display socket)
+             (let* ((parent (server-object display 31))
+                    (child (server-object display 41))
+                    (subsurface (server-object display 50)))
+               (ok (eq subsurface (srv:surface-subsurface child))
+                   "the child names the wl_subsurface that gave it the role")
+               (ok (eq parent (srv:subsurface-parent subsurface)))
+               (ok (srv:subsurface-synchronized-p subsurface)
+                   "a new sub-surface starts synchronized")
+               (ok (equal '(0 0) (multiple-value-list
+                                  (srv:subsurface-position subsurface))))
+               (ok (null (srv:surface-subsurfaces parent))
+                   "the association is not current before the parent commits")
+               (commit-surface display socket 31)
+               (ok (equal (list subsurface) (srv:surface-subsurfaces parent))
+                   "and the parent's commit makes it current")))
+        (ffi:close-fd socket)))))
+
+(deftest a-surface-that-already-has-a-role-is-bad-surface
+  (with-subsurface-compositor (compositor)
+    (let* ((display (cf:compositor-display compositor))
+           (socket (raw-connect display)))
+      (unwind-protect
+           (progn
+             (bind-subcompositor display socket)
+             (get-subsurface display socket)
+             (get-subsurface display socket :subsurface-id 51)
+             (let ((error (error-reply (read-events socket))))
+               (ok (equal '(7 0) (subseq error 0 2))
+                   "bad_surface is code 0 on the subcompositor object")))
+        (ffi:close-fd socket)))))
+
+(deftest a-parent-that-is-the-surface-is-bad-parent
+  (with-subsurface-compositor (compositor)
+    (let* ((display (cf:compositor-display compositor))
+           (socket (raw-connect display)))
+      (unwind-protect
+           (progn
+             (bind-subcompositor display socket)
+             (get-subsurface display socket :surface-id 31 :parent-id 31)
+             (let ((error (error-reply (read-events socket))))
+               (ok (equal '(7 1) (subseq error 0 2))
+                   "bad_parent is code 1 on the subcompositor object")))
+        (ffi:close-fd socket)))))
+
+(deftest a-parent-below-the-surface-is-bad-parent
+  (with-subsurface-compositor (compositor)
+    (let* ((display (cf:compositor-display compositor))
+           (socket (raw-connect display)))
+      (unwind-protect
+           (progn
+             (bind-subcompositor display socket)
+             (get-subsurface display socket)
+             ;; The child is now below the parent in the tree, so asking for the
+             ;; inverse would make a cycle.
+             (get-subsurface display socket :subsurface-id 51
+                                      :surface-id 31 :parent-id 41)
+             (let ((error (error-reply (read-events socket))))
+               (ok (equal '(7 1) (subseq error 0 2))
+                   "a parent that is a descendant is refused")))
+        (ffi:close-fd socket)))))
+
+(deftest place-above-refuses-a-surface-that-is-not-a-sibling
+  (with-subsurface-compositor (compositor)
+    (let* ((display (cf:compositor-display compositor))
+           (socket (raw-connect display)))
+      (unwind-protect
+           (progn
+             (bind-subcompositor display socket)
+             ;; A third surface with no sub-surface role is nobody's sibling.
+             (send-message socket 30 0
+                           (lambda (buffer) (wire:put-new-id buffer 42)))
+             (run-server display)
+             (get-subsurface display socket)
+             (place-above display socket 50 42)
+             (let ((error (error-reply (read-events socket))))
+               (ok (equal '(50 0) (subseq error 0 2))
+                   "bad_surface is code 0 on the sub-surface object")))
+        (ffi:close-fd socket)))))
+
+(deftest place-below-refuses-the-sub-surface-itself
+  (with-subsurface-compositor (compositor)
+    (let* ((display (cf:compositor-display compositor))
+           (socket (raw-connect display)))
+      (unwind-protect
+           (progn
+             (bind-subcompositor display socket)
+             (get-subsurface display socket)
+             (place-below display socket 50 41)
+             (let ((error (error-reply (read-events socket))))
+               (ok (equal '(50 0) (subseq error 0 2))
+                   "a sub-surface is not its own reference")))
+        (ffi:close-fd socket)))))
+
+;;; ---------------------------------------------------------------------------
+;;; The commit rule
+;;; ---------------------------------------------------------------------------
+
+(defun map-parent-then-child (display socket)
+  "Map the parent, give the child a buffer and commit it: the child is cached.
+
+The parent commits once with its buffer, which also makes the association current, so
+after this the child's state is the only thing waiting for a parent commit."
+  (bind-subcompositor display socket)
+  (get-subsurface display socket)
+  (create-buffer display socket #xFF0000FF :buffer-id 21 :width 20 :height 10)
+  (attach-and-commit display socket 31 21)
+  (create-buffer display socket #xFFFF0000 :buffer-id 22 :width 8 :height 4
+                 :pool-id 23)
+  (attach-and-commit display socket 41 22))
+
+(deftest a-synchronized-subsurface-waits-for-its-parent
+  (with-subsurface-compositor (compositor)
+    (let* ((display (cf:compositor-display compositor))
+           (socket (raw-connect display)))
+      (unwind-protect
+           (progn
+             (map-parent-then-child display socket)
+             (ok (= #xFF0000FF (render-pixel compositor 1 1))
+                 "the child's own commit drew nothing")
+             (commit-surface display socket 31)
+             (ok (= #xFFFF0000 (render-pixel compositor 1 1))
+                 "the parent's commit made the child's buffer current"))
+        (ffi:close-fd socket)))))
+
+(deftest a-desynchronized-subsurface-applies-its-own-commit
+  (with-subsurface-compositor (compositor)
+    (let* ((display (cf:compositor-display compositor))
+           (socket (raw-connect display)))
+      (unwind-protect
+           (progn
+             (bind-subcompositor display socket)
+             (get-subsurface display socket)
+             (set-desync display socket 50)
+             (create-buffer display socket #xFF0000FF :buffer-id 21 :width 20 :height 10)
+             (attach-and-commit display socket 31 21)
+             (create-buffer display socket #xFFFF0000 :buffer-id 22 :width 8 :height 4
+                            :pool-id 23)
+             (attach-and-commit display socket 41 22)
+             (ok (= #xFFFF0000 (render-pixel compositor 1 1))
+                 "a desynchronized child needs no parent commit"))
+        (ffi:close-fd socket)))))
+
+(deftest a-desynchronized-child-of-a-parent-that-waits-waits-too
+  (with-subsurface-compositor (compositor)
+    (let* ((display (cf:compositor-display compositor))
+           (socket (raw-connect display)))
+      (unwind-protect
+           (progn
+             (bind-subcompositor display socket)
+             (get-subsurface display socket)
+             (create-buffer display socket #xFF0000FF :buffer-id 21 :width 20 :height 10)
+             (attach-and-commit display socket 31 21)
+             ;; A middle sub-surface and a grandchild: the middle one is synchronized,
+             ;; so the desynchronized grandchild behaves as synchronized.
+             (send-message socket 30 0 (lambda (buffer) (wire:put-new-id buffer 43)))
+             (run-server display)
+             (get-subsurface display socket :surface-id 43 :parent-id 41
+                                      :subsurface-id 51)
+             (set-position display socket 50 4 0)
+             (commit-surface display socket 31)
+             ;; The middle surface needs pixels of its own: a sub-surface is
+             ;; mapped only when its own buffer and its parent's are.
+             (create-buffer display socket #xFFFFFFFF :buffer-id 25 :width 8 :height 4
+                            :pool-id 26)
+             (attach-and-commit display socket 41 25)
+             (commit-surface display socket 31)
+             (ok (= #xFFFFFFFF (render-pixel compositor 6 1))
+                 "the middle surface is on screen")
+             (set-position display socket 51 2 0)
+             (set-desync display socket 51)
+             (create-buffer display socket #xFF00FF00 :buffer-id 27 :width 4 :height 4
+                            :pool-id 28)
+             (attach-and-commit display socket 43 27)
+             (commit-surface display socket 41)
+             (ok (= #xFFFFFFFF (render-pixel compositor 6 1))
+                 "the middle surface's commit is cached, so the grandchild waits")
+             (commit-surface display socket 31)
+             (ok (= #xFF00FF00 (render-pixel compositor 6 1))
+                 "the toplevel's commit applies the whole subtree"))
+        (ffi:close-fd socket)))))
+
+(deftest set-desync-applies-a-commit-that-was-waiting
+  (with-subsurface-compositor (compositor)
+    (let* ((display (cf:compositor-display compositor))
+           (socket (raw-connect display)))
+      (unwind-protect
+           (progn
+             (map-parent-then-child display socket)
+             (ok (= #xFF0000FF (render-pixel compositor 1 1)))
+             (set-desync display socket 50)
+             (ok (= #xFFFF0000 (render-pixel compositor 1 1))
+                 "switching modes does not lose the frame the client drew"))
+        (ffi:close-fd socket)))))
+
+(deftest a-cached-commit-fires-no-frame-callback-until-the-parent-commits
+  (with-subsurface-compositor (compositor)
+    (let* ((display (cf:compositor-display compositor))
+           (socket (raw-connect display)))
+      (unwind-protect
+           (progn
+             (bind-subcompositor display socket)
+             (get-subsurface display socket)
+             (create-buffer display socket #xFF0000FF :buffer-id 21 :width 20 :height 10)
+             (attach-and-commit display socket 31 21)
+             (create-buffer display socket #xFFFF0000 :buffer-id 22 :width 8 :height 4
+                            :pool-id 23)
+             ;; frame() then attach then commit: the callback is committed with the
+             ;; buffer, so it may not fire before the frame that presents it.
+             (send-message socket 41 3 (lambda (buffer) (wire:put-new-id buffer 60)))
+             (attach-and-commit display socket 41 22)
+             (cf:render-frame compositor)
+             (let ((events (read-events socket :timeout 0.05)))
+               (ok (null (find 60 events :key #'first))
+                   "a cached callback has not fired yet"))
+             (commit-surface display socket 31)
+             (cf:render-frame compositor)
+             (let ((events (read-events socket)))
+               (ok (find 60 events :key #'first)
+                   "the parent's commit lets it fire with the frame")))
+        (ffi:close-fd socket)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Placement
+;;; ---------------------------------------------------------------------------
+
+(deftest set-position-takes-effect-at-the-parents-commit
+  (with-subsurface-compositor (compositor)
+    (let* ((display (cf:compositor-display compositor))
+           (socket (raw-connect display)))
+      (unwind-protect
+           (progn
+             (map-parent-then-child display socket)
+             (commit-surface display socket 31)
+             (ok (= #xFFFF0000 (render-pixel compositor 1 1)))
+             (set-position display socket 50 5 3)
+             (ok (= #xFFFF0000 (render-pixel compositor 1 1))
+                 "a pending position changes nothing until the parent commits")
+             (commit-surface display socket 31)
+             (ok (= #xFF0000FF (render-pixel compositor 1 1))
+                 "the child has moved away from the origin")
+             (ok (= #xFFFF0000 (render-pixel compositor 6 4))
+                 "and draws at the position it was given")
+             (ok (equal '(5 3) (node-place display 41))
+                 "the scene node followed the protocol's position"))
+        (ffi:close-fd socket)))))
+
+(deftest place-below-puts-the-subsurface-under-its-parent
+  (with-subsurface-compositor (compositor)
+    (let* ((display (cf:compositor-display compositor))
+           (socket (raw-connect display)))
+      (unwind-protect
+           (progn
+             (map-parent-then-child display socket)
+             (commit-surface display socket 31)
+             (ok (= #xFFFF0000 (render-pixel compositor 1 1))
+                 "a new sub-surface is above its parent")
+             (place-below display socket 50 31)
+             (commit-surface display socket 31)
+             (ok (= #xFF0000FF (render-pixel compositor 1 1))
+                 "place_below the parent puts the parent over it")
+             (ok (eq (first (srv:surface-subsurfaces-below
+                             (server-object display 31)))
+                     (server-object display 50))
+                 "and the server's order says so"))
+        (ffi:close-fd socket)))))
+
+(deftest place-above-a-sibling-orders-the-siblings
+  (with-subsurface-compositor (compositor)
+    (let* ((display (cf:compositor-display compositor))
+           (socket (raw-connect display)))
+      (unwind-protect
+           (progn
+             (bind-subcompositor display socket)
+             ;; Two children, both 8x4 at the origin: the later one is on top.
+             (send-message socket 30 0 (lambda (buffer) (wire:put-new-id buffer 43)))
+             (run-server display)
+             (get-subsurface display socket :surface-id 41 :parent-id 31
+                                      :subsurface-id 50)
+             (get-subsurface display socket :surface-id 43 :parent-id 31
+                                      :subsurface-id 51)
+             (create-buffer display socket #xFF0000FF :buffer-id 21 :width 20 :height 10)
+             (attach-and-commit display socket 31 21)
+             (create-buffer display socket #xFFFF0000 :buffer-id 22 :width 8 :height 4
+                            :pool-id 23)
+             (attach-and-commit display socket 41 22)
+             (create-buffer display socket #xFF00FF00 :buffer-id 25 :width 8 :height 4
+                            :pool-id 26)
+             (attach-and-commit display socket 43 25)
+             (commit-surface display socket 31)
+             (ok (= #xFF00FF00 (render-pixel compositor 1 1))
+                 "the second sub-surface is above the first")
+             (place-above display socket 50 43)
+             (commit-surface display socket 31)
+             (ok (= #xFFFF0000 (render-pixel compositor 1 1))
+                 "place_above the other sibling raises the first"))
+        (ffi:close-fd socket)))))
+
+(deftest a-subsurface-is-hidden-while-its-parent-is
+  (with-subsurface-compositor (compositor)
+    (let* ((display (cf:compositor-display compositor))
+           (socket (raw-connect display)))
+      (unwind-protect
+           (progn
+             (map-parent-then-child display socket)
+             (commit-surface display socket 31)
+             (ok (= #xFFFF0000 (render-pixel compositor 1 1)))
+             ;; Unmap the parent: an attach of NIL, committed.
+             (send-message socket 31 1
+                           (lambda (buffer)
+                             (wire:put-object buffer nil)
+                             (wire:put-int buffer 0)
+                             (wire:put-int buffer 0)))
+             (commit-surface display socket 31)
+             (ok (= #xFF000000 (render-pixel compositor 1 1))
+                 "an unmapped parent takes its sub-surface with it")
+             (create-buffer display socket #xFF0000FF :buffer-id 27 :width 20 :height 10
+                            :pool-id 28)
+             (attach-and-commit display socket 31 27)
+             (ok (= #xFFFF0000 (render-pixel compositor 1 1))
+                 "and a mapped parent brings it back"))
+        (ffi:close-fd socket)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Destruction
+;;; ---------------------------------------------------------------------------
+
+(deftest destroying-the-subsurface-unmaps-it-immediately
+  (with-subsurface-compositor (compositor)
+    (let* ((display (cf:compositor-display compositor))
+           (socket (raw-connect display)))
+      (unwind-protect
+           (progn
+             (map-parent-then-child display socket)
+             (commit-surface display socket 31)
+             (ok (= #xFFFF0000 (render-pixel compositor 1 1)))
+             (destroy-subsurface display socket 50)
+             (ok (= #xFF0000FF (render-pixel compositor 1 1))
+                 "a destroyed wl_subsurface draws nothing, with no commit")
+             (ok (null (srv:surface-subsurface (server-object display 41)))
+                 "and the surface has no sub-surface role")
+             (ok (null (node-of display 41))
+                 "the scene node is gone"))
+        (ffi:close-fd socket)))))
+
+(deftest destroying-the-parent-detaches-its-subsurfaces
+  (with-subsurface-compositor (compositor)
+    (let* ((display (cf:compositor-display compositor))
+           (socket (raw-connect display)))
+      (unwind-protect
+           (progn
+             (map-parent-then-child display socket)
+             (commit-surface display socket 31)
+             (ok (= #xFFFF0000 (render-pixel compositor 1 1)))
+             (send-message socket 31 0 nil)      ; wl_surface.destroy
+             (run-server display)
+             (ok (null (srv:subsurface-parent (server-object display 50)))
+                 "the child lost its parent")
+             (ok (null (node-of display 41))
+                 "and its node, because a parentless sub-surface is unmapped")
+             (ok (= #xFF000000 (render-pixel compositor 1 1))
+                 "the output behind it is what is left"))
+        (ffi:close-fd socket)))))

@@ -40,7 +40,7 @@ decomposition is the part worth copying.
 | `cf.types.output` | `wlr_output` protocol side | 2 | `wl_output`, `zxdg_output_v1` |
 | `cf.types.seat`, `.cursor` | `wlr_seat`, `wlr_cursor` | 3 | focus, capabilities, pointer/keyboard/touch, cursor |
 | `cf.types.xdg-shell` | `wlr_xdg_shell` | 3 | policy over the v1 state machine in `cl-wayland-server`; popups and positioners in 3f (D44) |
-| `cf.types.subcompositor` | `wlr_subcompositor` | 3 | subsurfaces, sync/desync, sublayers |
+| `cf.types.subcompositor` | `wlr_subcompositor` | 3 | the state machine and commit rule are `cl-wayland-server/src/subcompositor.lisp` (D177); the scene gathers a surface's sub-surfaces around its node every frame, so a window's place stays the compositor's |
 | `cf.types.layer-shell` | `wlr_layer_shell_v1` | 6 | panels, notifications, exclusive zones; the state machine is `cl-wayland-server/src/layer-shell.lisp`, the placement policy `cf.backend.headless`'s `src/layer-shell.lisp` |
 | `cf.types.data-device` | `wlr_data_device_manager` | 6 | the v3 protocol (selection + DnD) lives in `cl-wayland-server/src/data-device.lisp` and is published by the compositor (D64); primary selection and data-control are beside it in `primary-selection.lisp` and `data-control.lisp` (D165), sharing one source interface; a drawn drag icon is still phase 6 |
 | `cf.types.decoration` | `wlr_xdg_decoration` | 6 | server-side decoration negotiation |
@@ -460,6 +460,17 @@ node has a position in its parent's space, a visibility flag and a parent.
   is not raising (D31.3). `scene:node-raised` is the call a click-to-raise policy makes, and
   `scene:scene-place-node-below` puts a node directly beneath a sibling — how a frame's border
   and bar are drawn under the client they belong to rather than over it.
+- **A sub-surface is a sibling root node, gathered around its parent's**: a
+  `wl_subsurface` gives a second surface a place relative to its parent, and the framework
+  keeps the two as separate root nodes because `surface-scene-node` is a buffer node
+  everywhere else (grabs, hit testing, lock and layer policy).  `sync-subsurface-nodes`
+  runs once per frame, places each child at its parent's position plus its committed
+  offset, sets its visibility from the parent's and the protocol's mapping rule, and
+  reorders the run -- children below, the parent, children above -- with
+  `scene-order-nodes`, which moves the children and leaves the parent's node where the
+  compositor put it.  The protocol's commit rule is the server's: a synchronized
+  sub-surface's own commit only caches state, and the parent's commit is what reaches
+  `cf:on-surface-commit`, so damage and frame callbacks stay honest (D177).
 - **Placement** is a policy hook, not a framework rule:
   `(defmethod cf:on-new-toplevel ((c my-compositor) surface) ...)`. The default is a cascade
   at 32-pixel steps from the origin, which is enough to make two windows two windows.

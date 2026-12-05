@@ -566,6 +566,11 @@ global stays at version 3 rather than naming a device that does not exist."
                                        (setf (srv:compositor-surface-class resource)
                                              'cf-surface)
                                        (setf (cf-compositor-headless resource) compositor)))
+    ;; Sub-surface compositing: a client's own surface tree inside one of its
+    ;; windows -- a video surface beside its decorations, a bar's popup.  The state
+    ;; machine and the commit rule are the server's SUBCOMPOSITOR.LISP; placing the
+    ;; children and ordering them in the scene is this file.
+    (srv:add-subcompositor-global display)
     (srv:add-global display
                                :interface "wl_shm"
                                :version 1
@@ -788,6 +793,37 @@ surface, and the pruning when the surface goes away.")
       (setf (surface-scene-node surface) node)
       node)))
 
+(defgeneric on-new-subsurface (compositor surface subsurface)
+  (:documentation
+   "SURFACE has mapped as SUBSURFACE's surface: give it a node and return that node.
+
+A sub-surface is placed relative to its parent rather than by the compositor's window
+policy, so the default node starts at the parent's position plus the sub-surface's
+committed offset.  The real placement, the visibility and the stacking order are
+SYNC-SUBSURFACE-NODES's job once per frame, because the parent may move and the state
+only becomes current at the parent's commit.  The framework owns the node, its record
+on the surface, and the pruning when the surface goes away.")
+  (:method ((compositor headless-compositor) surface subsurface)
+    (let ((node (scene:scene-add-node (compositor-scene compositor)
+                                      (scene:make-buffer-node surface))))
+      (setf (surface-scene-node surface) node)
+      (let* ((parent (srv:subsurface-parent subsurface))
+             (parent-node (and parent (surface-scene-node parent))))
+        (if parent-node
+            (multiple-value-bind (x y) (srv:subsurface-position subsurface)
+              (scene:set-node-position node
+                                       (+ (scene:node-x parent-node) x)
+                                       (+ (scene:node-y parent-node) y)))
+            ;; No parent node yet: the frame that knows where the parent is places
+            ;; it, and until then it must not be drawn at the origin.
+            (setf (scene:node-visible-p node) nil)))
+      (srv:log-message :debug
+                       "client ~D: surface ~D mapped as a sub-surface of ~D"
+                       (srv:client-id (srv:resource-client surface))
+                       (srv:resource-id surface)
+                       (srv:resource-id (srv:subsurface-parent subsurface)))
+      node)))
+
 ;;; ---------------------------------------------------------------------------
 ;;; Fullscreen: the window is the screen
 ;;; ---------------------------------------------------------------------------
@@ -885,6 +921,82 @@ come."
       (let ((shell (srv:surface-shell-surface surface)))
         (when (and shell (eq :popup (srv:xdg-surface-role-name shell)))
           (sync-popup-node surface))))))
+
+(defun sync-subsurface-node (compositor subsurface parent-x parent-y parent-visible-p)
+  "Place one sub-surface and its own children; returns the flat node run bottom to top.
+
+PARENT-X and PARENT-Y are the parent surface's origin in output space, so the
+sub-surface's committed offset is added to them.  A sub-surface is visible only when
+its parent is and it has a buffer of its own, which is the protocol's mapping rule
+applied to a tree.  Returns NIL when the surface has no node."
+  (let* ((surface (srv:subsurface-surface subsurface))
+         (node (and surface (surface-scene-node surface))))
+    (if (null node)
+        nil
+        (multiple-value-bind (offset-x offset-y) (srv:subsurface-position subsurface)
+          (let ((x (+ parent-x offset-x))
+                (y (+ parent-y offset-y))
+                (visible (and parent-visible-p
+                              (srv:surface-mapped-p surface))))
+            (scene:set-node-position node x y)
+            (setf (scene:node-visible-p node) visible)
+            (sync-subsurface-tree compositor surface x y visible))))))
+
+(defun sync-subsurface-tree (compositor surface origin-x origin-y visible-p)
+  "Place SURFACE's sub-surfaces and return the node run they form with SURFACE's own.
+
+The run is the nodes of the sub-surfaces below SURFACE, then SURFACE's node, then the
+sub-surfaces above it, each with its own descendants in the protocol's order.  It is
+handed to SCENE-ORDER-NODES so the run is contiguous in the scene's root and SURFACE's
+node keeps the place the compositor gave it.  A surface with no node is invisible, and
+so are its children."
+  (let* ((node (surface-scene-node surface))
+         (visible-p (and visible-p node))
+         (below (srv:surface-subsurfaces-below surface))
+         (above (srv:surface-subsurfaces-above surface)))
+    (if (and (null below) (null above))
+        (if node (list node) nil)
+        (let ((run nil))
+          (dolist (subsurface below)
+            (setf run (append run (sync-subsurface-node compositor subsurface
+                                                        origin-x origin-y visible-p))))
+          (when node (setf run (append run (list node))))
+          (dolist (subsurface above)
+            (setf run (append run (sync-subsurface-node compositor subsurface
+                                                        origin-x origin-y visible-p))))
+          (when (and node (> (length run) 1))
+            (scene:scene-order-nodes (compositor-scene compositor) run node))
+          run))))
+
+(defun sync-subsurface-nodes (compositor)
+  "Place every surface tree's sub-surfaces where the protocol's state says.
+
+Runs once per frame before the draw, for the same reason SYNC-POPUP-POSITIONS does:
+a sub-surface's position is a function of its parent's, and the parent may have moved
+(by policy, a drag or a layout) since the last frame.  It also sets each sub-surface's
+visibility from its parent's and orders the run in the scene, which is what makes a
+sub-surface draw above the surface it belongs to rather than at the top of the stack."
+  (dolist (surface (compositor-surfaces compositor))
+    (when (and (null (srv:surface-subsurface surface))
+               (or (srv:surface-subsurfaces-below surface)
+                   (srv:surface-subsurfaces-above surface)))
+      (let ((node (surface-scene-node surface)))
+        (if node
+            (multiple-value-bind (x y) (scene:node-position node)
+              (sync-subsurface-tree compositor surface x y (scene:node-visible-p node)))
+            ;; The parent is not on screen: its children must not be either.
+            (sync-subsurface-tree compositor surface 0 0 nil))))))
+
+(defmethod srv:surface-subsurface-lost ((surface cf-surface))
+  "The sub-surface role went away: stop drawing SURFACE at its old place.
+
+Called when the wl_subsurface is destroyed or the parent surface died, both of which
+unmap the surface immediately.  The surface keeps its id and its pixels; what is gone
+is the association that decided where they were drawn.  Returns NIL."
+  (let ((compositor (fullscreen-compositor-of surface)))
+    (when compositor
+      (forget-surface compositor surface)))
+  nil)
 
 (defun popup-nodes-of (compositor node)
   "The nodes of NODE's window's popups, bottom to top (the protocol's stacking)."
@@ -1011,6 +1123,10 @@ cursor surface gets no node at all (CURSOR-SURFACE-P, SURFACE-POINTER-IMAGE-P)."
                   ;; window stack; its place is the locked session's policy.
                   ((typep shell 'srv:ext-session-lock-surface-v1)
                    (on-new-lock-surface compositor surface shell))
+                  ;; A sub-surface is a role without a shell object: its place comes
+                  ;; from its parent's node, which only the frame can know.
+                  ((srv:surface-subsurface surface)
+                   (on-new-subsurface compositor surface (srv:surface-subsurface surface)))
                   ;; A window is placed by policy; a popup is placed by the
                   ;; protocol's own answer (ON-NEW-POPUP); a bare surface is
                   ;; where its attach offset says.
@@ -2191,6 +2307,10 @@ those are answers to clients rather than to pixels."
       ;; moved since the last frame (a drag, a resize, a cycle).  Asked here, before the
       ;; draw, for the same reason the pointer's image is.
       (sync-popup-positions compositor)
+      ;; A sub-surface's place is a function of its parent's too, and its stacking
+      ;; among its siblings is the protocol's rather than the window's, so the run is
+      ;; gathered around the parent's node here as well.
+      (sync-subsurface-nodes compositor)
       ;; The tree is final now, so this is the one list both the damage and the draw
       ;; read: they cannot disagree about what the frame contains.
       (let* ((scene-items (scene:scene-draw-list scene))

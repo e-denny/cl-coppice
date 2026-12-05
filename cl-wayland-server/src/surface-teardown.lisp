@@ -27,4 +27,9 @@ be presented.  Returns NIL."
   (forget-surface-presentation-feedbacks surface)
   (forget-surface-fractional-scale surface)
   (forget-surface-viewport surface)
+  ;; A sub-surface is a role, but one whose wl_subsurface object may outlive the
+  ;; surface: it is made inert rather than destroyed.  A surface that was a parent
+  ;; detaches its children and unmaps them, as the protocol says.
+  (forget-surface-subsurface surface)
+  (forget-surface-subsurfaces surface)
   nil)

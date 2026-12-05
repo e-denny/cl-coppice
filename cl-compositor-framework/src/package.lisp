@@ -619,6 +619,7 @@ Policy stays outside: this package knows nothing about seats, toplevels or focus
    #:scene-add-node
    #:scene-place-node-below
    #:scene-remove-node
+   #:scene-order-nodes
    #:scene-hit-test
    #:scene-scale
    #:scene-render
@@ -1491,6 +1492,7 @@ the INJECT-* calls stand in for an input device.")
    #:on-new-popup
    #:on-new-layer-surface
    #:on-new-lock-surface
+   #:on-new-subsurface
    #:hide-session-for-lock
    #:show-session-after-unlock
    #:forget-lock-surfaces

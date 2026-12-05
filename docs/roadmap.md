@@ -201,6 +201,25 @@ clause 11 `./scripts/xdg-shell-gate.sh`, clause 12 `./scripts/seat-gate.sh`, cla
 `./scripts/popup-gate.sh`, clause 18 `./scripts/focus-gate.sh`. A nested window on a foreign
 compositor is open below.
 
+`cf.types.subcompositor`
+- [x] `wl_subcompositor` and `wl_subsurface` (D177): the role, the parent link and the
+      protocol's two error codes, the committed position and the stacking order among
+      siblings and the parent
+- [x] the commit rule: a sub-surface that behaves as synchronized -- its own mode, or a
+      parent's -- caches its state and waits for the parent's commit, recursively; a
+      desynchronized surface applies at once, and `set_desync` applies what was waiting
+- [x] the double buffer on the *parent*: `set_position`, `place_above` and `place_below`
+      take effect at the parent's commit, and a new sub-surface is added there too
+- [x] destruction: the role object, the parent and the surface each unmap or detach
+      immediately, and a surface's node is forgotten with the role
+- [x] the framework's scene: a sub-surface is a root-level node whose run is gathered
+      around its parent's node every frame, so the window's place stays the compositor's
+      and the child's is the protocol's; visibility follows the parent's
+- [x] `scripts/subsurface-demo.sh` draws a window with a child surface inside it, above
+      or below, synchronized or not
+- [ ] `wl_compositor` v4 is still needed before swaylock will run: it binds version 4
+      before it ever looks for `wl_subcompositor`
+
 `cf.types.xdg-shell` (core)
 - [x] `xdg_wm_base` ping/pong; error conditions (`role`, `defunct_surfaces`)
 - [x] `xdg_surface.get_toplevel`, initial configure after initial commit, `ack_configure`
@@ -643,8 +662,9 @@ Protocols (PLAN §6 "phase 6" rows)
 - [x] `wlr-layer-shell` (D166): the manager and layer surface state machine, the
       configure/ack handshake, popup parenting, and a placement policy that honours anchors,
       margins, exclusive zones, the four layers and keyboard interactivity
-- [ ] `wl_compositor` v4 (`damage_buffer`): waybar and swaybg bind version 4 and refuse
-      version 3, so a real bar needs this before layer rules can be exercised with one
+- [ ] `wl_compositor` v4 (`damage_buffer`): waybar, swaybg and swaylock bind version 4 and
+      refuse version 3, so a real bar needs this before layer rules can be exercised with
+      one, and swaylock is the next step to a third-party lock client (D177)
 - [x] `xdg-output` v3, `fractional-scale` v1 and `viewporter` v1 (D170): logical output
       rectangles and their resize updates, preferred scale in 120ths, and double-buffered
       crop/scale with the commit-time errors; the framework also announces and withdraws

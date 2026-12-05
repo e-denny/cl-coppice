@@ -184,6 +184,14 @@ transitions and error replies the protocol requires.")
                 #:wl-surface.set-buffer-transform
                 #:wl-surface.set-buffer-scale
                 #:wl-surface.damage-buffer
+                #:wl-subcompositor.destroy
+                #:wl-subcompositor.get-subsurface
+                #:wl-subsurface.destroy
+                #:wl-subsurface.set-position
+                #:wl-subsurface.place-above
+                #:wl-subsurface.place-below
+                #:wl-subsurface.set-sync
+                #:wl-subsurface.set-desync
                 #:wl-surface.enter
                 #:wl-surface.leave
                 ;; wl_seat, wl_pointer, wl_keyboard and wl_touch at version 4.
@@ -259,6 +267,9 @@ transitions and error replies the protocol requires.")
                 #:+wl-surface-enter+
                 #:+wl-surface-error-invalid-transform+
                 #:+wl-surface-error-invalid-scale+
+                #:+wl-subcompositor-error-bad-surface+
+                #:+wl-subcompositor-error-bad-parent+
+                #:+wl-subsurface-error-bad-surface+
                 #:+wl-surface-leave+
                 #:+wl-seat-capabilities+
                 #:+wl-seat-name+
@@ -827,6 +838,22 @@ transitions and error replies the protocol requires.")
    #:surface-viewport-pending-p
    #:surface-viewport-pending-clear-p
    #:surface-viewport-size
+   #:surface-subsurface
+   #:subsurface-surface
+   #:subsurface-parent
+   #:subsurface-position
+   #:subsurface-synchronized-p
+   #:surface-subsurfaces
+   #:surface-subsurfaces-below
+   #:surface-subsurfaces-above
+   #:surface-commit-cached-p
+   #:surface-commit-cached
+   #:surface-subsurfaces-commit
+   #:surface-subsurface-lost
+   #:surface-effectively-synchronized-p
+   #:add-subcompositor-global
+   #:subcompositor
+   #:subsurface
    #:surface-fractional-scale
    #:buffer-pixel-size
    #:surface-committed

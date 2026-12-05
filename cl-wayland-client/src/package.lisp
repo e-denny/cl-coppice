@@ -136,6 +136,14 @@ about.")
                 #:wl-surface.set-opaque-region
                 #:wl-surface.set-input-region
                 #:wl-surface.commit
+                #:wl-subcompositor.destroy
+                #:wl-subcompositor.get-subsurface
+                #:wl-subsurface.destroy
+                #:wl-subsurface.set-position
+                #:wl-subsurface.place-above
+                #:wl-subsurface.place-below
+                #:wl-subsurface.set-sync
+                #:wl-subsurface.set-desync
                 #:wl-surface.set-buffer-transform
                 #:wl-surface.set-buffer-scale
                 #:wl-surface.destroy
@@ -443,6 +451,14 @@ about.")
    #:wl-surface.set-opaque-region
    #:wl-surface.set-input-region
    #:wl-surface.commit
+   #:wl-subcompositor.destroy
+   #:wl-subcompositor.get-subsurface
+   #:wl-subsurface.destroy
+   #:wl-subsurface.set-position
+   #:wl-subsurface.place-above
+   #:wl-subsurface.place-below
+   #:wl-subsurface.set-sync
+   #:wl-subsurface.set-desync
    #:wl-surface.set-buffer-transform
    #:wl-surface.set-buffer-scale
    #:wl-surface.destroy

@@ -131,7 +131,9 @@ What exists:
   transforms, and culls what an opaque window hides. `cf.dbus` is a D-Bus client spoken
   over the socket rather than linked, and the headless backend's `logind.lisp` uses it to
   subscribe to logind's `PrepareForSleep` and the session's `Lock`/`Unlock`, including the
-  delay inhibitor that makes a sleep wait for the locked frame (D175, D176). What is
+  delay inhibitor that makes a sleep wait for the locked frame (D175, D176).  `wl_subcompositor`
+  and `wl_subsurface` let a client build one window out of several surfaces, with the
+  protocol's synchronized-commit rule (D177).  What is
   left of phase 4 is tinywl on DRM and a cursor in the scanout buffer (4d); GPU rendering is
   phase 5.
 - `coppice` — the daily-driver compositor's first slices: a `coppice-compositor` over the

@@ -578,6 +578,36 @@ Idempotent: a node that has no parent is left alone.  Returns NODE."
             (node-parent node) nil)))
   node)
 
+(defun scene-order-nodes (scene nodes anchor)
+  "Make NODES one contiguous run of SCENE's root children, in the order given.
+
+ANCHOR is one of NODES and already a root child; the run takes ANCHOR's place, so
+the order of everything else is unchanged.  A surface's node is placed by the
+compositor's policy, and this is what gathers its sub-surfaces around it without
+moving the window: the node stays where it was and the children are inserted just
+before or just after it.  Nodes that are somewhere else are taken out of their
+parent first.  Returns NODES."
+  (let ((root (scene-root scene)))
+    (dolist (node nodes)
+      (unless (eq (node-parent node) root)
+        (scene-remove-node node)))
+    (let* ((children (node-children root))
+           (anchor-position (position anchor children :test #'eq)))
+      (unless anchor-position
+        (return-from scene-order-nodes nodes))
+      (let* ((before (subseq children 0 anchor-position))
+             (after (subseq children (1+ anchor-position)))
+             (run (append (remove-if (lambda (child)
+                                       (member child nodes :test #'eq))
+                                     before)
+                          nodes
+                          (remove-if (lambda (child)
+                                       (member child nodes :test #'eq))
+                                     after))))
+        (unless (equal run children)
+          (setf (node-children root) run))))
+    nodes))
+
 (defun node-raised (node)
   "Move NODE to the top of its parent's stacking order; returns it.
 

@@ -1107,7 +1107,7 @@ Versions are the ones shipped by `wayland.xml` and `wayland-protocols` on this m
 | `wl_compositor`, `wl_surface`, `wl_region` | 2 | state machine is the risk |
 | `wl_shm`, `wl_shm_pool`, `wl_buffer` | 2 | primary buffer path |
 | `wl_output` | 2 | v4 |
-| `wl_subcompositor`, `wl_subsurface` | 3 | needed by toolkits |
+| `wl_subcompositor`, `wl_subsurface` | 3 | landed (D177); needed by toolkits and lock screens |
 | `wl_seat`, `wl_pointer`, `wl_keyboard` | 3 | v11, incl. frame events |
 | `wl_touch` | 4 | with touch input |
 | `xdg-shell` | 3 | v7; popups/grab polish in 6 |

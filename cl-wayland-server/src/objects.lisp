@@ -212,6 +212,37 @@ and global_remove events for the globals it was sent."))
   (:documentation
    "wl_callback: created by wl_display.sync, destroyed after it fires once."))
 
+(defclass subcompositor (resource)
+  ()
+  (:documentation "wl_subcompositor: the factory for wl_subsurface objects.
+
+Its own state is nothing: the objects it makes belong to the client's surfaces and
+outlive it, as the protocol says a destroy does."))
+
+(defclass subsurface (resource)
+  ((surface :initarg :surface :initform nil :accessor subsurface-surface)
+   (parent :initarg :parent :initform nil :accessor subsurface-parent)
+   ;; The mode SET_SYNC and SET_DESYNC change, which is immediate state rather
+   ;; than double-buffered state.  A sub-surface starts synchronized.
+   (synchronized-p :initform t :accessor subsurface-synchronized-p)
+   ;; The committed position, in the parent surface's coordinates, and the
+   ;; position a parent commit will make current.
+   (x :initform 0 :accessor subsurface-x)
+   (y :initform 0 :accessor subsurface-y)
+   (pending-x :initform 0 :accessor subsurface-pending-x)
+   (pending-y :initform 0 :accessor subsurface-pending-y)
+   ;; True while a commit by the surface is waiting for its parent's commit,
+   ;; because the surface is effectively synchronized.  The pending state is the
+   ;; surface's own; this flag says there is any to apply.
+   (cached-p :initform nil :accessor subsurface-cached-p))
+  (:documentation "wl_subsurface: one wl_surface's place relative to its parent.
+
+The surface's pixels are the surface's; what this object adds is the parent link,
+the synchronized/desynchronized mode, the committed position, and the flag that
+says a commit is cached for the parent.  The stacking order lives on the parent
+surface (SURFACE-SUBSURFACES-BELOW and -ABOVE), because a request changes where
+this sub-surface sits among its siblings rather than only its own state."))
+
 (defclass compositor (resource)
   ((surface-class :initarg :surface-class :initform 'surface
                   :accessor compositor-surface-class))
@@ -319,7 +350,25 @@ output can change while a client is bound to it."))
    (viewport-pending-clear-p :initform nil
                              :accessor surface-viewport-pending-clear-p)
    ;; The wp_fractional_scale_v1 associated with this surface, or NIL.
-   (fractional-scale :initform nil :accessor surface-fractional-scale))
+   (fractional-scale :initform nil :accessor surface-fractional-scale)
+   ;; The wl_subsurface that made this surface a sub-surface, or NIL.  Like the
+   ;; viewport, it is a role object, not a property: at most one may exist, and
+   ;; GET-SUBSURFACE refuses a surface that already has one.
+   (subsurface :initform nil :accessor surface-subsurface)
+   ;; This surface's sub-surfaces, in the stacking order its commits have made
+   ;; current: the ones below it (bottom first) and the ones above it (bottom
+   ;; first).  The parent itself sits between the two lists.  The pending copies
+   ;; are the state a parent commit will make current, seeded when the first
+   ;; request in a commit cycle writes it, because a sub-surface's position and
+   ;; stacking requests are double-buffered on the parent rather than on the
+   ;; child.
+   (subsurfaces-below :initform nil :accessor surface-subsurfaces-below)
+   (subsurfaces-above :initform nil :accessor surface-subsurfaces-above)
+   (pending-subsurfaces-below :initform nil
+                              :accessor surface-pending-subsurfaces-below)
+   (pending-subsurfaces-above :initform nil
+                              :accessor surface-pending-subsurfaces-above)
+   (subsurfaces-pending-p :initform nil :accessor surface-subsurfaces-pending-p))
   (:documentation
    "wl_surface: the pending/current double buffer of everything a client draws.
 

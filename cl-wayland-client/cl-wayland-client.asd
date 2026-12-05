@@ -15,6 +15,7 @@
                (:file "src/display")
                (:file "src/registry")
                (:file "src/surface")
+               (:file "src/subcompositor")
                (:file "src/shm")
                (:file "src/dmabuf")
                (:file "src/seat")

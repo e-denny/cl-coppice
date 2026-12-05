@@ -59,6 +59,7 @@
     wayland.test.cursor-shape
     wayland.test.output-protocols
     wayland.test.viewporter
+    wayland.test.subsurface
     wayland.test.screencopy
     wayland.test.activation-toplevels
     wayland.test.session-lock

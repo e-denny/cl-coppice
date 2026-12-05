@@ -75,6 +75,7 @@
                              (:file "cursor-shape")
                              (:file "output-protocols")
                              (:file "viewporter")
+                             (:file "subsurface")
                              (:file "screencopy")
                              (:file "activation-toplevels")
                              (:file "session-lock")
