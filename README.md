@@ -163,7 +163,10 @@ What exists:
   (D159); the keyboard moves and resizes a floating window too, with a nudge that lands on
   the region's edge when it comes within eight pixels of it (D160); and the overview is
   drawn -- a grid of every group of every region, each arrangement scaled into its tile
-  with a picture of each window, chosen by keys, click, drag or a close box (D161).  A session is
+  with a picture of each window, chosen by keys, click, drag or a close box (D161).  The
+  design adds compositor-drawn frames -- a border with active and inactive colours and a
+  corner radius, and one bar that is the shown client's title or the frame's tabs -- with
+  per-rule overrides and title text shaped by Pango (D163, D164).  A session is
   headless, nested inside another compositor, or on a VT: `coppice:main` nests by default
   when WAYLAND_DISPLAY names a live compositor, and `--headless`/`--nested`/`--drm` choose
   explicitly. A new window joins the focused region's selected group and is tiled

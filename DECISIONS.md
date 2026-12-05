@@ -10072,3 +10072,156 @@ instead.  No per-output bindings and no per-output set of rules, no `:size`, `:s
 (a tree is structure, not a presentation setting), and nothing here has met a real second
 output -- the tests add a second COPPICE-OUTPUT to the model, which is what a dock would add,
 but no card was programmed.
+
+---
+
+## D163 -- A frame is drawn: a border with a colour and a radius, and one bar that is a title or a tab strip
+
+**Date:** 2026-12-04
+**Status:** accepted (design); implementation is the phase 6 decoration item.
+**Slice:** borders, corner radius, title bars and tab strips, all configured by the user
+
+D144 made a frame the unit of arrangement: a stack of clients with one shown, so one
+client is a window, two or more are tabs, and zero is an empty slot.  The frame is also the
+right unit of *drawing*.  A border belongs around a frame; a title belongs to the client a
+frame is showing; a tab strip is the frame's stack made visible.  Drawing them per client
+would draw three borders around a tab group and lose the tab strip entirely.
+
+**Geometry is outer and inner.**  A layout still divides the region's rectangle into frame
+rectangles; decoration does not change the layout.  `FRAME-CONTENT-RECT` insets a frame's
+outer rectangle by the border width and the bar height, and that inner rectangle is what
+the shown client is configured to (`PLACE-WINDOW`).  Floating, the overview, drag clamping
+and hit testing all use the same helper, so a floating window's border is part of where it
+may be dragged to, and an empty frame's bar is still visible.  The bar is at the top in v1;
+the key is `:bar-position` so a bottom bar is a value, not a rewrite.
+
+**One bar, two readings.**  A frame's bar shows the title of the shown client when the frame
+holds one, and one tab per client when it holds several.  That is the same bar because it is
+the same question -- "what is in this frame?" -- and it is what makes "show the window name"
+and "show tabs" the same configuration key rather than two features.  A tab is focusable:
+a press selects the client under the pointer's tab, which is exactly `ROTATE-FRAME` choosing
+an index, so a click and a key do the same thing.
+
+**What the configuration says.**  A `(decoration ...)` section gives the defaults, and a
+`(rule ...)` may override any of the keys for the windows it matches (D157):
+
+```lisp
+(decoration :border-width 2
+            :border-active "#4a90d9"      ; CSS order: #RRGGBB or #RRGGBBAA
+            :border-inactive "#2a2a2a"
+            :radius 8
+            :background-active "#1e1e1e"
+            :background-inactive "#181818"
+            :bar :auto                    ; :auto, :always, :never
+            :bar-height 26
+            :bar-font "Inter 10"
+            :title-colour-active "#ffffff"
+            :title-colour-inactive "#a0a0a0"
+            :tab-max-width 220
+            :tab-gap 2)
+
+(rule :app-id "firefox" :bar :never :radius 0)
+```
+
+`:bar :auto` (the default) draws a bar for a client that asks for server-side decoration
+and no bar for one that draws its own, so a GTK header bar is not doubled; `:always` draws
+it anyway, and `:never` does not.  The border is independent of the bar: a client-side
+decoration still gets the frame's border unless `:border-width` is 0.  Colours are written
+in CSS order and converted to the compositor's premultiplied `0xAARRGGBB` at apply time;
+a colour is a value the schema checks, not a number a user has to derive.
+
+**Server-side decoration is a protocol, not a guess.**  `zxdg_decoration_manager_v1` is
+vendored and planned as `cf.types.decoration` (framework.md §1); this slice implements it so
+a client can ask for server-side decorations and a compositor can answer.  `:auto` reads
+that negotiation.  A client that never binds the manager is treated as "no preference" and
+gets the bar, because a window with no title at all is worse than a doubled one; `:never`
+exists for the person who disagrees.
+
+**Rounded corners are a renderer primitive, not four pictures.**  The seam gains
+`FILL-ROUNDED-RECT` and `STROKE-ROUNDED-RECT`; pixman builds an antialiased mask once per
+(width, height, radius), caches it, and composites it, and GLES2 draws the same shape in a
+shader (a signed-distance rounded rectangle) or as a tessellated fan, with the same cached
+geometry.  Radius 0 takes the existing rectangle path, so every current test keeps its exact
+pixels.  The frame's background and border are rounded; the client's pixels stay rectangular
+inside the inset content rectangle in v1, because clipping a client to a rounded mask is a
+separate effect with its own damage rules (and phase 7's subject).
+
+**Damage is small.**  A decoration is scene nodes like any other: a background, a border and
+one text image per bar row, updated in one place when the frame's geometry, focus, title or
+tab order changes.  A focus change damages the border and bar of two frames, not the screen;
+a title change damages one bar.  The scene's existing diff does the rest.  Decoration
+objects live with the frame, so hiding a group hides its decorations with its clients.
+
+**Not in this slice.**  Window buttons (close, maximize, minimize) and their hit regions; a
+vertical bar or a tab strip on the side; dragging a tab out of a frame (D155's consume and
+expel are the keyboard path); rounded clipping of a client's own pixels; and per-window
+decoration not driven by a rule or the client's negotiation.  Each is a value or an edge of
+the model above, not a redesign.
+
+---
+
+## D164 -- Text is shaped by Pango and cached as an image; the bitmap font stays as the fallback
+
+**Date:** 2026-12-04
+**Status:** accepted (design); implementation is the phase 6 text item.
+**Slice:** the font stack behind title bars, tab strips and any later drawn text
+
+The user asked whether FreeType, HarfBuzz and Pango are the right choice.  They are the
+right *family*, with one addition and one caveat.
+
+**Decision.**  Text is laid out and shaped by Pango, rasterised through PangoCairo into an
+ARGB32 cairo image surface, and composited as a cached image by whichever renderer the
+session uses.  Underneath, FreeType rasterises glyphs, HarfBuzz shapes them (Pango uses it),
+and fontconfig selects fonts.  The pieces have one job each: fontconfig answers *which
+font*, HarfBuzz answers *which glyphs and where*, FreeType answers *which pixels*, Pango
+answers *in what order, with what fallback, and how to ellipsise* -- and that last answer is
+the one that is expensive to write and easy to get wrong.
+
+**Why not FreeType and HarfBuzz alone.**  Shaping one Latin title is easy; the hard parts
+are itemisation (a title that mixes scripts), bidi, per-glyph font fallback (a CJK name in a
+Latin font), and ellipsis at a pixel width.  Pango already has all four, and a title bar is
+exactly single-line text with a maximum width.  Writing those ourselves is more code than
+the whole decoration slice and would be worse for every non-Latin user.
+
+**Why Cairo, and what it costs.**  PangoCairo is the least code between a layout and pixels:
+render into an image surface, copy the result out, and composite it with the existing image
+node.  Text is drawn when a title or a tab changes, not per frame, so the cairo surface is
+off the hot path and the cost is the dependency, not the time.  The dependency is real:
+Pango brings GLib and Cairo.  The purity rule forbids libwayland and libwlroots, not
+libraries with a job, and this one has a job the project should not reimplement.  If GLib is
+later judged too heavy, `cf.text` is the seam that hides it: Pango can give glyph runs and
+positions that FreeType rasterises directly, at the cost of writing the compositor's own
+layout for the one-line case.
+
+**The alternatives, and why they lost.**  HarfBuzz + FreeType + fontconfig with our own
+layout avoids GLib but reimplements fallback and ellipsis -- the two things a title bar
+needs.  libraqm (HarfBuzz + FriBidi + FreeType) removes GLib but not the fallback problem.
+`stb_truetype`, `libschrift` and friends are Latin-only and would fail the first CJK window
+title.  Skia is a 2D engine where a text shaper is wanted, and its size is not paid for by
+anything else in this slice.  Pango is the smallest stack that is correct for the desktop
+the project is for.
+
+**Caching.**  `CF.TEXT` owns a bounded cache keyed by (text, font description, colour,
+scale, maximum width, ellipsis mode); a hit is an image node to composite, a miss renders
+one image and inserts it.  The cache is per compositor, freed on stop, and invalidated when
+the configuration's font changes.  Rendering is at the output's integer scale in v1, so a
+retina title is sharp rather than resampled; fractional scale joins it when the output
+does.  The key includes the colour because the cheapest correct approach is to render the
+glyphs in their colour once, not to tint a mask per frame.
+
+**Configuration.**  `:bar-font "Inter 10"` (a Pango description: family, size, style,
+weight), with fontconfig doing substitution.  Plain text only: no Pango markup, no styled
+runs, no rich text, because a window title is a client's string and interpreting it as markup
+is an injection the compositor does not need.  The font is a value the schema checks for
+shape, and a font Pango cannot resolve falls back through fontconfig and is logged, not
+fatal.
+
+**The bitmap font stays.**  `CF.FONT`'s 5x7 table is small, dependency-free and already
+tested; it remains the fallback when Pango is not present, the reference font in headless
+tests that must not depend on the host's fonts, and the switcher's font until the switcher
+is moved over.  A session whose `libpango` is missing logs that titles use the fallback and
+draws them anyway, which is better than a compositor that will not start over a font.
+
+**Not in this slice.**  Rich text or markup, multi-line layout, text input, colour emoji
+beyond what Pango and the font provide, and a font chooser UI.  The first three are phase 7
+or later; the last is a configuration file.

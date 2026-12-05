@@ -31,7 +31,8 @@ decomposition is the part worth copying.
 | `cf.dmabuf` | `wlr_linux_dmabuf_v1` | 5d | the server half of `zwp_linux_dmabuf_v1` (D77, D134): the global advertised only when the renderer can import, the params state machine with the XML's eight error codes, the driver's format/modifier list -- as feedback objects at version 5 (table, device, tranches) and as the deprecated events at 3, where the session has no device to name -- and the `wl_buffer` resources whose pixels are imported once per renderer |
 | `cf.render.allocator`, `cf.render.swapchain` | same names | 5 | GPU buffer lifecycle; `cf.render.dmabuf` is not a separate module because the import lives on the buffer and in the renderer (D72) |
 | `cf.scene` | `wlr_scene` | 2, 5, 7 | retained node tree, output layers, hit testing, damage |
-| `cf.font` | (none) | 3i | a 5x7 bitmap font and its rasteriser: wlroots draws no text, so every compositor brings its own (D51) |
+| `cf.font` | (none) | 3i | a 5x7 bitmap font and its rasteriser: wlroots draws no text, so every compositor brings its own (D51); the fallback font and the switcher's |
+| `cf.text` | (none) | 6 | shaped single-line text behind a cached image: Pango lays out and shapes, PangoCairo rasterises, fontconfig/FreeType/HarfBuzz do the rest; the scene composites the image (D164) |
 | `cf.switcher` | (none) | 3i | the visible Alt+Tab overlay over the focus stack, a picture and a title per row (D51, D52) |
 | `cf.output` | `wlr_output` | 2 | mode/scale/transform state, commit, frame scheduling |
 | `cf.util.output-layout` | `wlr_output_layout` | 2 | arrangement in layout coordinates |
@@ -523,13 +524,20 @@ space, a visibility flag and a parent.
   (phase 6); an overlay has no owner and no protocol. Opening or closing one changes the draw
   list's *order*, which the damage diff rightly reads as a full repaint; moving one selection
   bar damages two rectangles.
-- **Text is a node kind, and the font is a table** (D51): `cf.font` holds printable ASCII as 95
-  glyphs of seven rows of five, validated at load; `text-node` measures itself in layout pixels
-  (five cells per glyph plus one of gap) and is rasterised at the output's scale, so a glyph at
-  scale 2 is 10x14 device pixels *drawn* rather than a small picture upscaled. The raster is
-  cached on the text, the colour and the scale, so a frame that redraws the same title allocates
-  nothing for it. No shaping, no kerning, no BiDi, one size, and a character outside ASCII draws
-  as `?`; a real font arrives when something needs one.
+- **Text has two paths, and the bitmap is the one that is always there** (D51, D164):
+  `cf.font` holds printable ASCII as 95 glyphs of seven rows of five, validated at load;
+  `text-node` measures itself in layout pixels (five cells per glyph plus one of gap) and is
+  rasterised at the output's scale, so a glyph at scale 2 is 10x14 device pixels *drawn*
+  rather than a small picture upscaled. The raster is cached on the text, the colour and the
+  scale, so a frame that redraws the same title allocates nothing for it. No shaping, no
+  kerning, no BiDi, one size, and a character outside ASCII draws as `?`. `cf.text` is the
+  other path: a Pango layout shaped once and rendered through cairo into a cached ARGB image,
+  which the scene composites like any image node. Titles and tab strips use `cf.text`; the
+  5x7 font remains the fallback when Pango is missing and the headless tests' reference.
+- **Rounded rectangles are a renderer primitive** (D163): `FILL-ROUNDED-RECT` and
+  `STROKE-ROUNDED-RECT` build or draw an antialiased mask -- cached per size and radius in
+  pixman, a signed-distance shader in GLES2 -- and radius 0 takes the existing rectangle path,
+  so every current pixel test stays byte-identical.
 - **A row's picture is a snapshot, taken once** (D52). `scene:snapshot-surface` reads a
   surface's current buffer into premultiplied ARGB8888 at *the resolution it will be drawn at*
   (the layout box times the output scale), and `make-snapshot-node` draws those octets as a box.

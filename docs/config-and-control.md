@@ -718,8 +718,61 @@ that are not boundaries: `CONSUME-FRAME` moves the focused frame into the column
 and `EXPEL-FRAME` gives it a column of its own after the one it is in, both binding-shaped
 with an optional `:group` and both no-ops where there is nothing to merge or split (D155).
 
-**What is not there yet.**  No mouse drag on a frame boundary, no transitions between
-layouts, and no animations when a scrolling column is consumed or expelled.
+**What is not there yet.**  No transitions between layouts, and no animations when a
+scrolling column is consumed or expelled.
+
+### 5.8 Decorations: borders, titles and tabs (D163, D164)
+
+**Status:** design accepted; implementation is the phase 6 decoration and text items.  The
+keys below are the target schema, checked like every other section.
+
+A frame is the unit of decoration, because it is the unit of arrangement: one client is a
+window, several are tabs, and empty is a slot.  Its outer rectangle comes from the layout;
+`FRAME-CONTENT-RECT` insets it by the border and the bar, and that inner rectangle is what
+the shown client is configured to.  Floating frames, drag clamping and the overview use the
+same helper, so the border is part of where a window is.
+
+```lisp
+(decoration :border-width 2
+            :border-active "#4a90d9"        ; CSS order: #RRGGBB or #RRGGBBAA
+            :border-inactive "#2a2a2a"
+            :radius 8
+            :background-active "#1e1e1e"
+            :background-inactive "#181818"
+            :bar :auto                      ; :auto, :always, :never
+            :bar-height 26
+            :bar-font "Inter 10"            ; a Pango description
+            :title-colour-active "#ffffff"
+            :title-colour-inactive "#a0a0a0"
+            :tab-max-width 220
+            :tab-gap 2)
+
+(rule :app-id "firefox" :bar :never :radius 0)
+```
+
+- **One bar, two readings.**  A frame with one client shows its title; a frame with several
+  shows one tab per client, the shown one highlighted.  A press on a tab selects that
+  client, the same operation as `ROTATE-FRAME` with an index.
+- **Active and inactive.**  A frame containing the focused client uses the active colours;
+  the rest use the inactive ones.  A focus change damages two borders and two bars, not the
+  screen.
+- **`:bar :auto`** draws a bar for a client that asks for server-side decoration and none
+  for one that draws its own; `:always` and `:never` override that.  The border is
+  independent: a client-side decoration still gets the frame's border unless its width is 0.
+- **Per-rule overrides.**  Every key above is also a `(rule ...)` key, and the first matching
+  rule wins (D157).  A rule with `:border-width 0` and `:radius 0` is a borderless window.
+- **Rounded corners** apply to the frame's background and border.  The client's pixels stay
+  rectangular inside the inset content in v1; clipping a client to a rounded mask is a later
+  effect with its own damage rules.
+- **Server-side decoration** is negotiated with `zxdg_decoration_manager_v1`; a client that
+  never binds it is treated as "no preference" and gets the bar in `:auto`.
+- **Text** is laid out by Pango and drawn from a cached image (`cf.text`, D164), at the
+  output's scale; the 5x7 bitmap font remains the fallback when Pango is absent.  A client
+  with no title shows its application id, and a frame with no client draws an empty bar, so
+  an empty slot is visible before it is filled.
+
+What is not in the slice: window buttons and their hit regions, side or bottom bars, dragging
+a tab out of a frame, and rich text in a title.
 
 ## 6. Testing
 

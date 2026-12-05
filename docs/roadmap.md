@@ -639,6 +639,19 @@ Protocols (PLAN §6 "phase 6" rows)
 - [ ] `ext-session-lock`
 - [ ] `wl_touch` if a touch device is available
 
+Decorations and text
+- [ ] server-side decoration negotiation (`zxdg_decoration_manager_v1`) and a `(decoration ...)`
+      section with per-rule overrides: active/inactive border and background colours, width,
+      corner radius, bar mode, height, font, title colours, tab width (D163)
+- [ ] a frame drawn: border, background and one bar that is the shown client's title or the
+      frame's tabs; content inset, tab click, focus colours, damage limited to the bar and
+      border (D163)
+- [ ] rounded rectangle primitives in pixman and GLES2, antialiased and cached per size and
+      radius, with radius 0 on the existing rectangle path (D163)
+- [ ] `cf.text`: Pango/PangoCairo shaped text as a cached image, at the output's scale, with
+      fontconfig/FreeType/HarfBuzz underneath and the 5x7 bitmap as the no-Pango fallback
+      (D164)
+
 Session
 - [ ] lock screen flow; idle timeouts; logind sleep/lid; child process supervision
 - [ ] screenshot tool; screencopy path for the portal
@@ -651,7 +664,7 @@ Session
 
 ## Phase 7 — Parity and polish (open-ended, ordered by pain)
 
-- [ ] scene effects: offscreen passes, blur (GLES), shadows, rounded corners, borders
+- [ ] scene effects: offscreen passes, blur (GLES), shadows, animated borders
 - [ ] animation framework: curves, per-node transforms, workspace transitions
 - [ ] HDR: colour management protocol, output metadata, tone mapping
 - [ ] VRR / adaptive sync, tearing control
@@ -660,7 +673,7 @@ Session
       above), `-listenfd` on-demand activation, `DISPLAY` for children, crash restart
 - [ ] input methods (`text-input`, `input-method`), tablet, gestures, pointer constraints
 - [ ] multi-GPU, output leasing, virtual outputs, DRM leasing
-- [ ] overview tab strips and title bars, animated transitions
+- [ ] animated transitions and overview animations
 - [ ] sandboxed client sockets, per-client logging, crash reporting
 
 ---

@@ -928,6 +928,12 @@ gone; the control surface is exported functions plus a small eval channel.
 - **Overview:** every client of every group of every region, with the layout's own rectangles,
   selectable, draggable between layouts, closable -- a view of the model with no second index
   (D146).
+- **Decorations and text:** frames are drawn by the compositor -- a border with active and
+  inactive colours and a corner radius, and one bar that is the shown client's title or the
+  frame's tabs -- configured by a `(decoration ...)` section and per-rule overrides;
+  `zxdg_decoration_manager_v1` decides whether a client wants the bar; rounded rectangles are
+  a cached renderer primitive; title text is shaped by Pango into a cached image, with the
+  5x7 bitmap as the fallback (D163, D164).
 - **Rules:** app-id/title matching → workspace, layout, floating, size, output; layer-shell
   rules for bars/notifications.  *Landed (D157):* app-id and title matching → region, group,
   layout and a floating window, first match wins; size, output and `:reapply` are not in the
@@ -1028,8 +1034,8 @@ a region tree in the state file (structure belongs to the configuration, D143).
 
 ### Phase 7 — Parity and polish (open-ended)
 
-Effects and animation (scene-graph render passes, blur via GLES, shadows, rounded corners,
-GLSL effect presets), HDR and colour management, VRR/adaptive sync, tearing control,
+Effects and animation (scene-graph render passes, blur via GLES, shadows, rounded client
+clipping, GLSL effect presets), HDR and colour management, VRR/adaptive sync, tearing control,
 explicit sync (`linux-drm-syncobj-v1`), tablet/touch/gestures, input methods
 (`text-input`/`input-method`), Xwayland polish (on-demand `-listenfd` activation, crash
 supervision, X settings), multi-GPU and output leasing, sandboxed client sockets, and the
@@ -1105,11 +1111,11 @@ and CF already owned, so the port calls them instead of writing them again.
 | Umbriel feature | v1 | Phase | Note |
 |---|---|---|---|
 | scrolling / dwindle / master layouts | master + scrolling | 6 | dwindle and stacking in 7 |
-| tab groups, scratchpads | no | 7 | scratchpad is cheap, tab groups are not |
+| tab groups, scratchpads | tab groups | 6 | frames hold stacks of clients (D144); scratchpads in 7 |
 | per-output workspaces, hotplug restore | yes | 6 | |
 | window rules, layer rules | yes | 6 | |
-| title bars, drop zones, overview | no | 7 | |
-| blur, shadows, rounded corners, animations | no | 7 | scene graph designed for it (D10) |
+| title bars and tab strips, drop zones, overview | title bars, overview | 6 | overview landed (D161); configurable bars and borders D163; drop zones 7 |
+| blur, shadows, rounded corners, animations | frame radius | 6 / 7 | rounded frame corners D163; blur, shadows and animations in 7 |
 | GLSL effect presets | no | 7 | requires GL renderer + shader loading |
 | HDR, VRR, tearing, direct scanout, explicit sync | no | 7 | |
 | keyboard, touchpad gestures, touch, tablets | keyboard/pointer | 6 | touch 4, gestures/tablets 7 |
