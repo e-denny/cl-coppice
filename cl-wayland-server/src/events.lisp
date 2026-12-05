@@ -374,3 +374,27 @@ reaching the wire."
 
 (defmethod zwlr-layer-surface-v1.closed ((layer-surface zwlr-layer-surface-v1))
   (send-event layer-surface +zwlr-layer-surface-v1-closed+))
+
+;;; ---------------------------------------------------------------------------
+;;; presentation-time
+;;;
+;;; One clock announcement at bind, then the three feedback outcomes.  presented
+;;; and discarded are destructor events; the state machine destroys the resource
+;;; after calling these methods.
+;;; ---------------------------------------------------------------------------
+
+(defmethod wp-presentation.clock-id ((presentation wp-presentation) clock-id)
+  (send-event presentation +wp-presentation-clock-id+ clock-id))
+
+(defmethod wp-presentation-feedback.sync-output
+    ((feedback wp-presentation-feedback) output)
+  (send-event feedback +wp-presentation-feedback-sync-output+ output))
+
+(defmethod wp-presentation-feedback.presented
+    ((feedback wp-presentation-feedback)
+     tv-sec-hi tv-sec-lo tv-nsec refresh seq-hi seq-lo flags)
+  (send-event feedback +wp-presentation-feedback-presented+
+              tv-sec-hi tv-sec-lo tv-nsec refresh seq-hi seq-lo flags))
+
+(defmethod wp-presentation-feedback.discarded ((feedback wp-presentation-feedback))
+  (send-event feedback +wp-presentation-feedback-discarded+))

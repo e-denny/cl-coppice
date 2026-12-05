@@ -795,6 +795,19 @@ Occlusion is not modelled, since the framework has one output and no occluded-su
 state.  There is no idle timeout or lock flow yet, so nothing consults the answer outside
 the tests; the timer that will is the session roadmap item.
 
+**presentation-time**: a client asks for a `wp_presentation_feedback`, the next commit is
+the submission it times, and the frame that paints that commit answers with `presented` --
+a CLOCK_MONOTONIC timestamp shared by every feedback made for the submission -- or with
+`discarded` when a newer commit, an unmapping commit or a destroyed surface means the
+pixels will never be seen.  The state machine is `cl-wayland-server/src/presentation-time.lisp`;
+the object has no destroy request, and `presented`/`discarded` are its destructor events.
+The server samples the timestamp and leaves the output question to the compositor through
+`presentation-sync-outputs`; the framework answers with the `wl_output` resource the client
+bound.  `refresh`, the retrace sequence and the `kind` flags are zero because a headless
+target has no vertical retrace to report; a DRM backend can answer `presentation-refresh`
+and later claim hardware timing.  Occlusion is not modelled, so a mapped surface that is
+drawn is answered even if another window covers it.
+
 **data-device**: sources/offers with mime types, `set_selection`/`set_primary_selection`
 serial validation, DnD with `enter`/`motion`/`drop`/`leave` and cursor surfaces, and the
 awkward part — offers must be created on the target client's connection, not the source's.
@@ -814,15 +827,16 @@ ranges, initial events and the protocol set to compile:
 ```lisp
 (cf:define-compositor coppice (cf:compositor)
   (:globals
-   (wl-compositor   :version 6)
+   (wl-compositor     :version 6)
    (wl-subcompositor)
-   (wl-shm          :formats '(:argb8888 :xrgb8888 :abgr8888 :xbgr8888))
-   (wl-seat         :version 9)
-   (wl-output       :version 4)
-   (xdg-wm-base     :version 6)
-   (wlr-layer-shell :version 4)
-   (idle-inhibit    :version 1)
-   (xdg-decoration  :version 1)
+   (wl-shm            :formats '(:argb8888 :xrgb8888 :abgr8888 :xbgr8888))
+   (wl-seat           :version 9)
+   (wl-output         :version 4)
+   (xdg-wm-base       :version 6)
+   (wlr-layer-shell   :version 4)
+   (idle-inhibit      :version 1)
+   (presentation-time :version 3)
+   (xdg-decoration    :version 1)
    …))
 ```
 

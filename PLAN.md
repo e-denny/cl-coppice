@@ -972,6 +972,10 @@ gone; the control surface is exported functions plus a small eval channel.
   surface-lifetime handling -- with `cf:idle-inhibited-p` as the compositor's answer.  The
   idle timeout, blanking and lock flow that will consult it are the session item below,
   because the protocol has no effect until a policy reads it.
+  *Landed (D168):* `presentation-time` at version 3 -- feedback armed by the next commit,
+  a shared CLOCK_MONOTONIC timestamp, discard on supersession or unmap, and `sync_output`
+  naming the output the surface was shown on.  Refresh, retrace sequence and hardware
+  flags are zero until a backend can report them.
 - **Data device:** clipboard, primary selection, drag and drop with serial validation.
   *Landed early (D64):* `wl_data_device_manager` v3 -- the selection, offers and DnD -- because
   GDK refuses to bind a seat without it, which cost every GTK client its keyboard.

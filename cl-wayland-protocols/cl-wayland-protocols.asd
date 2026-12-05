@@ -22,7 +22,9 @@ system is written by hand."
         ((:module "xdg-shell"
           :components ((:wayland-protocol "xdg-shell")))
          (:module "linux-dmabuf"
-          :components ((:wayland-protocol "linux-dmabuf-v1")))))
+          :components ((:wayland-protocol "linux-dmabuf-v1")))
+         (:module "presentation-time"
+          :components ((:wayland-protocol "presentation-time")))))
        (:module "staging"
         :components
         ((:module "ext-data-control"

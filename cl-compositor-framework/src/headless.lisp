@@ -378,6 +378,10 @@ global stays at version 3 rather than naming a device that does not exist."
     ;; because there is no idle timer; IDLE-INHIBITED-P is the state one will
     ;; read.  The protocol lives in the server's IDLE-INHIBIT.LISP.
     (srv:add-idle-inhibit-manager-global display)
+    ;; Presentation timing: a client asks when a commit's pixels became visible and
+    ;; this compositor answers from the frame that drew them, naming the output the
+    ;; client bound.  The protocol state machine is the server's.
+    (srv:add-presentation-global display)
     ;; The seat is advertised at version 4: capabilities and name, keymap and
     ;; repeat_info, pointer and keyboard events.  The keymap is generated from the
     ;; framework's own table, so nothing here links libxkbcommon.

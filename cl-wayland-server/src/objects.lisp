@@ -257,7 +257,16 @@ print."))
    ;; inhibitor is not a role: it does not change what the surface is, only what
    ;; the compositor may do to the output while the surface is visible.  More
    ;; than one client object may inhibit the same surface, so this is a list.
-   (idle-inhibitors :initform nil :accessor surface-idle-inhibitors))
+   (idle-inhibitors :initform nil :accessor surface-idle-inhibitors)
+   ;; wp_presentation_feedback objects armed for the next commit, and those a
+   ;; commit has submitted and that are still waiting for their pixels to be
+   ;; presented.  A newer commit discards the submitted set; presentation
+   ;; delivers it.  Both are lists because a client may ask several times for the
+   ;; same submission.
+   (pending-presentation-feedbacks
+    :initform nil :accessor surface-pending-presentation-feedbacks)
+   (submitted-presentation-feedbacks
+    :initform nil :accessor surface-submitted-presentation-feedbacks))
   (:documentation
    "wl_surface: the pending/current double buffer of everything a client draws.
 
@@ -983,6 +992,41 @@ The protocol has no events and no double-buffered state.  Creating the object is
 the request taking effect; destroying it is the request ending.  Whether the
 compositor honours it also depends on the surface being visible, which is the
 query SURFACE-IDLE-INHIBITED-P answers."))
+
+;;; ---------------------------------------------------------------------------
+;;; Presentation feedback
+;;;
+;;; wp_presentation hands out wp_presentation_feedback objects.  A feedback
+;;; request is armed for the next wl_surface.commit, that commit submits it, and
+;;; the frame that presents the commit's pixels answers with sync_output events
+;;; and one presented event.  A newer commit, an unmapping commit or a destroyed
+;;; surface answers discarded instead.  The state lives on the surface, next to
+;;; the other objects that refer to it without being roles.
+;;; ---------------------------------------------------------------------------
+
+(defclass wp-presentation (resource)
+  ((clock-id :initform 1 :accessor wp-presentation-clock-id))
+  (:documentation
+   "wp_presentation: the global a client binds for presentation timing.
+
+CLOCK-ID is the clock domain the presented timestamps are expressed in; the
+default is CLOCK_MONOTONIC, the clock the server's event loop already uses.  The
+manager holds no feedback objects of its own: a feedback belongs to a surface, and
+the protocol says destroying the manager does not affect objects it made."))
+
+(defclass wp-presentation-feedback (resource)
+  ((surface :initarg :surface :initform nil
+            :accessor wp-presentation-feedback-surface)
+   ;; :ARMED until the next commit submits it, then :SUBMITTED until presentation
+   ;; or discard, then :DONE.  The state decides which of the surface's two lists
+   ;; holds the object when its id is destroyed.
+   (state :initform :armed :accessor wp-presentation-feedback-state))
+  (:documentation
+   "wp_presentation_feedback: one commit's promise of a presentation timestamp.
+
+The object delivers exactly one event, presented or discarded, and that event is
+its destructor.  It is armed by the feedback request and bound to a commit by
+SURFACE-COMMIT-NOTED; the compositor's presentation of that commit answers it."))
 
 ;;; A role object that is not an xdg_surface has no xdg role.  The framework asks
 ;;; every surface's role object whether it is a window, and a layer surface is a

@@ -68,6 +68,7 @@
                              (:file "data-device")
                              (:file "layer-shell")
                              (:file "idle-inhibit")
+                             (:file "presentation-time")
                              (:file "tinywl")
                              (:file "coppice")
                              (:file "windows")

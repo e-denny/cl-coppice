@@ -646,7 +646,11 @@ Protocols (PLAN §6 "phase 6" rows)
 - [x] `idle-inhibit` (D167): the manager and inhibitor state, surface-lifetime handling,
       and `cf:idle-inhibited-p`; the idle timer that will consult it is the session item
       below, because there is no timeout or lock flow yet
-- [ ] `presentation-time`, `wlr-screencopy`, `wlr-output-management` (basic)
+- [x] `presentation-time` (D168): the clock announcement, feedback armed by the next
+      commit, a shared CLOCK_MONOTONIC timestamp, discard on supersession/unmap/destroy,
+      and `sync_output` naming the compositor's output; refresh, retrace sequence and
+      hardware flags are zero until a backend can prove otherwise
+- [ ] `wlr-screencopy`, `wlr-output-management` (basic)
 - [ ] `xdg-activation`, `wlr-foreign-toplevel`
 - [ ] `ext-session-lock`
 - [ ] `wl_touch` if a touch device is available

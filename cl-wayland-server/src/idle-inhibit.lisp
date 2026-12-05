@@ -117,13 +117,13 @@ harmless.  Returns NIL."
   "Stop INHIBITOR from holding its surface awake."
   (destroy-resource inhibitor))
 
-(defmethod surface-destroyed ((surface surface))
+(defun forget-surface-idle-inhibitors (surface)
   "The surface died: its inhibitors stop inhibiting, but their ids stay alive.
 
 The protocol honours an inhibitor only while its surface is visible, and a
 destroyed surface is not.  Destroying the inhibitor resources here would be wrong:
 the client still owns those ids and may destroy them later, which must remain a
-legal request."
+legal request.  Called from the surface teardown hook.  Returns NIL."
   (dolist (inhibitor (surface-idle-inhibitors surface))
     (setf (zwp-idle-inhibitor-v1-surface inhibitor) nil
           (zwp-idle-inhibitor-v1-live-p inhibitor) nil))

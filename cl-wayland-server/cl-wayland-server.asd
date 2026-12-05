@@ -27,6 +27,8 @@ Not a libwayland-server binding: the wire format and the object model are ours."
                (:file "src/xdg-decoration")
                (:file "src/layer-shell")
                (:file "src/idle-inhibit")
+               (:file "src/presentation-time")
+               (:file "src/surface-teardown")
                (:file "src/seat")
                (:file "src/primary-selection")
                (:file "src/events")

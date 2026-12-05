@@ -181,10 +181,13 @@ What exists:
   keyboard (D166).  `idle-inhibit` records a client's request that the output not blank or
   lock while one of its surfaces is visible, and `cf:idle-inhibited-p` answers it for a
   compositor; the idle timer that will consume the answer belongs to the session work
-  (D167).  A session is headless, nested inside another compositor, or on a VT:
-  `coppice:main` nests by default when WAYLAND_DISPLAY names a live compositor, and
-  `--headless`/`--nested`/`--drm` choose explicitly. A new window joins the focused
-  region's selected group and is tiled
+  (D167).  Presentation-time feedback is armed by the next commit and answered by the
+  frame that paints it with a shared CLOCK_MONOTONIC timestamp -- or discarded when a
+  newer commit, an unmap or a destroyed surface supersedes it -- and names the output the
+  surface was shown on (D168).  A session is headless, nested inside another compositor,
+  or on a VT: `coppice:main` nests by default when WAYLAND_DISPLAY names a live
+  compositor, and `--headless`/`--nested`/`--drm` choose explicitly. A new window joins the
+  focused region's selected group and is tiled
   unless a `(rule ...)` sends it elsewhere -- a rule matches the client's application id or
   title and names a region, a group, a layout or a floating frame, and the first match wins
   (D157) -- Alt+j and Alt+k walk the windows, Alt along with 1-9 switches group, a closed

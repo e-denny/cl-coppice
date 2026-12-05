@@ -427,6 +427,19 @@ transitions and error replies the protocol requires.")
                 #:zwp-idle-inhibit-manager-v1.destroy
                 #:zwp-idle-inhibit-manager-v1.create-inhibitor
                 #:zwp-idle-inhibitor-v1.destroy)
+  ;; Presentation timing.  Its objects are in OBJECTS.LISP and the state machine
+  ;; in PRESENTATION-TIME.LISP; output identity and refresh are compositor answers.
+  (:import-from #:presentation-time
+                #:wp-presentation.destroy
+                #:wp-presentation.feedback
+                #:wp-presentation.clock-id
+                #:wp-presentation-feedback.sync-output
+                #:wp-presentation-feedback.presented
+                #:wp-presentation-feedback.discarded
+                #:+wp-presentation-clock-id+
+                #:+wp-presentation-feedback-sync-output+
+                #:+wp-presentation-feedback-presented+
+                #:+wp-presentation-feedback-discarded+)
   ;; xdg-shell has its own protocol XML, so its requests live in a generated
   ;; package of their own.  This server implements version 1 of it; see
   ;; XDG-SHELL.LISP for the state machine and the objects.
@@ -645,6 +658,10 @@ transitions and error replies the protocol requires.")
    #:surface-destroyed
    #:surface-idle-inhibitors
    #:surface-idle-inhibited-p
+   #:surface-pending-presentation-feedbacks
+   #:surface-submitted-presentation-feedbacks
+   #:surface-commit-noted
+   #:surface-presented-noted
    #:surface-committed
    #:surface-damage-since-frame
    #:surface-presented
@@ -748,6 +765,18 @@ transitions and error replies the protocol requires.")
    #:zwp-idle-inhibitor-v1-surface
    #:zwp-idle-inhibitor-v1-live-p
    #:add-idle-inhibit-manager-global
+   ;; Presentation timing: the global, the feedback objects, and the compositor
+   ;; questions about which output showed a surface and how fast it refreshes.
+   #:wp-presentation
+   #:wp-presentation-feedback
+   #:wp-presentation-clock-id
+   #:wp-presentation-feedback-surface
+   #:wp-presentation-feedback-state
+   #:add-presentation-global
+   #:presentation-sync-outputs
+   #:presentation-refresh
+   #:+presentation-version+
+   #:+presentation-clock-id+
    ;; Popups and positioners: where a popup goes, and when it is dismissed.
    #:xdg-positioner
    #:xdg-popup

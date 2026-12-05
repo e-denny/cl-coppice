@@ -31,6 +31,18 @@
 ;;; The hooks a compositor specialises
 ;;; ---------------------------------------------------------------------------
 
+(defgeneric surface-commit-noted (surface)
+  (:documentation
+   "SURFACE's commit has become current: settle protocol state that names it.
+
+Called after the commit has been applied and before SURFACE-COMMITTED, so a
+compositor that presents synchronously from its own hook still sees the settled
+state.  This is where a request that associates an object with the next commit --
+presentation feedback -- is bound to this one.  The default returns NIL.")
+  (:method (surface)
+    (declare (ignore surface))
+    nil))
+
 (defgeneric surface-committed (surface damage)
   (:documentation
    "Called when SURFACE's pending state has become current.
@@ -77,18 +89,33 @@ SURFACE-DAMAGE-SINCE-FRAME can read it back.")
     (declare (ignore damage surface))
     nil))
 
+(defgeneric surface-presented-noted (surface)
+  (:documentation
+   "SURFACE's current contents have just been presented: answer protocol feedback.
+
+This is the protocol half of presentation, called by SURFACE-PRESENTED after the
+frame callbacks fire.  A compositor that specialises SURFACE-PRESENTED must call
+this at its own presented moment, or a client asking for presentation feedback
+waits forever.  The default returns NIL.")
+  (:method (surface)
+    (declare (ignore surface))
+    nil))
+
 (defgeneric surface-presented (surface)
   (:documentation
    "Called when the frame containing SURFACE's current contents has been presented.
 
 The surface's committed frame callbacks may fire from now on.  The default fires
 them immediately with the current time, which is right for a compositor that
-renders synchronously: the pixels the client waits for are already on screen.  A
+renders synchronously: the pixels the client waits for are already on screen.  It
+then calls SURFACE-PRESENTED-NOTED, which answers presentation feedback.  A
 compositor that renders asynchronously specialises this to fire them from its
-frame path, after the frame is actually presented.  The default returns the number
+frame path, after the frame is actually presented; calling the next method there
+keeps both the callbacks and the feedback answer.  The default returns the number
 of callbacks that fired.")
   (:method ((surface surface))
-    (fire-frame-callbacks surface (frame-timestamp))))
+    (prog1 (fire-frame-callbacks surface (frame-timestamp))
+      (surface-presented-noted surface))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Shell role hooks
@@ -456,6 +483,7 @@ surface-local coordinates.  Returns SURFACE."
     ;; before the render that might satisfy it.
     (when shell
       (surface-shell-committed shell surface damage))
+    (surface-commit-noted surface)
     (surface-committed surface damage)
     surface))
 
