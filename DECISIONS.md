@@ -10369,4 +10369,7 @@ interactivity and the exclusive-focus rule.  Twenty-two tests cover the wire (co
 buffer-before-ack, zero size, every request applied at commit, the four error codes, destroy,
 close, and a layer surface as a popup parent), the arithmetic (a full-width bar, a zero-zone
 notification, margins, centring, a corner zone reserving nothing, layer order) and a real
-client against the headless compositor, whose pixels reach the screen.
+client against the headless compositor, whose pixels reach the screen.  Live, a real
+GTK4 client (`gtk4-layer-demo`, namespace `demo`) created a layer surface, was configured
+200x200, acked, mapped and was configured again; waybar and swaybg were refused because they
+bind `wl_compositor` version 4 and this compositor advertises 3, which is now a roadmap item.

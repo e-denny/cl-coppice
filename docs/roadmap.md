@@ -639,6 +639,8 @@ Protocols (PLAN §6 "phase 6" rows)
 - [x] `wlr-layer-shell` (D166): the manager and layer surface state machine, the
       configure/ack handshake, popup parenting, and a placement policy that honours anchors,
       margins, exclusive zones, the four layers and keyboard interactivity
+- [ ] `wl_compositor` v4 (`damage_buffer`): waybar and swaybg bind version 4 and refuse
+      version 3, so a real bar needs this before layer rules can be exercised with one
 - [ ] `xdg-output`, `fractional-scale`, `viewporter`
 - [ ] `cursor-shape-v1`, `idle-inhibit`, `keyboard-shortcuts-inhibit`
 - [ ] `presentation-time`, `wlr-screencopy`, `wlr-output-management` (basic)
