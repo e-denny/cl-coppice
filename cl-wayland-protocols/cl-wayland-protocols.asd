@@ -34,7 +34,9 @@ system is written by hand."
          (:module "cursor-shape"
           :components ((:wayland-protocol "cursor-shape-v1")))
          (:module "fractional-scale"
-          :components ((:wayland-protocol "fractional-scale-v1")))))
+          :components ((:wayland-protocol "fractional-scale-v1")))
+         (:module "xdg-activation"
+          :components ((:wayland-protocol "xdg-activation-v1")))))
        (:module "unstable"
         :components
         ((:module "xdg-decoration"
@@ -50,5 +52,6 @@ system is written by hand."
       ((:module "unstable"
         :components
         ((:wayland-protocol "wlr-layer-shell-unstable-v1")
-         (:wayland-protocol "wlr-screencopy-unstable-v1"))))))))
+         (:wayland-protocol "wlr-screencopy-unstable-v1")
+         (:wayland-protocol "wlr-foreign-toplevel-management-unstable-v1"))))))))
 )

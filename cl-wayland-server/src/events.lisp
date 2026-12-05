@@ -457,3 +457,63 @@ reaching the wire."
 
 (defmethod zwlr-screencopy-frame-v1.failed ((frame zwlr-screencopy-frame-v1))
   (send-event frame +zwlr-screencopy-frame-v1-failed+))
+
+
+;;; ---------------------------------------------------------------------------
+;;; xdg-activation
+;;;
+;;; One event: the token string, which is the empty string when the request was
+;;; not acceptable.  It is not a destructor; the client destroys the object.
+;;; ---------------------------------------------------------------------------
+
+(defmethod xdg-activation-token-v1.done ((token xdg-activation-token-v1) token-string)
+  (send-event token +xdg-activation-token-v1-done+ token-string))
+
+
+;;; ---------------------------------------------------------------------------
+;;; wlr-foreign-toplevel-management
+;;;
+;;; The manager sends one toplevel event per window and finished when it stops;
+;;; a handle sends its properties, one state array, one done per change, and
+;;; closed when the window goes away.
+;;; ---------------------------------------------------------------------------
+
+(defmethod zwlr-foreign-toplevel-manager-v1.toplevel
+    ((manager zwlr-foreign-toplevel-manager-v1) handle)
+  (send-event manager +zwlr-foreign-toplevel-manager-v1-toplevel+ handle))
+
+(defmethod zwlr-foreign-toplevel-manager-v1.finished
+    ((manager zwlr-foreign-toplevel-manager-v1))
+  (send-event manager +zwlr-foreign-toplevel-manager-v1-finished+))
+
+(defmethod zwlr-foreign-toplevel-handle-v1.title
+    ((handle zwlr-foreign-toplevel-handle-v1) title)
+  (send-event handle +zwlr-foreign-toplevel-handle-v1-title+ title))
+
+(defmethod zwlr-foreign-toplevel-handle-v1.app-id
+    ((handle zwlr-foreign-toplevel-handle-v1) app-id)
+  (send-event handle +zwlr-foreign-toplevel-handle-v1-app-id+ app-id))
+
+(defmethod zwlr-foreign-toplevel-handle-v1.output-enter
+    ((handle zwlr-foreign-toplevel-handle-v1) output)
+  (send-event handle +zwlr-foreign-toplevel-handle-v1-output-enter+ output))
+
+(defmethod zwlr-foreign-toplevel-handle-v1.output-leave
+    ((handle zwlr-foreign-toplevel-handle-v1) output)
+  (send-event handle +zwlr-foreign-toplevel-handle-v1-output-leave+ output))
+
+(defmethod zwlr-foreign-toplevel-handle-v1.state
+    ((handle zwlr-foreign-toplevel-handle-v1) state)
+  (send-event handle +zwlr-foreign-toplevel-handle-v1-state+ state))
+
+(defmethod zwlr-foreign-toplevel-handle-v1.done
+    ((handle zwlr-foreign-toplevel-handle-v1))
+  (send-event handle +zwlr-foreign-toplevel-handle-v1-done+))
+
+(defmethod zwlr-foreign-toplevel-handle-v1.closed
+    ((handle zwlr-foreign-toplevel-handle-v1))
+  (send-event handle +zwlr-foreign-toplevel-handle-v1-closed+))
+
+(defmethod zwlr-foreign-toplevel-handle-v1.parent
+    ((handle zwlr-foreign-toplevel-handle-v1) parent)
+  (send-event handle +zwlr-foreign-toplevel-handle-v1-parent+ parent))

@@ -746,14 +746,19 @@ already acknowledged (pending: ~S)"
                     +xdg-toplevel-error-invalid-parent+
                     "a toplevel cannot be its own parent"))
   (setf (xdg-toplevel-parent toplevel) parent)
+  ;; A taskbar groups by application id, but a window with a parent is a dialog
+  ;; and some bars show it as one; the handles are told whenever one exists.
+  (notify-foreign-toplevel-parent toplevel)
   nil)
 
 (defmethod xdg-toplevel.set-title ((toplevel xdg-toplevel) title)
   (setf (xdg-toplevel-title toplevel) title)
+  (notify-foreign-toplevel-title toplevel)
   nil)
 
 (defmethod xdg-toplevel.set-app-id ((toplevel xdg-toplevel) app-id)
   (setf (xdg-toplevel-app-id toplevel) app-id)
+  (notify-foreign-toplevel-app-id toplevel)
   nil)
 
 ;;; ---------------------------------------------------------------------------

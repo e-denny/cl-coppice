@@ -989,6 +989,11 @@ gone; the control surface is exported functions plus a small eval channel.
   errors.  The compositor answers with its presented frame and an output's geometry, and a
   second advertised output answers `failed`; `scripts/screenshot.sh` is the client that
   consumes it.
+  *Landed (D172):* `xdg-activation` v1 and `wlr-foreign-toplevel-management` v3 -- a
+  display-wide, single-use, expiring token, the taskbar's manager and handles with title,
+  app-id, output, state and parent events, and activate / close / fullscreen requests
+  (maximize and minimize are hooks with no layout behind them); `scripts/toplevels.sh`
+  is the consumer, and a click now focuses and raises.
 - **Data device:** clipboard, primary selection, drag and drop with serial validation.
   *Landed early (D64):* `wl_data_device_manager` v3 -- the selection, offers and DnD -- because
   GDK refuses to bind a seat without it, which cost every GTK client its keyboard.

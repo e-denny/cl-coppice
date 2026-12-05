@@ -194,7 +194,12 @@ What exists:
   announced and withdrawn (D170).  `wlr-screencopy` lets a client copy an output's frame
   into its own `wl_shm` buffer, one copy per frame object, with `copy_with_damage` and the
   protocol's errors; `scripts/screenshot.sh` is the tool that consumes it and writes a PNG,
-  and the same protocol path is what a recorder or a portal would use (D171).  A session is
+  and the same protocol path is what a recorder or a portal would use (D171).
+  `xdg-activation` hands an activation token between clients -- single-use, expiring, and
+  only for a serial the server issued -- so a launched program can raise itself, and
+  `wlr-foreign-toplevel` lets a taskbar list the windows and ask for one to be activated,
+  closed or made fullscreen; `scripts/toplevels.sh` is that bar's smallest form.  A click
+  now focuses *and* raises the window it lands on (D172).  A session is
   headless, nested inside another compositor,
   or on a VT:
   `coppice:main` nests by default when WAYLAND_DISPLAY names a live compositor, and

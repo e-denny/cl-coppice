@@ -626,7 +626,9 @@ Window management
 - [ ] window rules that name an output or a size, and `:reapply` for windows already on screen
 - [ ] layer rules (a namespace's layer, bar/notification placement): the protocol and a
       basic policy have landed (D166); a rule that reads a namespace needs a config consumer
-- [ ] focus policy: follow-mouse vs click-to-focus, raise-on-focus, urgent hints
+- [x] focus policy, the click half: a press focuses the window under the pointer and
+      raises it with its popups, and only for windows -- a layer surface is not lifted by
+      a click (D172).  Follow-mouse, click-to-focus as a *choice* and urgent hints remain
 - [ ] fullscreen/maximize, close, kill, scratchpad (cheap; add if time allows)
 
 Protocols (PLAN §6 "phase 6" rows)
@@ -665,7 +667,13 @@ Protocols (PLAN §6 "phase 6" rows)
       size and scale, and its pixels).  A second advertised output answers `failed`, because
       only one scene is rendered
 - [ ] `wlr-output-management` (basic)
-- [ ] `xdg-activation`, `wlr-foreign-toplevel`
+- [x] `xdg-activation` v1 and `wlr-foreign-toplevel-management` v3 (D172): a
+      display-wide, single-use, expiring token redeemed for a surface's activation; the
+      manager and handles a taskbar binds, with title, application id, outputs, state and
+      parent events and activate / close / fullscreen / maximize / minimize requests.
+      Activate and close are real; the maximize and minimize hooks are no-ops because no
+      layout stands behind them, and `set_rectangle` is stored and unused.
+      `scripts/toplevels.sh` is the list/activate/close consumer
 - [ ] `ext-session-lock`
 - [ ] `wl_touch` if a touch device is available
 

@@ -57,6 +57,7 @@
     wayland.test.output-protocols
     wayland.test.viewporter
     wayland.test.screencopy
+    wayland.test.activation-toplevels
     wayland.test.tinywl
     wayland.test.coppice
     wayland.test.windows

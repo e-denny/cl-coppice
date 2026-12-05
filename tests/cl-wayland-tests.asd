@@ -73,6 +73,7 @@
                              (:file "output-protocols")
                              (:file "viewporter")
                              (:file "screencopy")
+                             (:file "activation-toplevels")
                              (:file "tinywl")
                              (:file "coppice")
                              (:file "windows")

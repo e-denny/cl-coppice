@@ -32,6 +32,8 @@ Not a libwayland-server binding: the wire format and the object model are ours."
                (:file "src/viewporter")
                (:file "src/fractional-scale")
                (:file "src/wlr-screencopy")
+               (:file "src/xdg-activation")
+               (:file "src/foreign-toplevel")
                (:file "src/surface-teardown")
                (:file "src/cursor-shape")
                (:file "src/seat")

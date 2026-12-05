@@ -508,6 +508,60 @@ transitions and error replies the protocol requires.")
                 #:+zwlr-screencopy-frame-v1-damage+
                 #:+zwlr-screencopy-frame-v1-error-already-used+
                 #:+zwlr-screencopy-frame-v1-error-invalid-buffer+)
+  ;; Activation: a one-shot token handed between clients.  The state machine is
+  ;; XDG-ACTIVATION.LISP; what activating a surface means is a compositor answer.
+  (:import-from #:xdg-activation-v1
+                #:xdg-activation-v1.destroy
+                #:xdg-activation-v1.get-activation-token
+                #:xdg-activation-v1.activate
+                #:xdg-activation-token-v1.set-serial
+                #:xdg-activation-token-v1.set-app-id
+                #:xdg-activation-token-v1.set-surface
+                #:xdg-activation-token-v1.commit
+                #:xdg-activation-token-v1.destroy
+                #:xdg-activation-token-v1.done
+                #:+xdg-activation-token-v1-done+
+                #:+xdg-activation-token-v1-error-already-used+)
+  ;; The taskbar's view of the windows.  The objects and property events are in
+  ;; FOREIGN-TOPLEVEL.LISP; the window list, the outputs and every request's
+  ;; effect are compositor answers.
+  (:import-from #:wlr-foreign-toplevel-management-unstable-v1
+                #:zwlr-foreign-toplevel-manager-v1.stop
+                #:zwlr-foreign-toplevel-manager-v1.toplevel
+                #:zwlr-foreign-toplevel-manager-v1.finished
+                #:zwlr-foreign-toplevel-handle-v1.title
+                #:zwlr-foreign-toplevel-handle-v1.app-id
+                #:zwlr-foreign-toplevel-handle-v1.output-enter
+                #:zwlr-foreign-toplevel-handle-v1.output-leave
+                #:zwlr-foreign-toplevel-handle-v1.state
+                #:zwlr-foreign-toplevel-handle-v1.done
+                #:zwlr-foreign-toplevel-handle-v1.closed
+                #:zwlr-foreign-toplevel-handle-v1.parent
+                #:zwlr-foreign-toplevel-handle-v1.set-maximized
+                #:zwlr-foreign-toplevel-handle-v1.unset-maximized
+                #:zwlr-foreign-toplevel-handle-v1.set-minimized
+                #:zwlr-foreign-toplevel-handle-v1.unset-minimized
+                #:zwlr-foreign-toplevel-handle-v1.activate
+                #:zwlr-foreign-toplevel-handle-v1.close
+                #:zwlr-foreign-toplevel-handle-v1.set-rectangle
+                #:zwlr-foreign-toplevel-handle-v1.destroy
+                #:zwlr-foreign-toplevel-handle-v1.set-fullscreen
+                #:zwlr-foreign-toplevel-handle-v1.unset-fullscreen
+                #:+zwlr-foreign-toplevel-manager-v1-toplevel+
+                #:+zwlr-foreign-toplevel-manager-v1-finished+
+                #:+zwlr-foreign-toplevel-handle-v1-title+
+                #:+zwlr-foreign-toplevel-handle-v1-app-id+
+                #:+zwlr-foreign-toplevel-handle-v1-output-enter+
+                #:+zwlr-foreign-toplevel-handle-v1-output-leave+
+                #:+zwlr-foreign-toplevel-handle-v1-state+
+                #:+zwlr-foreign-toplevel-handle-v1-done+
+                #:+zwlr-foreign-toplevel-handle-v1-closed+
+                #:+zwlr-foreign-toplevel-handle-v1-parent+
+                #:+zwlr-foreign-toplevel-handle-v1-state-maximized+
+                #:+zwlr-foreign-toplevel-handle-v1-state-minimized+
+                #:+zwlr-foreign-toplevel-handle-v1-state-activated+
+                #:+zwlr-foreign-toplevel-handle-v1-state-fullscreen+
+                #:+zwlr-foreign-toplevel-handle-v1-error-invalid-rectangle+)
   ;; xdg-shell has its own protocol XML, so its requests live in a generated
   ;; package of their own.  This server implements version 1 of it; see
   ;; XDG-SHELL.LISP for the state machine and the objects.
@@ -915,6 +969,40 @@ transitions and error replies the protocol requires.")
    #:+screencopy-version+
    #:+zwlr-screencopy-frame-v1-error-already-used+
    #:+zwlr-screencopy-frame-v1-error-invalid-buffer+
+   ;; Activation and the taskbar's view of the windows.
+   #:xdg-activation-v1
+   #:xdg-activation-token-v1
+   #:xdg-activation-token-v1-serial
+   #:xdg-activation-token-v1-seat
+   #:xdg-activation-token-v1-surface
+   #:xdg-activation-token-v1-app-id
+   #:xdg-activation-token-v1-committed-p
+   #:add-activation-global
+   #:activation-requested
+   #:+xdg-activation-version+
+   #:zwlr-foreign-toplevel-manager-v1
+   #:zwlr-foreign-toplevel-handle-v1
+   #:zwlr-foreign-toplevel-manager-v1-handles
+   #:zwlr-foreign-toplevel-handle-v1-manager
+   #:zwlr-foreign-toplevel-handle-v1-toplevel
+   #:zwlr-foreign-toplevel-handle-v1-state
+   #:zwlr-foreign-toplevel-handle-v1-rectangle
+   #:add-foreign-toplevel-manager-global
+   #:announce-foreign-toplevel
+   #:withdraw-foreign-toplevel
+   #:notify-foreign-toplevel-title
+   #:notify-foreign-toplevel-app-id
+   #:notify-foreign-toplevel-parent
+   #:notify-foreign-toplevel-state
+   #:foreign-toplevel-outputs
+   #:foreign-toplevel-activate-requested
+   #:foreign-toplevel-maximize-requested
+   #:foreign-toplevel-minimize-requested
+   #:xdg-toplevel-foreign-handles
+   #:display-foreign-toplevel-managers
+   #:display-foreign-toplevel-toplevels
+   #:display-activation-tokens
+   #:+foreign-toplevel-version+
    #:+presentation-version+
    #:+presentation-clock-id+
    ;; Popups and positioners: where a popup goes, and when it is dismissed.

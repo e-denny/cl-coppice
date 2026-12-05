@@ -849,6 +849,23 @@ rectangle because there is no per-manager damage log, and `overlay_cursor` canno
 honoured in the exclusion direction because the frame is the composited frame.  A second
 advertised output has no frame behind it and answers `failed`.
 
+**xdg-activation and wlr-foreign-toplevel**: one asks the compositor to bring a window
+forward, the other lets a bar see the windows and ask for things.  The activation token
+is a display-wide, single-use, expiring string: a launcher makes it from an input
+serial (or from nothing, for a launch), and the client to be activated redeems it.  The
+taskbar's manager and handles are the protocol layer's
+(`cl-wayland-server/src/foreign-toplevel.lisp`); which windows exist is this framework's,
+announced on the first mapped commit and withdrawn on unmap, and the state array is
+recomputed from the toplevel's slots.  `activate` reaches a compositor hook, `close`
+sends `xdg_toplevel.close`, and `set_fullscreen` goes through the same machinery a
+client's own request uses; maximize and minimize are hooks with no layout behind them,
+so they log and do nothing.  The framework's answers are in `headless.lisp`
+(`activation-requested`, `foreign-toplevel-activate-requested`,
+`foreign-toplevel-outputs`): show the window, raise it with its popups, give it the
+keyboard.  The same policy is what a click now does: `on-pointer-button` raises the
+window it focuses, so click-to-focus and a bar's activate agree about what "bring
+forward" means.
+
 **data-device**: sources/offers with mime types, `set_selection`/`set_primary_selection`
 serial validation, DnD with `enter`/`motion`/`drop`/`leave` and cursor surfaces, and the
 awkward part — offers must be created on the target client's connection, not the source's.
@@ -882,6 +899,8 @@ ranges, initial events and the protocol set to compile:
    (fractional-scale  :version 1)
    (viewporter        :version 1)
    (wlr-screencopy    :version 3)
+   (xdg-activation    :version 1)
+   (wlr-foreign-toplevel :version 3)
    (xdg-decoration    :version 1)
    …))
 ```

@@ -126,6 +126,18 @@ function allowed to free per-client state (docs/architecture.md §7)."))
    ;; polling reports the socket again next cycle, so stopping early loses
    ;; nothing, and a connect storm cannot starve the clients already connected.
    (accept-budget :initarg :accept-budget :initform 16 :reader display-accept-budget)
+   ;; Activation tokens this display issued and has not seen redeemed, as
+   ;; (TOKEN-STRING . EXPIRY) pairs on the monotonic clock.  A token is a
+   ;; one-shot capability: issuing it is the answer to a token commit, and
+   ;; redeeming it is what an activate request does with the string.
+   (activation-tokens :initform nil :accessor display-activation-tokens)
+   (activation-token-count :initform 0 :accessor display-activation-token-count)
+   ;; The foreign-toplevel managers bound to this display and the toplevels they
+   ;; have been told about, so a manager that binds later learns the same list.
+   (foreign-toplevel-managers :initform nil
+                              :accessor display-foreign-toplevel-managers)
+   (foreign-toplevel-toplevels :initform nil
+                               :accessor display-foreign-toplevel-toplevels)
    (closed-p :initform nil :accessor display-closed-p))
   (:documentation
    "The server: a listening socket, the clients connected to it, the globals it
@@ -466,7 +478,12 @@ of an unnoticed mistake."))
    ;; its decoration keeps its preference (xdg-decoration v2's rule, applied to v1
    ;; as well because it is the sensible reading).
    (decoration :initform nil :accessor xdg-toplevel-decoration)
-   (decoration-mode :initform nil :accessor xdg-toplevel-decoration-mode))
+   (decoration-mode :initform nil :accessor xdg-toplevel-decoration-mode)
+   ;; The zwlr_foreign_toplevel_handle_v1 objects that describe this window to a
+   ;; taskbar, one per manager that asked.  Empty until the compositor announces
+   ;; the toplevel, which is a statement about the window being shown rather than
+   ;; being created.
+   (foreign-handles :initform nil :accessor xdg-toplevel-foreign-handles))
   (:documentation
    "xdg_toplevel: a window.
 
@@ -1216,6 +1233,63 @@ its layout coordinates.  BUFFER-WIDTH and BUFFER-HEIGHT are the size the client
 must allocate, already multiplied by SCALE.  The frame answers exactly one copy
 request: STATE says whether it is still waiting, has been filled, or has
 nothing to give."))
+
+;;; ---------------------------------------------------------------------------
+;;; Activation and the taskbar's view of the windows
+;;;
+;;; An activation token is a one-shot capability made by a client and redeemed by
+;;; another; a foreign-toplevel handle is one client's view of a window, created
+;;; by the server when the compositor says the window is shown.
+;;; ---------------------------------------------------------------------------
+
+(defclass xdg-activation-v1 (resource)
+  ()
+  (:documentation
+   "xdg_activation_v1: the global a launcher binds to ask for an activation token.
+
+It holds no state of its own: the tokens live on the display, because a token is
+handed from the client that made it to a different client that redeems it."))
+
+(defclass xdg-activation-token-v1 (resource)
+  ((serial :initform 0 :accessor xdg-activation-token-v1-serial)
+   (seat :initform nil :accessor xdg-activation-token-v1-seat)
+   (surface :initform nil :accessor xdg-activation-token-v1-surface)
+   (app-id :initform nil :accessor xdg-activation-token-v1-app-id)
+   (committed-p :initform nil :accessor xdg-activation-token-v1-committed-p))
+  (:documentation
+   "xdg_activation_token_v1: one client's request for an activation token.
+
+The setters write fields the commit turns into a token string, or into the empty
+string when the serial is not one this display issued.  SEAT and SURFACE are
+there for a compositor that wants to weigh the request; the token string itself
+is all a later activate request needs."))
+
+(defclass zwlr-foreign-toplevel-manager-v1 (resource)
+  ((handles :initform nil :accessor zwlr-foreign-toplevel-manager-v1-handles))
+  (:documentation
+   "zwlr_foreign_toplevel_manager_v1: a taskbar or dock's list of windows.
+
+The manager remembers the handles it made so destroying it can unlink them; the
+handles are resources of their own and the client destroys them."))
+
+(defclass zwlr-foreign-toplevel-handle-v1 (resource)
+  ((manager :initform nil :accessor zwlr-foreign-toplevel-handle-v1-manager)
+   ;; NIL once the window is gone, which is what makes the handle inert: after
+   ;; closed only destroy is legal, and every other request is ignored.
+   (toplevel :initform nil :accessor zwlr-foreign-toplevel-handle-v1-toplevel)
+   ;; The state values last sent, so a notification that changes nothing sends
+   ;; nothing; the array itself is rebuilt per version.
+   (state :initform nil :accessor zwlr-foreign-toplevel-handle-v1-state)
+   ;; The rectangle a taskbar asked the compositor to use for this window, as
+   ;; (X Y WIDTH HEIGHT) in surface coordinates, or NIL.
+   (rectangle :initform nil :accessor zwlr-foreign-toplevel-handle-v1-rectangle))
+  (:documentation
+   "zwlr_foreign_toplevel_handle_v1: one taskbar's view of one window.
+
+TITLE and APP-ID come from the xdg_toplevel and are sent when they change; the
+state array is computed from what the compositor has configured.  A handle whose
+window is gone keeps its id until the client destroys it, and its requests become
+no-ops."))
 
 ;;; A role object that is not an xdg_surface has no xdg role.  The framework asks
 ;;; every surface's role object whether it is a window, and a layer surface is a

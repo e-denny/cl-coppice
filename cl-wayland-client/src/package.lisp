@@ -191,6 +191,37 @@ about.")
                 #:zwp-linux-buffer-params-v1.destroy
                 #:zwp-linux-buffer-params-v1.created
                 #:zwp-linux-buffer-params-v1.failed)
+  ;; xdg-activation, from wayland-protocols/staging.
+  (:import-from #:xdg-activation-v1
+                #:xdg-activation-v1.destroy
+                #:xdg-activation-v1.get-activation-token
+                #:xdg-activation-v1.activate
+                #:xdg-activation-token-v1.set-serial
+                #:xdg-activation-token-v1.set-app-id
+                #:xdg-activation-token-v1.set-surface
+                #:xdg-activation-token-v1.commit
+                #:xdg-activation-token-v1.destroy)
+  ;; wlr-foreign-toplevel-management, from wlr-protocols/unstable.
+  (:import-from #:wlr-foreign-toplevel-management-unstable-v1
+                #:zwlr-foreign-toplevel-manager-v1.stop
+                #:zwlr-foreign-toplevel-handle-v1.title
+                #:zwlr-foreign-toplevel-handle-v1.app-id
+                #:zwlr-foreign-toplevel-handle-v1.output-enter
+                #:zwlr-foreign-toplevel-handle-v1.output-leave
+                #:zwlr-foreign-toplevel-handle-v1.state
+                #:zwlr-foreign-toplevel-handle-v1.done
+                #:zwlr-foreign-toplevel-handle-v1.closed
+                #:zwlr-foreign-toplevel-handle-v1.parent
+                #:zwlr-foreign-toplevel-handle-v1.set-maximized
+                #:zwlr-foreign-toplevel-handle-v1.unset-maximized
+                #:zwlr-foreign-toplevel-handle-v1.set-minimized
+                #:zwlr-foreign-toplevel-handle-v1.unset-minimized
+                #:zwlr-foreign-toplevel-handle-v1.activate
+                #:zwlr-foreign-toplevel-handle-v1.close
+                #:zwlr-foreign-toplevel-handle-v1.set-rectangle
+                #:zwlr-foreign-toplevel-handle-v1.destroy
+                #:zwlr-foreign-toplevel-handle-v1.set-fullscreen
+                #:zwlr-foreign-toplevel-handle-v1.unset-fullscreen)
   ;; wlr-screencopy, from wlr-protocols/unstable.
   (:import-from #:wlr-screencopy-unstable-v1
                 #:zwlr-screencopy-manager-v1.capture-output
@@ -286,6 +317,44 @@ about.")
    #:zwlr-screencopy-frame-v1.copy
    #:zwlr-screencopy-frame-v1.copy-with-damage
    #:zwlr-screencopy-frame-v1.destroy
+   ;; xdg-activation: a token passed between clients.
+   #:activation
+   #:activation-token
+   #:xdg-activation-v1.destroy
+   #:xdg-activation-v1.get-activation-token
+   #:xdg-activation-v1.activate
+   #:xdg-activation-token-v1.set-serial
+   #:xdg-activation-token-v1.set-app-id
+   #:xdg-activation-token-v1.set-surface
+   #:xdg-activation-token-v1.commit
+   #:xdg-activation-token-v1.destroy
+   ;; wlr-foreign-toplevel-management: a taskbar's list of windows.
+   #:foreign-toplevel-manager
+   #:foreign-toplevel-handle
+   #:decode-toplevel-states
+   #:+state-maximized+
+   #:+state-minimized+
+   #:+state-activated+
+   #:+state-fullscreen+
+   #:zwlr-foreign-toplevel-manager-v1.stop
+   #:zwlr-foreign-toplevel-handle-v1.title
+   #:zwlr-foreign-toplevel-handle-v1.app-id
+   #:zwlr-foreign-toplevel-handle-v1.output-enter
+   #:zwlr-foreign-toplevel-handle-v1.output-leave
+   #:zwlr-foreign-toplevel-handle-v1.state
+   #:zwlr-foreign-toplevel-handle-v1.done
+   #:zwlr-foreign-toplevel-handle-v1.closed
+   #:zwlr-foreign-toplevel-handle-v1.parent
+   #:zwlr-foreign-toplevel-handle-v1.set-maximized
+   #:zwlr-foreign-toplevel-handle-v1.unset-maximized
+   #:zwlr-foreign-toplevel-handle-v1.set-minimized
+   #:zwlr-foreign-toplevel-handle-v1.unset-minimized
+   #:zwlr-foreign-toplevel-handle-v1.activate
+   #:zwlr-foreign-toplevel-handle-v1.close
+   #:zwlr-foreign-toplevel-handle-v1.set-rectangle
+   #:zwlr-foreign-toplevel-handle-v1.destroy
+   #:zwlr-foreign-toplevel-handle-v1.set-fullscreen
+   #:zwlr-foreign-toplevel-handle-v1.unset-fullscreen
    #:proxy-hooks
    #:proxy-destroyed-p
    #:check-live

@@ -19,7 +19,9 @@
                (:file "src/dmabuf")
                (:file "src/seat")
                (:file "src/xdg-shell")
-               (:file "src/screencopy")))
+               (:file "src/screencopy")
+               (:file "src/activation")
+               (:file "src/foreign-toplevel")))
 
 (defsystem "cl-wayland-client/demo"
   :description "demo-globals: print the globals of the session this process is

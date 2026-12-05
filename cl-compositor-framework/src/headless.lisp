@@ -337,6 +337,68 @@ committed yet, answers the identity scale so a client is never told zero."
         120)))
 
 ;;; ---------------------------------------------------------------------------
+;;; Activation and the taskbar's view of the windows
+;;;
+;;; Two protocols answer the same question from two sides: may this client bring a
+;;; window forward, and what may a taskbar see and ask for?  What "bring forward"
+;;; means is this compositor's: show the window's group if it is hidden, raise it
+;;; with its popups, and give it the keyboard.
+;;; ---------------------------------------------------------------------------
+
+(defun toplevel-wl-surface (toplevel)
+  "The wl_surface a toplevel draws through, or NIL when its shell is gone."
+  (let ((shell (srv:xdg-toplevel-shell-surface toplevel)))
+    (and shell (srv:xdg-surface-surface shell))))
+
+(defun show-and-focus-surface (compositor surface)
+  "Raise SURFACE's window, give it the keyboard, and draw the frame; returns true.
+
+NIL for a compositor that is not this framework's or a surface that is gone: there
+is nothing to show, and pretending otherwise would send focus events about a
+surface nobody can see."
+  (when (and compositor surface (srv:surface-mapped-p surface))
+    (let ((node (surface-scene-node surface)))
+      (when node
+        (setf (scene:node-visible-p node) t)
+        (raise-window-with-popups compositor node)))
+    (focus-surface compositor surface)
+    (request-frame compositor)
+    t))
+
+(defmethod srv:activation-requested ((activation srv:xdg-activation-v1)
+                                     (surface cf-surface))
+  "A token was redeemed for SURFACE: bring its window forward.
+
+The token has already been checked and used up by the server; what is left is what
+an activation means here.  A surface that is not mapped is left alone: raising a
+window nobody can see is not an activation.  Returns true when the surface was
+shown."
+  (declare (ignore activation))
+  (show-and-focus-surface (fullscreen-compositor-of surface) surface))
+
+(defmethod srv:foreign-toplevel-activate-requested ((toplevel srv:xdg-toplevel) seat)
+  "A taskbar asked for TOPLEVEL to be activated on SEAT; SEAT is only logged.
+
+A taskbar's activate is an activation without a token: the bar is the person
+choosing, and refusing it would make the bar's window list decorative.  Returns true
+when the window was shown."
+  (declare (ignore seat))
+  (let ((surface (toplevel-wl-surface toplevel)))
+    (show-and-focus-surface (and surface (fullscreen-compositor-of surface)) surface)))
+
+(defmethod srv:foreign-toplevel-outputs ((toplevel srv:xdg-toplevel) client)
+  "The wl_output CLIENT bound, when TOPLEVEL is a window of this framework.
+
+One output is rendered, so a window is on it; a taskbar client that never bound
+wl_output is told about no output, because an event can only name objects the
+client owns."
+  (let* ((surface (toplevel-wl-surface toplevel))
+         (compositor (and surface (fullscreen-compositor-of surface)))
+         (output (and compositor (gethash client (compositor-outputs compositor)))))
+    (when (and output (not (srv:resource-destroyed-p output)))
+      (list output))))
+
+;;; ---------------------------------------------------------------------------
 ;;; Screen capture
 ;;;
 ;;; A screenshot client asks for an output's pixels.  The output it named says which
@@ -540,6 +602,14 @@ global stays at version 3 rather than naming a device that does not exist."
     ;; protocol lives in the server's WLR-SCREENCOPY.LISP; the pixels and the output's
     ;; geometry are the two methods above.
     (srv:add-screencopy-manager-global display)
+    ;; Activation tokens: a launcher hands another client the right to raise itself,
+    ;; and this compositor shows and focuses the window it names.  The state machine
+    ;; is the server's XDG-ACTIVATION.LISP.
+    (srv:add-activation-global display)
+    ;; The taskbar's view of the windows: a list, their titles and application ids,
+    ;; and requests to activate, close, fullscreen, maximize or minimize one.  The
+    ;; objects are the server's FOREIGN-TOPLEVEL.LISP; what a request does is here.
+    (srv:add-foreign-toplevel-manager-global display)
     ;; The seat is advertised at version 4: capabilities and name, keymap and
     ;; repeat_info, pointer and keyboard events.  The keymap is generated from the
     ;; framework's own table, so nothing here links libxkbcommon.
@@ -629,6 +699,13 @@ places a window that needs no special treatment.")
         (srv:log-message :debug "client ~D: surface ~D placed at (~D, ~D)"
                          (srv:client-id (srv:resource-client surface))
                          (srv:resource-id surface) x y)
+        ;; A window that is now on screen is a toplevel a taskbar should know about.
+        ;; The announcement is idempotent, so a compositor that overrides this and
+        ;; calls CALL-NEXT-METHOD gets exactly one.
+        (let* ((shell (srv:surface-shell-surface surface))
+               (role (and shell (srv:xdg-surface-role shell))))
+          (when (typep role 'srv:xdg-toplevel)
+            (srv:announce-foreign-toplevel (compositor-display compositor) role)))
         node))))
 
 (defgeneric on-new-layer-surface (compositor surface layer-surface)
@@ -685,17 +762,18 @@ the surface and the pruning when the surface goes away.")
                            (srv:resource-id surface)
                            (compositor-width compositor)
                            (compositor-height compositor))
+          (srv:notify-foreign-toplevel-state toplevel)
           (request-frame compositor)
           t))))
 
 (defmethod srv:toplevel-fullscreen-ended ((surface cf-surface) toplevel)
-  (declare (ignore toplevel))
   (let ((compositor (fullscreen-compositor-of surface))
         (origin (surface-fullscreen-origin surface))
         (node (surface-scene-node surface)))
     (when (and node origin)
       (scene:set-node-position node (first origin) (second origin)))
     (setf (surface-fullscreen-origin surface) nil)
+    (srv:notify-foreign-toplevel-state toplevel)
     (when compositor (request-frame compositor))
     nil))
 
@@ -1281,7 +1359,9 @@ type error at the worst possible moment, the click that focuses a menu.  Returns
   (let* ((shell (and surface (srv:surface-shell-surface surface)))
          (role (and shell (srv:xdg-surface-role shell))))
     (when (typep role 'srv:xdg-toplevel)
-      (srv:set-toplevel-activated role has-focus)))
+      (srv:set-toplevel-activated role has-focus)
+      ;; The taskbar draws the same fact: which window is active.
+      (srv:notify-foreign-toplevel-state role)))
   nil)
 
 ;;; ---------------------------------------------------------------------------
@@ -1598,11 +1678,12 @@ BUTTON is :left, :right, :middle, or a numeric evdev code when a backend reports
 button with no name here.  STATE is :pressed or :released.  A true answer means the
 event was handled.
 
-The default method focuses the window under the pointer on a press and forwards the
-event to the client.  A compositor specialises this for the presses it wants for
-itself (a modifier drag, click-to-raise) and calls CALL-NEXT-METHOD for the ones it
-does not: an event this method does not send is an event the client never sees, and a
-client that never saw a press must not see its release.")
+The default method is click-to-focus: a press focuses the window under the pointer,
+raises it with its popups, and forwards the event to the client.  A compositor
+specialises this for the presses it wants for itself (a modifier drag, its own
+stacking rule) and calls CALL-NEXT-METHOD for the ones it does not: an event this
+method does not send is an event the client never sees, and a client that never saw a
+press must not see its release.")
   (:method ((compositor headless-compositor) button state)
     (let ((seat (compositor-seat compositor))
           (code (or (cdr (assoc button +pointer-buttons+)) button)))
@@ -1622,7 +1703,15 @@ client that never saw a press must not see its release.")
             (when (and (not (eq surface (srv:seat-keyboard-focus seat)))
                        (shell-takes-keyboard-focus
                         compositor (srv:surface-shell-surface surface)))
-              (focus-surface compositor surface)))))
+              (focus-surface compositor surface)))
+          ;; Click-to-focus includes click-to-raise: a window you have just clicked is
+          ;; the one you are working in, and leaving it under the window it overlaps
+          ;; would focus something the person cannot see.  Popups travel with it.  A
+          ;; layer surface is deliberately not raised: layers are the compositor's
+          ;; arrangement, not the click's.
+          (when (window-surface-p surface)
+            (let ((node (surface-scene-node surface)))
+              (when node (raise-window-with-popups compositor node))))))
       (srv:send-pointer-button seat code state))))
 
 ;;; ---------------------------------------------------------------------------
@@ -1774,6 +1863,10 @@ Called when a surface is destroyed or unmapped, from the render loop, because th
 where the scene is walked.  Events are only sent when the client is still connected: a
 destroyed surface's client is on its way out, and enter or leave to it would be a
 message about an object it no longer has."
+  (let* ((shell (srv:surface-shell-surface surface))
+         (role (and shell (srv:xdg-surface-role shell))))
+    (when (typep role 'srv:xdg-toplevel)
+      (srv:withdraw-foreign-toplevel (compositor-display compositor) role)))
   (let ((node (surface-scene-node surface)))
     (when node
       (scene:scene-remove-node node)
