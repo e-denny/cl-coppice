@@ -983,6 +983,12 @@ gone; the control surface is exported functions plus a small eval channel.
   output rectangles with resize updates, preferred scale in 120ths, and double-buffered
   crop/scale with its commit-time errors; output globals can be announced and withdrawn,
   though the framework still renders one scene.
+  *Landed (D171):* `wlr-screencopy` at version 3 -- the manager and frame objects, the
+  buffer shape announcement with `buffer_done`, one copy per frame into the client's
+  `wl_shm` buffer, `copy_with_damage` reporting the whole rectangle, and the two protocol
+  errors.  The compositor answers with its presented frame and an output's geometry, and a
+  second advertised output answers `failed`; `scripts/screenshot.sh` is the client that
+  consumes it.
 - **Data device:** clipboard, primary selection, drag and drop with serial validation.
   *Landed early (D64):* `wl_data_device_manager` v3 -- the selection, offers and DnD -- because
   GDK refuses to bind a seat without it, which cost every GTK client its keyboard.

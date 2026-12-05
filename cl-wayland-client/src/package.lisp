@@ -191,6 +191,14 @@ about.")
                 #:zwp-linux-buffer-params-v1.destroy
                 #:zwp-linux-buffer-params-v1.created
                 #:zwp-linux-buffer-params-v1.failed)
+  ;; wlr-screencopy, from wlr-protocols/unstable.
+  (:import-from #:wlr-screencopy-unstable-v1
+                #:zwlr-screencopy-manager-v1.capture-output
+                #:zwlr-screencopy-manager-v1.capture-output-region
+                #:zwlr-screencopy-manager-v1.destroy
+                #:zwlr-screencopy-frame-v1.copy
+                #:zwlr-screencopy-frame-v1.copy-with-damage
+                #:zwlr-screencopy-frame-v1.destroy)
   (:export
    ;; Conditions; every error this package signals is a CLIENT-ERROR.
    #:client-error
@@ -269,6 +277,15 @@ about.")
    #:zwp-linux-buffer-params-v1.destroy
    #:zwp-linux-buffer-params-v1.created
    #:zwp-linux-buffer-params-v1.failed
+   ;; wlr-screencopy: one frame of an output into a client's own buffer.
+   #:screencopy-manager
+   #:screencopy-frame
+   #:zwlr-screencopy-manager-v1.capture-output
+   #:zwlr-screencopy-manager-v1.capture-output-region
+   #:zwlr-screencopy-manager-v1.destroy
+   #:zwlr-screencopy-frame-v1.copy
+   #:zwlr-screencopy-frame-v1.copy-with-damage
+   #:zwlr-screencopy-frame-v1.destroy
    #:proxy-hooks
    #:proxy-destroyed-p
    #:check-live

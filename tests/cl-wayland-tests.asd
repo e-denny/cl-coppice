@@ -72,6 +72,7 @@
                              (:file "cursor-shape")
                              (:file "output-protocols")
                              (:file "viewporter")
+                             (:file "screencopy")
                              (:file "tinywl")
                              (:file "coppice")
                              (:file "windows")

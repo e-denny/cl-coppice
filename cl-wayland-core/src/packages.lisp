@@ -143,6 +143,7 @@ mis-sized msghdr leaks descriptors without any call reporting it.")
    #:map-file
    #:unmap-file
    #:mapped-octets
+   #:copy-octets-to-pointer
    #:set-file-size
    #:file-size
    #:device-number

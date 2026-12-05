@@ -213,6 +213,10 @@ the bound resource."))
    (logical-y :initform 0 :accessor output-logical-y)
    (logical-width :initform 0 :accessor output-logical-width)
    (logical-height :initform 0 :accessor output-logical-height)
+   ;; Device pixels per layout coordinate, the number wl_output.scale carries.
+   ;; Kept on the resource because a capture converts a region in layout
+   ;; coordinates into the buffer pixels it has to supply.
+   (scale :initform 1 :accessor output-scale)
    ;; The zxdg_output_v1 objects made for this wl_output, so a change can be told
    ;; to every one of them.
    (xdg-outputs :initform nil :accessor output-xdg-outputs))
@@ -542,6 +546,9 @@ list is a constant, and every buffer belongs to a wl_shm_pool."))
    (size :initarg :size :initform 0 :type integer :accessor shm-pool-size)
    (mapping :initform nil :accessor shm-pool-mapping)
    (mapping-length :initform 0 :type integer :accessor shm-pool-mapping-length)
+   ;; The writable view of the same file, made the first time a screen capture
+   ;; has pixels to deposit.  NIL means nobody has asked to write yet.
+   (write-mapping :initform nil :accessor shm-pool-write-mapping)
    ;; Live buffers, so that destroying the pool can destroy them first.
    (buffers :initform nil :accessor shm-pool-buffers))
   (:documentation "wl_shm_pool: one client file, mapped read-only.
@@ -1163,6 +1170,52 @@ surface and is applied at commit."))
 Both are double-buffered by the protocol: SET-SOURCE and SET-DESTINATION write
 pending state, and the next wl_surface.commit validates and applies it.  The
 object becomes inert, not destroyed, when its surface dies."))
+
+;;; ---------------------------------------------------------------------------
+;;; Screen capture
+;;;
+;;; A capture is a request and an answer, not a persistent object: the manager
+;;; makes a frame, the frame announces the buffer it needs, and one copy request
+;;; fills it.  The state therefore lives on the frame, and nothing needs a list
+;;; on the manager for the objects to outlive it.
+;;; ---------------------------------------------------------------------------
+
+(defclass zwlr-screencopy-manager-v1 (resource)
+  ()
+  (:documentation
+   "zwlr_screencopy_manager_v1: the global a screenshot or recorder binds.
+
+The manager holds no state: a frame is answered from the output it names and
+the compositor's current pixels, so destroying the manager leaves every frame
+it made valid, as the protocol requires."))
+
+(defclass zwlr-screencopy-frame-v1 (resource)
+  ((output :initarg :output :initform nil
+           :accessor zwlr-screencopy-frame-v1-output)
+   ;; Whether the request asked for the pointer to be composited in.  The
+   ;; framework answers what its frame contains; see WLR-SCREENCOPY.LISP.
+   (overlay-cursor-p :initform nil
+                     :accessor zwlr-screencopy-frame-v1-overlay-cursor-p)
+   ;; The clipped capture rectangle in the output's layout coordinates, as
+   ;; (X Y WIDTH HEIGHT), and the device pixels per layout coordinate it was
+   ;; computed with.  Both are fixed when the frame is made, so a resize after
+   ;; the frame exists cannot make the announced buffer size a lie.
+   (region :initform nil :accessor zwlr-screencopy-frame-v1-region)
+   (scale :initform 1 :accessor zwlr-screencopy-frame-v1-scale)
+   ;; The buffer shape the client is told to allocate, in device pixels.
+   (buffer-width :initform 0 :accessor zwlr-screencopy-frame-v1-buffer-width)
+   (buffer-height :initform 0 :accessor zwlr-screencopy-frame-v1-buffer-height)
+   ;; :WAITING until the copy request is answered, then :DONE; :FAILED when
+   ;; there is nothing to copy.  One copy per frame is the protocol's rule.
+   (state :initform :waiting :accessor zwlr-screencopy-frame-v1-state))
+  (:documentation
+   "zwlr_screencopy_frame_v1: one requested capture of an output or a region.
+
+OUTPUT is the wl_output the frame captures and REGION the clipped rectangle in
+its layout coordinates.  BUFFER-WIDTH and BUFFER-HEIGHT are the size the client
+must allocate, already multiplied by SCALE.  The frame answers exactly one copy
+request: STATE says whether it is still waiting, has been filled, or has
+nothing to give."))
 
 ;;; A role object that is not an xdg_surface has no xdg role.  The framework asks
 ;;; every surface's role object whether it is a window, and a layer surface is a

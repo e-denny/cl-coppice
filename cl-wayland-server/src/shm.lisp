@@ -10,6 +10,13 @@
 ;;;; later resize and closes it when the pool object dies; the mapping outlives
 ;;;; the pool object and goes away with its last buffer.
 ;;;;
+;;;; A second, writable mapping is made on demand, and only for the one request
+;;;; that needs to write into a client's pixels: a screen capture fills a buffer
+;;;; the client allocated for that purpose.  Making the first mapping writable
+;;;; would give every client's pool a write path the compositor never uses, so
+;;;; the write side is a separate mapping that exists only once something asked
+;;;; for it, and it is dropped when the pool is resized or released.
+;;;;
 ;;;; This is the boundary where a client could otherwise read our memory or
 ;;;; crash us, so every number is checked in unbounded (bignum) arithmetic
 ;;;; before a pointer is formed (docs/memory-and-rendering.md §3):
@@ -131,14 +138,51 @@ Returns BUFFER."
   buffer)
 
 ;;; ---------------------------------------------------------------------------
+;;; A writable view, for the one request that writes into a client's pixels
+;;; ---------------------------------------------------------------------------
+
+(defun shm-pool-writable-mapping (pool)
+  "Return POOL's file mapped read-write, mapping it the first time it is asked for.
+
+The mapping is the pool's whole length, shared, so writes reach the client that
+allocated the buffer.  It is cached on the pool and dropped by a resize or by
+RELEASE-SHM-POOL-MAPPING, because a stale mapping would be shorter than the pool
+and a buffer created after a resize could point past its end.  Signals IO-ERROR
+when the file refuses a writable mapping."
+  (or (shm-pool-write-mapping pool)
+      (setf (shm-pool-write-mapping pool)
+            (wayland.ffi:map-file (shm-pool-fd pool) (shm-pool-size pool)
+                                  :protection (logior wayland.ffi:+prot-read+
+                                                      wayland.ffi:+prot-write+)))))
+
+(defun shm-buffer-writable-pointer (buffer)
+  "Return the address of BUFFER's first pixel in a writable view of its pool.
+
+The pointer is valid only while the pool is mapped for writing, which is what
+SHM-POOL-WRITABLE-MAPPING arranges.  A client's file can refuse a writable
+mapping -- one sealed after the fact, or opened read-only -- and that failure
+arrives as IO-ERROR from here rather than as a pointer nobody may write to.
+Signals INTERNAL-ERROR when the pool has no writable mapping at all."
+  (let* ((pool (shm-buffer-pool buffer))
+         (mapping (shm-pool-writable-mapping pool)))
+    (unless mapping
+      (error 'internal-error
+             :client (resource-client buffer)
+             :detail "buffer points into a pool that cannot be mapped for writing"))
+    (wayland.ffi:pointer+ mapping (shm-buffer-offset buffer))))
+
+;;; ---------------------------------------------------------------------------
 ;;; Destruction
 ;;; ---------------------------------------------------------------------------
 
 (defun release-shm-pool-mapping (pool)
   "Unmap POOL's pixels and close its file descriptor, once nothing needs them.
 
-Idempotent: the mapping slot is cleared and the descriptor set to -1, so a
+Idempotent: the mapping slots are cleared and the descriptor set to -1, so a
 second call does nothing.  Returns POOL."
+  (when (shm-pool-write-mapping pool)
+    (wayland.ffi:unmap-file (shm-pool-write-mapping pool) (shm-pool-size pool))
+    (setf (shm-pool-write-mapping pool) nil))
   (when (shm-pool-mapping pool)
     (wayland.ffi:unmap-file (shm-pool-mapping pool)
                             (shm-pool-mapping-length pool))
@@ -325,6 +369,11 @@ disconnects the client.  Returns POOL."
     (let ((mapping (wayland.ffi:map-file (shm-pool-fd pool) size))
           (old (shm-pool-mapping pool))
           (old-length (shm-pool-mapping-length pool)))
+      ;; The writable mapping, if one exists, is the old length; the next capture
+      ;; that writes into this pool maps the grown file instead.
+      (when (shm-pool-write-mapping pool)
+        (wayland.ffi:unmap-file (shm-pool-write-mapping pool) (shm-pool-size pool))
+        (setf (shm-pool-write-mapping pool) nil))
       (wayland.ffi:unmap-file old old-length)
       (setf (shm-pool-mapping pool) mapping
             (shm-pool-mapping-length pool) size

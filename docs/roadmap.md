@@ -658,7 +658,13 @@ Protocols (PLAN §6 "phase 6" rows)
       commit, a shared CLOCK_MONOTONIC timestamp, discard on supersession/unmap/destroy,
       and `sync_output` naming the compositor's output; refresh, retrace sequence and
       hardware flags are zero until a backend can prove otherwise
-- [ ] `wlr-screencopy`, `wlr-output-management` (basic)
+- [x] `wlr-screencopy` (D171): the manager and frame state machines, the buffer shape
+      announcement with `buffer_done`, one copy per frame into the client's `wl_shm` buffer
+      through a writable mapping of its pool, `copy_with_damage` reporting the whole
+      rectangle, the two protocol errors, and the compositor's two answers (an output's frame
+      size and scale, and its pixels).  A second advertised output answers `failed`, because
+      only one scene is rendered
+- [ ] `wlr-output-management` (basic)
 - [ ] `xdg-activation`, `wlr-foreign-toplevel`
 - [ ] `ext-session-lock`
 - [ ] `wl_touch` if a touch device is available
@@ -687,7 +693,11 @@ Session
 - [ ] lock screen flow; idle timeouts; logind sleep/lid; child process supervision.
       `idle-inhibit` state and the `cf:idle-inhibited-p` query are in place (D167); the
       timer, blanking and lock flow that consume them are this item
-- [ ] screenshot tool; screencopy path for the portal
+- [x] screenshot tool: `scripts/screenshot.lisp` on `wayland.client`, run by
+      `scripts/screenshot.sh`, writing a PNG of the first output or a region, with
+      `scripts/screenshot-gate.sh` driving it as a separate process and checking the pixels
+      (D171).  The portal's screencopy path, choosing among several outputs and the tool's
+      product shape remain open
 
 **Gate:** the daily-driver checklist in PLAN §5, phase 6 — a full week of real use.
 

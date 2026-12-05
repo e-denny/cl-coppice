@@ -836,6 +836,19 @@ of the manager is refused: this server has no tablet protocol.  Not every CSS na
 unique art -- aliases share the nearest picture -- and a compositor with its own theme is
 expected to replace the default.
 
+**wlr-screencopy**: a screenshot tool asks for an output's next frame, is told the
+`wl_shm` buffer shape it must allocate (`buffer`, then `buffer_done` at version 3), and one
+`copy` request fills it from the compositor's presented frame.  The state machine is
+`cl-wayland-server/src/wlr-screencopy.lisp`; the compositor answers two questions, both
+implemented here from the target: `screencopy-output-geometry` (layout size and scale, so
+the buffer is the target's device size) and `screencopy-frame-octets` (the pixels, after a
+due frame is rendered).  Writing into a client's pixels is the one place this server maps a
+`wl_shm` pool read-write, on demand and dropped on a resize or release.  Two limits are the
+protocol's own answers rather than omissions: `copy_with_damage` reports the whole
+rectangle because there is no per-manager damage log, and `overlay_cursor` cannot be
+honoured in the exclusion direction because the frame is the composited frame.  A second
+advertised output has no frame behind it and answers `failed`.
+
 **data-device**: sources/offers with mime types, `set_selection`/`set_primary_selection`
 serial validation, DnD with `enter`/`motion`/`drop`/`leave` and cursor surfaces, and the
 awkward part — offers must be created on the target client's connection, not the source's.
@@ -868,6 +881,7 @@ ranges, initial events and the protocol set to compile:
    (xdg-output        :version 3)
    (fractional-scale  :version 1)
    (viewporter        :version 1)
+   (wlr-screencopy    :version 3)
    (xdg-decoration    :version 1)
    …))
 ```

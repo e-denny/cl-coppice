@@ -1463,7 +1463,10 @@ the INJECT-* calls stand in for an input device.")
    #:compositor-dirty-p
    #:write-frame-png
    #:cf-surface
-   #:cf-compositor))
+   #:cf-compositor
+   #:cf-output
+   #:cf-output-compositor
+   #:cf-output-primary-p))
 
 (defpackage #:cf.backend.vt
   (:use #:cl)
@@ -1787,7 +1790,10 @@ START-SWITCHER; ADVANCE-SWITCHER lets its own policy move the selection.")
                 #:compositor-frame-count
                 #:compositor-dirty-p
                 #:cf-surface
-                #:cf-compositor)
+                #:cf-compositor
+                #:cf-output
+                #:cf-output-compositor
+                #:cf-output-primary-p)
   (:import-from #:cf.backend.nested
                 #:nested-backend
                 #:start-nested
@@ -2027,4 +2033,7 @@ defines it.")
    #:pixman-format-for-shm
    ;; Protocol subclasses
    #:cf-surface
-   #:cf-compositor))
+   #:cf-compositor
+   #:cf-output
+   #:cf-output-compositor
+   #:cf-output-primary-p))

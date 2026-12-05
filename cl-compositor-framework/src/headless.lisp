@@ -76,6 +76,22 @@ CF.BACKEND.HEADLESS, and CLOS identifies slots by symbol rather than by name.  T
 symptom is an accessor that returns the parent's value while SLOT-VALUE shows a
 different one."))
 
+(defclass cf-output (srv:output)
+  ((compositor :initarg :compositor :initform nil
+               :accessor cf-output-compositor)
+   ;; True for the one output this compositor renders into, false for an output
+   ;; announced for a hotplug.  A capture of the second kind has nothing behind
+   ;; it, so this is the difference between a frame and a failed event.
+   (primary-p :initform nil :accessor cf-output-primary-p))
+  (:documentation
+   "A wl_output that knows the compositor it belongs to.
+
+The resource itself says what the output is.  COMPOSITOR is how a method reached
+through a client's output finds the pixels behind it, and PRIMARY-P says whether
+those pixels exist: a second output announced through ADD-OUTPUT-GLOBAL is not
+primary, so clients can describe it and a screen capture of it answers failed
+rather than showing the first output's contents."))
+
 (defclass headless-compositor ()
   ((display :initarg :display :reader compositor-display)
    (width :initarg :width :accessor compositor-width)
@@ -250,7 +266,8 @@ can change while a client is bound."
         (srv:output-logical-x output) x
         (srv:output-logical-y output) y
         (srv:output-logical-width output) width
-        (srv:output-logical-height output) height)
+        (srv:output-logical-height output) height
+        (srv:output-scale output) scale)
   (wl-output.geometry output 0 0 0 0 0 "coppice" "headless" 0)
   (wl-output.mode output 1 (* width scale) (* height scale) 60000)
   (wl-output.scale output scale)
@@ -273,8 +290,9 @@ of a hotplug announcement.  Returns the GLOBAL."
     (srv:add-global (compositor-display compositor)
                     :interface "wl_output"
                     :version 4
-                    :resource-class 'srv:output
+                    :resource-class 'cf-output
                     :bind (lambda (resource)
+                            (setf (cf-output-compositor resource) compositor)
                             (send-output-events resource width height
                                                 :scale scale :x x :y y
                                                 :name name
@@ -317,6 +335,56 @@ committed yet, answers the identity scale so a client is never told zero."
     (if compositor
         (round (* 120 (compositor-scale compositor)))
         120)))
+
+;;; ---------------------------------------------------------------------------
+;;; Screen capture
+;;;
+;;; A screenshot client asks for an output's pixels.  The output it named says which
+;;; compositor to ask, and only the output this compositor renders into has a frame:
+;;; an announced second output is a rectangle clients may describe, and a capture of
+;;; it is a failed event rather than a copy of the first output's contents.
+;;; ---------------------------------------------------------------------------
+
+(defmethod srv:screencopy-output-geometry ((output cf-output))
+  "The frame size of the output this compositor renders into, or NIL.
+
+Answers WIDTH and HEIGHT in layout coordinates and the output's SCALE, so a
+capture's buffer is the target's own device size.  NIL for an announced output
+that has no frame behind it."
+  (let* ((compositor (cf-output-compositor output))
+         (target (and compositor (cf-output-primary-p output)
+                      (compositor-target compositor))))
+    (when target
+      (values (compositor-width compositor)
+              (compositor-height compositor)
+              (max 1 (compositor-scale compositor))))))
+
+(defmethod srv:screencopy-frame-octets ((output cf-output) &key overlay-cursor)
+  "The pixels of the frame this compositor last drew for OUTPUT, or NIL.
+
+A frame that is due is drawn first, so a capture taken between a client's commit
+and the next idle render reports the committed pixels rather than the previous
+ones.  The octets are the target's, packed row by row, with the target's own
+width and height in device pixels; a nested session's target is the parent's
+buffer, which is exactly what the parent is showing.
+
+OVERLAY-CURSOR is accepted and not acted on: this compositor has one target, and
+the frame in it contains the pointer exactly when the scene drew the pointer
+there, so a capture cannot remove what the screen is showing.  The argument is
+part of the seam because a compositor that renders a capture into a scratch
+target can honour it."
+  (declare (ignore overlay-cursor))
+  (let* ((compositor (cf-output-compositor output))
+         (primary (and compositor (cf-output-primary-p output))))
+    (when (and primary (compositor-target compositor))
+      (when (compositor-dirty-p compositor)
+        (render-frame compositor))
+      (let ((target (compositor-target compositor)))
+        (when target
+          (values (render:target-octets-copy target)
+                  (render:target-width target)
+                  (render:target-height target)
+                  (* 4 (render:target-width target))))))))
 
 (defun make-headless-compositor (&key (width 256) (height 256) (scale 1)
                                       (display-name (uiop:getenv "WAYLAND_DISPLAY"))
@@ -413,8 +481,10 @@ global stays at version 3 rather than naming a device that does not exist."
     (srv:add-global display
                                :interface "wl_output"
                                :version 4
-                               :resource-class 'srv:output
+                               :resource-class 'cf-output
                                :bind (lambda (resource)
+                                       (setf (cf-output-compositor resource) compositor)
+                                       (setf (cf-output-primary-p resource) t)
                                        (setf (gethash (srv:resource-client resource)
                                                       (compositor-outputs compositor))
                                              resource)
@@ -465,6 +535,11 @@ global stays at version 3 rather than naming a device that does not exist."
     (srv:add-xdg-output-manager-global display)
     (srv:add-fractional-scale-manager-global display)
     (srv:add-viewporter-global display)
+    ;; Screen capture: a screenshot or recorder asks for an output's pixels and gets
+    ;; the frame this compositor last drew, in a wl_shm buffer it allocated.  The
+    ;; protocol lives in the server's WLR-SCREENCOPY.LISP; the pixels and the output's
+    ;; geometry are the two methods above.
+    (srv:add-screencopy-manager-global display)
     ;; The seat is advertised at version 4: capabilities and name, keymap and
     ;; repeat_info, pointer and keyboard events.  The keymap is generated from the
     ;; framework's own table, so nothing here links libxkbcommon.

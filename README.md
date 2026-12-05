@@ -191,7 +191,11 @@ What exists:
   description and updates them on a resize; `fractional-scale` tells a surface its
   preferred density in 120ths; and `viewporter` crops and scales a buffer into a
   destination size with the protocol's commit-time errors, while output globals can be
-  announced and withdrawn (D170).  A session is headless, nested inside another compositor,
+  announced and withdrawn (D170).  `wlr-screencopy` lets a client copy an output's frame
+  into its own `wl_shm` buffer, one copy per frame object, with `copy_with_damage` and the
+  protocol's errors; `scripts/screenshot.sh` is the tool that consumes it and writes a PNG,
+  and the same protocol path is what a recorder or a portal would use (D171).  A session is
+  headless, nested inside another compositor,
   or on a VT:
   `coppice:main` nests by default when WAYLAND_DISPLAY names a live compositor, and
   `--headless`/`--nested`/`--drm` choose explicitly. A new window joins the focused

@@ -18,7 +18,8 @@
                (:file "src/shm")
                (:file "src/dmabuf")
                (:file "src/seat")
-               (:file "src/xdg-shell")))
+               (:file "src/xdg-shell")
+               (:file "src/screencopy")))
 
 (defsystem "cl-wayland-client/demo"
   :description "demo-globals: print the globals of the session this process is

@@ -484,6 +484,30 @@ transitions and error replies the protocol requires.")
                 #:+wp-viewport-error-bad-size+
                 #:+wp-viewport-error-out-of-buffer+
                 #:+wp-viewport-error-no-surface+)
+  ;; Screen capture.  The manager and frame state machines are in
+  ;; WLR-SCREENCOPY.LISP; the pixels and the output's geometry are compositor
+  ;; answers.
+  (:import-from #:wlr-screencopy-unstable-v1
+                #:zwlr-screencopy-manager-v1.destroy
+                #:zwlr-screencopy-manager-v1.capture-output
+                #:zwlr-screencopy-manager-v1.capture-output-region
+                #:zwlr-screencopy-frame-v1.copy
+                #:zwlr-screencopy-frame-v1.copy-with-damage
+                #:zwlr-screencopy-frame-v1.destroy
+                #:zwlr-screencopy-frame-v1.buffer
+                #:zwlr-screencopy-frame-v1.buffer-done
+                #:zwlr-screencopy-frame-v1.flags
+                #:zwlr-screencopy-frame-v1.ready
+                #:zwlr-screencopy-frame-v1.failed
+                #:zwlr-screencopy-frame-v1.damage
+                #:+zwlr-screencopy-frame-v1-buffer+
+                #:+zwlr-screencopy-frame-v1-buffer-done+
+                #:+zwlr-screencopy-frame-v1-flags+
+                #:+zwlr-screencopy-frame-v1-ready+
+                #:+zwlr-screencopy-frame-v1-failed+
+                #:+zwlr-screencopy-frame-v1-damage+
+                #:+zwlr-screencopy-frame-v1-error-already-used+
+                #:+zwlr-screencopy-frame-v1-error-invalid-buffer+)
   ;; xdg-shell has its own protocol XML, so its requests live in a generated
   ;; package of their own.  This server implements version 1 of it; see
   ;; XDG-SHELL.LISP for the state machine and the objects.
@@ -676,6 +700,7 @@ transitions and error replies the protocol requires.")
    #:output-logical-y
    #:output-logical-width
    #:output-logical-height
+   #:output-scale
    #:output-xdg-outputs
    #:surface
    #:surface-pending-buffer
@@ -741,6 +766,7 @@ transitions and error replies the protocol requires.")
    #:shm-buffer-stride
    #:shm-buffer-format
    #:shm-buffer-pointer
+   #:shm-buffer-writable-pointer
    #:shm-buffer-byte-length
    #:shm-buffer-in-use-p
    #:shm-buffer-released-p
@@ -751,6 +777,8 @@ transitions and error replies the protocol requires.")
    #:shm-pool-fd
    #:shm-pool-size
    #:shm-pool-mapping
+   #:shm-pool-write-mapping
+   #:shm-pool-writable-mapping
    #:shm-pool-buffers
    #:release-shm-pool-mapping
    #:release-shm-buffer
@@ -870,6 +898,23 @@ transitions and error replies the protocol requires.")
    #:add-viewporter-global
    #:surface-viewport-commit
    #:+viewporter-version+
+   ;; Screen capture: the manager, the frame, the compositor questions about an
+   ;; output's pixels, and the global a compositor offers.
+   #:zwlr-screencopy-manager-v1
+   #:zwlr-screencopy-frame-v1
+   #:zwlr-screencopy-frame-v1-output
+   #:zwlr-screencopy-frame-v1-overlay-cursor-p
+   #:zwlr-screencopy-frame-v1-region
+   #:zwlr-screencopy-frame-v1-scale
+   #:zwlr-screencopy-frame-v1-buffer-width
+   #:zwlr-screencopy-frame-v1-buffer-height
+   #:zwlr-screencopy-frame-v1-state
+   #:add-screencopy-manager-global
+   #:screencopy-output-geometry
+   #:screencopy-frame-octets
+   #:+screencopy-version+
+   #:+zwlr-screencopy-frame-v1-error-already-used+
+   #:+zwlr-screencopy-frame-v1-error-invalid-buffer+
    #:+presentation-version+
    #:+presentation-clock-id+
    ;; Popups and positioners: where a popup goes, and when it is dismissed.

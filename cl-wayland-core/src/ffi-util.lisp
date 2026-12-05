@@ -665,6 +665,22 @@ pointer."
     (dotimes (index count octets)
       (setf (aref octets index) (cffi:mem-aref pointer :unsigned-char (+ offset index))))))
 
+(defun copy-octets-to-pointer (octets start pointer count)
+  "Copy COUNT octets of OCTETS, from START, to foreign memory at POINTER.
+
+A copy rather than a fill: it is how a row of a composited frame reaches a
+buffer the compositor is writing for a client, where a byte loop over eight
+million pixels would turn a screenshot into a stall.  START and COUNT must lie
+inside OCTETS and the memory must be writable for COUNT octets.  Returns
+POINTER."
+  (check-type octets (simple-array (unsigned-byte 8) (*)))
+  (cffi:with-pointer-to-vector-data (source octets)
+    (cffi:foreign-funcall "memcpy"
+                          :pointer pointer
+                          :pointer (cffi:inc-pointer source start)
+                          :size count
+                          :pointer)))
+
 (defun process-id ()
   "Return this process's pid.  Servers write it into the socket lock file."
   (%getpid))

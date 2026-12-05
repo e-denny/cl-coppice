@@ -56,6 +56,7 @@
     wayland.test.cursor-shape
     wayland.test.output-protocols
     wayland.test.viewporter
+    wayland.test.screencopy
     wayland.test.tinywl
     wayland.test.coppice
     wayland.test.windows

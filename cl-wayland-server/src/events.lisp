@@ -426,3 +426,34 @@ reaching the wire."
 (defmethod wp-fractional-scale-v1.preferred-scale ((object wp-fractional-scale-v1)
                                                    scale)
   (send-event object +wp-fractional-scale-v1-preferred-scale+ scale))
+
+
+;;; ---------------------------------------------------------------------------
+;;; wlr-screencopy
+;;;
+;;; One buffer event per supported type, then buffer_done at version 3, all on
+;;; creation; then the one answer a frame gives, which is ready or failed.  The
+;;; damage event exists only for copy_with_damage and travels before ready.
+;;; ---------------------------------------------------------------------------
+
+(defmethod zwlr-screencopy-frame-v1.buffer ((frame zwlr-screencopy-frame-v1)
+                                            format width height stride)
+  (send-event frame +zwlr-screencopy-frame-v1-buffer+ format width height stride))
+
+(defmethod zwlr-screencopy-frame-v1.buffer-done ((frame zwlr-screencopy-frame-v1))
+  (send-event frame +zwlr-screencopy-frame-v1-buffer-done+))
+
+(defmethod zwlr-screencopy-frame-v1.flags ((frame zwlr-screencopy-frame-v1) flags)
+  (send-event frame +zwlr-screencopy-frame-v1-flags+ flags))
+
+(defmethod zwlr-screencopy-frame-v1.damage ((frame zwlr-screencopy-frame-v1)
+                                            x y width height)
+  (send-event frame +zwlr-screencopy-frame-v1-damage+ x y width height))
+
+(defmethod zwlr-screencopy-frame-v1.ready ((frame zwlr-screencopy-frame-v1)
+                                           tv-sec-hi tv-sec-lo tv-nsec)
+  (send-event frame +zwlr-screencopy-frame-v1-ready+
+              tv-sec-hi tv-sec-lo tv-nsec))
+
+(defmethod zwlr-screencopy-frame-v1.failed ((frame zwlr-screencopy-frame-v1))
+  (send-event frame +zwlr-screencopy-frame-v1-failed+))

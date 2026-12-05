@@ -28,7 +28,7 @@ without changing the scene graph or the protocol layer.
 
 | Memory | Created by | Mapped by | Freed by | Lifetime |
 |---|---|---|---|---|
-| `wl_shm_pool` | client (`memfd`/shm fd, passed via `SCM_RIGHTS`) | compositor (`mmap`, read-only) | `wl_shm_pool.destroy` / client disconnect | per client |
+| `wl_shm_pool` | client (`memfd`/shm fd, passed via `SCM_RIGHTS`) | compositor (`mmap`, read-only; read-write for a screencopy copy, D171) | `wl_shm_pool.destroy` / client disconnect | per client |
 | `wl_buffer` (shm) | client (`create_buffer`, offset into pool) | inherits the pool mapping | `wl_buffer.destroy` / pool destroy | until released |
 | Framework buffers (cursor images, wallpaper, decorations) | compositor (`memfd_create`) | compositor | owner object's `release` | per owner |
 | Render target (headless/nested) | compositor (`memfd_create`) | compositor | output destroy | per output |
@@ -58,6 +58,12 @@ Mechanics:
 
 - The pool's fd is received via `SCM_RIGHTS`, immediately `dup`'d if it must survive the
   message, and `mmap`'d `PROT_READ` `MAP_SHARED`. The client keeps writing; we read.
+- A screen capture is the one request that writes into a client's pixels, so a second
+  mapping of the same file, `PROT_READ|PROT_WRITE` `MAP_SHARED`, is made on demand for a
+  `wlr_screencopy` copy and cached on the pool (D171). It is dropped when the pool is
+  resized or released, because a mapping shorter than a grown pool would let a buffer
+  created after the resize point past its end. A file that refuses a writable mapping is a
+  `failed` event on the frame, not an error in the compositor.
 - `wl_shm_pool.resize` grows the mapping (`mremap` or unmap+mmap); shrinking is not allowed
   by the protocol. The mapping is only ever remapped when no buffer subrange is in flight,
   or buffers are re-validated afterwards.
