@@ -2406,3 +2406,134 @@ A socket pair rather than the display's own listener: what this asks is what the
              (ok (= 2 (srv:xdg-toplevel-configure-count toplevel))
                  "a second cycle is a second configure"))
         (ffi:close-fd peer)))))
+
+;;; ---------------------------------------------------------------------------
+;;; xdg-decoration: the manager, the handle, and the answer
+;;;
+;;; Opcodes: zxdg_decoration_manager_v1.destroy 0, .get_toplevel_decoration 1;
+;;; zxdg_toplevel_decoration_v1.destroy 0, .set_mode 1, .unset_mode 2; the
+;;; configure event is opcode 0 and carries one uint, the mode.
+;;; ---------------------------------------------------------------------------
+
+(defmacro with-decoration-display ((display) &body body)
+  "A display offering wl_shm, wl_compositor, xdg_wm_base and the decoration manager."
+  `(with-xdg-display (,display)
+     (srv:add-global ,display
+                     :interface "zxdg_decoration_manager_v1"
+                     :version 1
+                     :resource-class 'srv:zxdg-decoration-manager-v1)
+     (locally ,@body)))
+
+(defun bind-decoration-manager (display socket)
+  "Bind the decoration manager (global 4) as object 6."
+  (send-bind socket 2 4 "zxdg_decoration_manager_v1" 1 6)
+  (run-server display)
+  socket)
+
+(defun create-decoration (display socket &key (toplevel-id 12) (decoration-id 13))
+  "zxdg_decoration_manager_v1.get_toplevel_decoration for TOPLEVEL-ID."
+  (send-message socket 6 1 (lambda (buffer)
+                             (wire:put-new-id buffer decoration-id)
+                             (wire:put-object buffer toplevel-id)))
+  (run-server display))
+
+(defun decoration-mode-event (socket)
+  "Read one zxdg_toplevel_decoration_v1.configure and return its mode value."
+  (let ((events (read-events socket)))
+    (ok (= 1 (length events))
+        (format nil "one decoration configure expected, got ~D" (length events)))
+    (destructuring-bind (object-id opcode reader) (first events)
+      (ok (= 13 object-id) "the configure arrives on the decoration")
+      (ok (= 0 opcode) "zxdg_toplevel_decoration_v1.configure is opcode 0")
+      (wire:read-uint reader))))
+
+(deftest a-toplevel-decoration-answers-with-a-mode
+  (with-decoration-display (display)
+    (let ((socket (raw-connect display)))
+      (unwind-protect
+           (progn
+             (bind-xdg display socket)
+             (bind-decoration-manager display socket)
+             (make-toplevel display socket)
+             (create-decoration display socket)
+             (ok (= 2 (decoration-mode-event socket))
+                 "a decoration object is answered with server-side by default")
+             (let ((toplevel (server-object display 12)))
+               (ok (null (srv:xdg-toplevel-decoration-mode toplevel))
+                   "and the toplevel records no preference, which is what server-side answers"))
+             ;; set_mode(client_side) is opcode 1 with the mode as a uint.
+             (send-message socket 13 1 (lambda (buffer) (wire:put-uint buffer 1)))
+             (run-server display)
+             (ok (= 1 (decoration-mode-event socket))
+                 "a client's client-side request is answered")
+             (ok (eq :client-side
+                     (srv:xdg-toplevel-decoration-mode (server-object display 12)))
+                 "and the toplevel remembers it, so a later handle keeps the choice")
+             ;; unset_mode is opcode 2.
+             (send-message socket 13 2 nil)
+             (run-server display)
+             (ok (= 2 (decoration-mode-event socket))
+                 "unsetting the mode configures the compositor's default")
+             (ok (null (srv:xdg-toplevel-decoration-mode
+                        (server-object display 12)))
+                 "and forgets the preference"))
+        (ffi:close-fd socket)))))
+
+(deftest a-second-decoration-for-one-toplevel-is-already-constructed
+  (with-decoration-display (display)
+    (let ((socket (raw-connect display)))
+      (unwind-protect
+           (progn
+             (bind-xdg display socket)
+             (bind-decoration-manager display socket)
+             (make-toplevel display socket)
+             (create-decoration display socket)
+             (read-events socket)                    ; the configure
+             (create-decoration display socket :decoration-id 14)
+             (destructuring-bind (object-id code message)
+                 (error-reply (read-events socket))
+               (ok (= 13 object-id) "the error names the existing decoration")
+               (ok (= 1 code) "zxdg_toplevel_decoration_v1.error.already_constructed")
+               (ok (search "already has decoration" message))))
+        (ffi:close-fd socket)))))
+
+(deftest a-decoration-mode-the-enum-does-not-know-is-invalid
+  (with-decoration-display (display)
+    (let ((socket (raw-connect display)))
+      (unwind-protect
+           (progn
+             (bind-xdg display socket)
+             (bind-decoration-manager display socket)
+             (make-toplevel display socket)
+             (create-decoration display socket)
+             (read-events socket)                    ; the configure
+             (send-message socket 13 1 (lambda (buffer) (wire:put-uint buffer 3)))
+             (run-server display)
+             (destructuring-bind (object-id code message)
+                 (error-reply (read-events socket))
+               (ok (= 13 object-id))
+               (ok (= 3 code) "zxdg_toplevel_decoration_v1.error.invalid_mode")
+               (ok (search "not a decoration mode" message))))
+        (ffi:close-fd socket)))))
+
+(deftest a-decoration-outliving-its-toplevel-is-orphaned
+  (with-decoration-display (display)
+    (let ((socket (raw-connect display)))
+      (unwind-protect
+           (progn
+             (bind-xdg display socket)
+             (bind-decoration-manager display socket)
+             (make-toplevel display socket)
+             (create-decoration display socket)
+             (read-events socket)                    ; the configure
+             (send-message socket 12 0 nil)          ; xdg_toplevel.destroy
+             (run-server display)
+             (read-events socket)                    ; the ids the server deleted
+             (send-message socket 13 1 (lambda (buffer) (wire:put-uint buffer 2)))
+             (run-server display)
+             (destructuring-bind (object-id code message)
+                 (error-reply (read-events socket))
+               (ok (= 13 object-id))
+               (ok (= 2 code) "zxdg_toplevel_decoration_v1.error.orphaned")
+               (ok (search "no longer exists" message))))
+        (ffi:close-fd socket)))))

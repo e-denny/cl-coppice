@@ -167,8 +167,10 @@ What exists:
   compositor draws a frame's chrome: a border in the active or inactive colour, a
   background, and one bar that is the shown client's title, configured by a
   `(decoration ...)` section with per-rule overrides and inset into the client's
-  rectangle, with rounded corners drawn as a cached mask or a GPU shader (D163).  Tabs in
-  the bar and title text shaped by Pango are the rest of that design (D163, D164).  A session is
+  rectangle, with rounded corners drawn as a cached mask or a GPU shader; a frame with
+  several clients shows a tab strip and a press chooses the tab it lands on, and
+  `zxdg_decoration_manager_v1` lets a client ask for the compositor's frames or draw its
+  own (D163).  Title text shaped by Pango is the rest of that design (D164).  A session is
   headless, nested inside another compositor, or on a VT: `coppice:main` nests by default
   when WAYLAND_DISPLAY names a live compositor, and `--headless`/`--nested`/`--drm` choose
   explicitly. A new window joins the focused region's selected group and is tiled

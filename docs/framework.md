@@ -717,6 +717,14 @@ subclass that specialises the same hooks. What is implemented:
 - Titles, app ids, parents and min/max size hints are stored and validated (`invalid_size`,
   `invalid_parent`, `invalid_resize_edge`), so a rule engine or taskbar has something true to
   read.
+- **Decorations** are negotiated rather than assumed: `zxdg_decoration_manager_v1` version 1
+  is advertised, a client asks for client-side or server-side with `set_mode`, and the
+  compositor answers with `configure` for the mode in force, recording the preference on the
+  toplevel so a new handle keeps it. One toplevel has one decoration object
+  (`already_constructed` for a second), a mode the enum does not define is `invalid_mode`,
+  and a decoration whose toplevel has gone is `orphaned`. `toplevel-decoration-mode-changed`
+  is the policy hook; the default does nothing, and a compositor that draws frames uses it to
+  lay them out again.
 - **Popups and positioners** are implemented at version 1, which is what the global
   advertises. `get_popup` copies the positioner's rules (so the client may reuse or destroy the
   positioner at once), refuses an incomplete one (`invalid_positioner`), a parent with no role

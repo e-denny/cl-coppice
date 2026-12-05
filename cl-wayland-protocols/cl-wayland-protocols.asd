@@ -9,16 +9,21 @@ system is written by hand."
   :version "0.0.1"
   :defsystem-depends-on ("cl-wayland-asdf")
   :depends-on ("cl-wayland-core")
-  :components ((:module "protocols"
-                :pathname "../protocols/"
-                :components
-                ((:module "wayland"
-                  :components ((:wayland-protocol "wayland")))
-                 (:module "wayland-protocols"
-                  :components
-                  ((:module "stable"
-                    :components
-                    ((:module "xdg-shell"
-                      :components ((:wayland-protocol "xdg-shell")))
-                     (:module "linux-dmabuf"
-                      :components ((:wayland-protocol "linux-dmabuf-v1")))))))))))
+  :components
+  ((:module "protocols"
+    :pathname "../protocols/"
+    :components
+    ((:module "wayland"
+      :components ((:wayland-protocol "wayland")))
+     (:module "wayland-protocols"
+      :components
+      ((:module "stable"
+        :components
+        ((:module "xdg-shell"
+          :components ((:wayland-protocol "xdg-shell")))
+         (:module "linux-dmabuf"
+          :components ((:wayland-protocol "linux-dmabuf-v1")))))
+       (:module "unstable"
+        :components
+        ((:module "xdg-decoration"
+          :components ((:wayland-protocol "xdg-decoration-unstable-v1")))))))))))

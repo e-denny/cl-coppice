@@ -2315,6 +2315,166 @@ which is the link WL_COMPOSITOR.CREATE_SURFACE makes in a real session."
     (ok (= #xFF0000FF (cf:frame-pixel compositor 550 0))
         "and colours the frame it left inactive")))
 
+;;; Tabs (D163)
+
+(defun two-tabs-in-one-frame (compositor)
+  "Two fake windows in one frame, the second shown, and the frame; for the tab tests."
+  (multiple-value-bind (first) (fake-window compositor :app-id "one" :title "first")
+    (multiple-value-bind (second) (fake-window compositor :app-id "two" :title "second")
+      (let* ((group (coppice:current-workspace compositor))
+             (frame (coppice:workspace-frame-of group first)))
+        (coppice:workspace-add-window group second :frame frame)
+        frame))))
+
+(defun tab-titles (frame)
+  (let ((tabs (coppice:frame-tab-layout frame (coppice:frame-decoration frame)
+                                       0 0 400 300)))
+    (mapcar #'sixth tabs)))
+
+(deftest a-frame-with-several-clients-lays-out-tabs
+  (with-coppice (compositor :width 400 :height 300 :workspace-count 1)
+    (apply-rule-config compositor
+                       "(decoration :border-width 0 :bar :always :bar-height 20
+  :tab-max-width 100 :tab-gap 4 :title-colour-active \"#ffffff\"
+  :title-colour-inactive \"#a0a0a0\" :border-active \"#ff0000\")")
+    (let ((frame (two-tabs-in-one-frame compositor)))
+      (coppice:apply-layout compositor)
+      (let* ((tabs (coppice:frame-tab-layout frame (coppice:frame-decoration frame)
+                                             0 0 400 300))
+             (shown-tab (find (coppice:frame-shown-client frame) tabs
+                              :key #'first :test #'eq))
+             (other-tab (first (remove shown-tab tabs :test #'eq))))
+        (ok (= 2 (length tabs)) "two clients are two tabs")
+        (destructuring-bind ((a ax ay aw ah atext) (b bx by bw bh btext)) tabs
+          (ok (equal '("first" "second") (list atext btext))
+              (format nil "each tab says its client's title, got ~S" (list atext btext)))
+          (ok (and (= 4 ax) (= 0 ay)) "the strip starts at the bar's padding")
+          (ok (= (+ ax aw 4) bx) "and the gap separates the two tabs")
+          (ok (and (= aw 100) (= bw 100)) "a tab is capped by :tab-max-width"))
+        (cf:inject-pointer-motion compositor 390 250)
+        (cf:render-frame compositor)
+        (destructuring-bind (client sx sy sw sh stext) shown-tab
+          (declare (ignore client stext))
+          (ok (loop for x from sx below (+ sx sw)
+                    thereis (= #xFFFF0000 (cf:frame-pixel compositor x (- (+ sy sh) 2))))
+              "the shown tab's accent runs under it")
+          (ok (loop for x from sx below (+ sx sw)
+                    thereis (= #xFFFFFFFF (cf:frame-pixel compositor x 8)))
+              "the shown tab's title is drawn in the active colour"))
+        (destructuring-bind (client ox oy ow oh otext) other-tab
+          (declare (ignore client oy oh otext))
+          (ok (loop for x from ox below (+ ox ow)
+                    thereis (= #xFFA0A0A0 (cf:frame-pixel compositor x 8)))
+              "the other tab's title is in the inactive colour"))))))
+
+(deftest a-press-on-a-tab-chooses-it
+  (with-coppice (compositor :width 400 :height 300 :workspace-count 1)
+    (apply-rule-config compositor
+                       "(decoration :border-width 0 :bar :always :bar-height 20
+  :tab-max-width 100 :tab-gap 4)")
+    (let* ((frame (two-tabs-in-one-frame compositor))
+           (shown (coppice:frame-shown-client frame)))
+      (coppice:apply-layout compositor)
+      (let* ((tabs (coppice:frame-tab-layout frame (coppice:frame-decoration frame)
+                                             0 0 400 300))
+             (other (first (remove shown tabs :key #'first))))
+        (destructuring-bind (client tab-x tab-y tab-width tab-height text) other
+          (declare (ignore text))
+          (cf:inject-pointer-motion compositor (+ tab-x 10) (+ tab-y 8))
+          (ok (eq t (cf:inject-pointer-button compositor :left :pressed))
+              "the press is the bar's, not the client's")
+          (cf:inject-pointer-button compositor :left :released)
+          (ok (eq client (coppice:frame-shown-client frame))
+              "the tab the press landed on is shown")
+          (ok (eq client (coppice:workspace-focused
+                          (coppice:current-workspace compositor)))
+              "and the group focuses that client")
+          (ok (eq client (first (cf:compositor-focus-stack compositor)))
+              "and the keyboard is on it"))))))
+
+(deftest tabs-narrow-so-that-all-of-them-fit
+  (with-coppice (compositor :width 400 :height 300 :workspace-count 1)
+    (apply-rule-config compositor
+                       "(decoration :border-width 0 :bar :always :bar-height 20
+  :tab-max-width 200 :tab-gap 2)")
+    (let* ((group (coppice:current-workspace compositor)))
+      (fake-window compositor)
+      (let ((frame (coppice:workspace-frame-of
+                    group (first (coppice:workspace-windows group)))))
+      (dotimes (index 5)
+        (fake-window compositor :title (format nil "window ~D" (1+ index))))
+      ;; Put every window in the one frame: a tab strip, not six tiles.
+      (dolist (window (coppice:workspace-windows group))
+        (unless (member window (coppice:frame-stack frame) :test #'eq)
+          (coppice:workspace-add-window group window :frame frame)))
+      (coppice:apply-layout compositor)
+      (let* ((tabs (coppice:frame-tab-layout frame (coppice:frame-decoration frame)
+                                             0 0 400 300))
+             (last (car (last tabs))))
+        (ok (= 6 (length tabs)) "six clients are six tabs")
+        (ok (= 1 (length (remove-duplicates (mapcar #'fourth tabs))))
+            "they are all the same width")
+        (ok (<= (+ (second last) (fourth last)) 400)
+            "and the last one ends inside the bar"))))))
+
+(deftest a-client-that-decorates-itself-loses-the-bar
+  (with-coppice (compositor :width 400 :height 300 :workspace-count 1)
+    (apply-rule-config compositor
+                       "(decoration :border-width 0 :bar :auto :bar-height 20)")
+    (multiple-value-bind (surface node toplevel)
+        (fake-window compositor :app-id "csd" :title "its own bar")
+      (declare (ignore node))
+      (coppice:apply-layout compositor)
+      (cf:inject-pointer-motion compositor 350 250)
+      (cf:render-frame compositor)
+      (ok (equal '(0 20) (node-position surface))
+          "a client with no preference gets the bar and is placed below it")
+      (ok (loop for x below 200
+                thereis (= #xFFFFFFFF (cf:frame-pixel compositor x 8)))
+          "and the bar says its title")
+      (setf (srv:xdg-toplevel-decoration-mode toplevel) :client-side)
+      (srv:toplevel-decoration-mode-changed surface toplevel :client-side)
+      (cf:render-frame compositor)
+      (ok (equal '(0 0) (node-position surface))
+          "a client that draws its own decorations gets the row back")
+      (ok (not (loop for x below 200
+                     thereis (= #xFFFFFFFF (cf:frame-pixel compositor x 8))))
+          "and the compositor's bar, title and all, is gone")
+      (setf (srv:xdg-toplevel-decoration-mode toplevel) :server-side)
+      (srv:toplevel-decoration-mode-changed surface toplevel :server-side)
+      (cf:render-frame compositor)
+      (ok (equal '(0 20) (node-position surface))
+          "asking for server-side decorations brings the bar back"))))
+
+(deftest the-bar-mode-outranks-the-clients-preference
+  (with-coppice (compositor :width 400 :height 300 :workspace-count 1)
+    (apply-rule-config compositor
+                       "(decoration :border-width 0 :bar :always :bar-height 20)")
+    (multiple-value-bind (surface node toplevel)
+        (fake-window compositor :app-id "csd" :title "mine")
+      (declare (ignore node))
+      (setf (srv:xdg-toplevel-decoration-mode toplevel) :client-side)
+      (coppice:apply-layout compositor)
+      (ok (equal '(0 20) (node-position surface))
+          ":always draws the bar even for a client that decorates itself")))
+  (with-coppice (compositor :width 400 :height 300 :workspace-count 1)
+    (apply-rule-config compositor
+                       "(decoration :border-width 0 :bar :never :bar-height 20)")
+    (multiple-value-bind (surface node)
+        (fake-window compositor :app-id "ssd" :title "theirs")
+      (declare (ignore node))
+      (coppice:apply-layout compositor)
+      (ok (equal '(0 0) (node-position surface))
+          ":never leaves even a server-side client the whole frame"))))
+
+(deftest the-compositor-offers-decoration-negotiation
+  (with-coppice (compositor :width 320 :height 240 :workspace-count 1)
+    (let ((global (find "zxdg_decoration_manager_v1"
+                        (srv:display-globals (cf:compositor-display compositor))
+                        :key #'srv:global-interface :test #'string=)))
+      (ok global "the decoration manager is a global")
+      (ok (= 1 (srv:global-version global)) "advertised at version 1"))))
+
 (deftest a-configured-radius-rounds-the-frame-corners
   (with-coppice (compositor :width 400 :height 300 :workspace-count 1)
     (apply-rule-config compositor

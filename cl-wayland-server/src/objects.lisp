@@ -319,6 +319,30 @@ Its only state is bookkeeping the protocol asks for: the live xdg_surfaces it
 created, so that destroying it early is reported as defunct_surfaces, and the
 pings it is waiting on, so that a pong can be matched to a ping."))
 
+(defclass zxdg-decoration-manager-v1 (resource)
+  ()
+  (:documentation
+   "zxdg_decoration_manager_v1: the global a client binds to ask for server-side
+decorations.
+
+The manager holds no state of its own; the preference lives on the toplevel, which
+outlives the decoration object, and the decision lives in the compositor."))
+
+(defclass zxdg-toplevel-decoration-v1 (resource)
+  ((toplevel :initarg :toplevel :initform nil
+             :accessor zxdg-toplevel-decoration-v1-toplevel)
+   (manager :initarg :manager :initform nil
+            :accessor zxdg-toplevel-decoration-v1-manager)
+   ;; True once a mode has been configured for this object; a v1 client may not
+   ;; attach a buffer before the first configure.
+   (configured-p :initform nil :accessor zxdg-toplevel-decoration-v1-configured-p))
+  (:documentation
+   "zxdg_toplevel_decoration_v1: one toplevel's decoration negotiation.
+
+The object is the client's handle on the question; the answer -- the mode in force and
+whether the client has asked for one -- is kept on the TOPLEVEL, so destroying the
+handle does not lose the preference."))
+
 (defclass xdg-surface (resource)
   ((surface :initarg :surface :initform nil :accessor xdg-surface-surface)
    (wm-base :initarg :wm-base :initform nil :accessor xdg-surface-wm-base)
@@ -388,7 +412,14 @@ of an unnoticed mistake."))
    ;; stacking order ("a newly created xdg_popup will be stacked on top of all
    ;; previously created xdg_popup surfaces associated with the same xdg_toplevel"),
    ;; and it is what makes "not the topmost popup" answerable.
-   (popups :initform nil :accessor xdg-toplevel-popups))
+   (popups :initform nil :accessor xdg-toplevel-popups)
+   ;; The decoration object this toplevel has, if any, and the decoration mode it
+   ;; asked for: NIL for no preference, :CLIENT-SIDE or :SERVER-SIDE.  The mode
+   ;; outlives the decoration object, because a client that destroys and recreates
+   ;; its decoration keeps its preference (xdg-decoration v2's rule, applied to v1
+   ;; as well because it is the sensible reading).
+   (decoration :initform nil :accessor xdg-toplevel-decoration)
+   (decoration-mode :initform nil :accessor xdg-toplevel-decoration-mode))
   (:documentation
    "xdg_toplevel: a window.
 

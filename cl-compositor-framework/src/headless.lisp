@@ -215,9 +215,10 @@ different one."))
   (:documentation
    "A whole compositor over an in-memory target, not an output behind one.
 
-It owns a display offering wl_compositor, wl_shm, wl_output, xdg_wm_base, a seat and
-wl_data_device_manager, a target of WIDTH x HEIGHT layout coordinates at SCALE device
-pixels each, a scene, the surfaces committed to it, and one frame clock.  A caller
+It owns a display offering wl_compositor, wl_shm, wl_output, xdg_wm_base,
+xdg-decoration, a seat and wl_data_device_manager, a target of WIDTH x HEIGHT layout
+coordinates at SCALE device pixels each, a scene, the surfaces committed to it, and one
+frame clock.  A caller
 reads the output through COMPOSITOR-WIDTH, COMPOSITOR-HEIGHT and COMPOSITOR-SCALE, the
 pixels through FRAME-PIXEL and FRAME-OCTETS, and the frame's accounting through
 COMPOSITOR-FRAME-CHANGE, COMPOSITOR-CLIENT-DAMAGE, COMPOSITOR-BACKGROUND-BOUNDS and
@@ -360,6 +361,14 @@ global stays at version 3 rather than naming a device that does not exist."
                                        (setf (compositor-shells compositor)
                                              (cons resource
                                                    (compositor-shells compositor)))))
+    ;; Server-side decoration negotiation.  A client that binds it can ask for the
+    ;; compositor's frames or its own; one that never binds it has no preference, and
+    ;; the policy default applies.  The compositor is told through
+    ;; TOPLEVEL-DECORATION-MODE-CHANGED, which is a no-op here.
+    (srv:add-global display
+                    :interface "zxdg_decoration_manager_v1"
+                    :version 1
+                    :resource-class 'srv:zxdg-decoration-manager-v1)
     ;; The seat is advertised at version 4: capabilities and name, keymap and
     ;; repeat_info, pointer and keyboard events.  The keymap is generated from the
     ;; framework's own table, so nothing here links libxkbcommon.

@@ -533,7 +533,7 @@ rectangle the frame was given."
     (dolist (rect rects)
       (destructuring-bind (frame frame-x frame-y frame-width frame-height) rect
         (multiple-value-bind (content-x content-y content-width content-height)
-            (frame-content-rect (or (frame-decoration frame) +plain-decoration+)
+            (frame-content-rect (frame-drawing-decoration frame)
                                 frame-x frame-y frame-width frame-height)
           (dolist (client (frame-stack frame))
             (place-window client content-x content-y content-width content-height

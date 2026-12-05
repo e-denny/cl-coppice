@@ -689,9 +689,11 @@ the arrow, or the shape the pointer would have without a drag, comes back."
   (update-cursor-shape (floating-grab-compositor grab)))
 
 (defmethod cf:on-pointer-button ((compositor coppice-compositor) button state)
-  "Super and the left button drag a floating window or a boundary; everything else is the client's.
+  "A press on a tab chooses it; otherwise Super and the left button drag a window or a boundary.
 
-A press on a floating window moves it, or resizes it from the edge or corner it landed
+A press on a tab is the bar's: it selects the client whose tab it landed on, whether or
+not a modifier is held, because the bar is chrome rather than a client's pixels.  A press
+on a floating window moves it, or resizes it from the edge or corner it landed
 on; a floating window is drawn over the tiles, so it hears the press before a boundary
 line behind it does.  A press on a boundary line resizes the two sides as before.  The
 press that starts a drag is consumed, and so is the release: the grab owns the pointer
@@ -699,6 +701,16 @@ until then, which is why a client never sees a press it should not act on.  A pr
 is on neither, or without the modifier, takes the framework's path -- focus what is
 under the pointer and let the client hear the click.  A drag-and-drop in flight owns the
 pointer, so the press belongs to the drag that is carrying something."
+  ;; A press on a tab is chrome's, before any gesture: it chooses the tab the pointer
+  ;; names, the same operation a key does, and the client never sees the click.
+  (when (and (eq button :left) (eq state :pressed)
+             (not (srv:data-drag-active-p (cf:compositor-seat compositor))))
+    (multiple-value-bind (frame client)
+        (tab-at compositor (cf:compositor-cursor-x compositor)
+                (cf:compositor-cursor-y compositor))
+      (when frame
+        (select-tab frame client compositor)
+        (return-from cf:on-pointer-button t))))
   (prog1
       (if (and (eq button :left) (eq state :pressed)
                (not (srv:data-drag-active-p (cf:compositor-seat compositor)))

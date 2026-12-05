@@ -10078,9 +10078,10 @@ but no card was programmed.
 ## D163 -- A frame is drawn: a border with a colour and a radius, and one bar that is a title or a tab strip
 
 **Date:** 2026-12-04
-**Status:** accepted and implemented in part: the `(decoration ...)` section with per-rule
-overrides, the content inset, the rounded border and background in the active and inactive
-colours, and the title bar; tabs, tab clicks and `zxdg_decoration_manager_v1` remain.
+**Status:** implemented: the `(decoration ...)` section with per-rule overrides, the content
+inset, the rounded border and background in the active and inactive colours, the title bar,
+the tab strip with click-to-select, and `zxdg_decoration_manager_v1` negotiation behind
+`:bar :auto`.  Rich text and window buttons remain out of the slice, as this record says.
 **Slice:** borders, corner radius, title bars and tab strips, all configured by the user
 
 D144 made a frame the unit of arrangement: a stack of clients with one shown, so one

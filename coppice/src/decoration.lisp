@@ -203,14 +203,82 @@ width: the border is beside it, not over it."
                       (+ y border))))
       (list inner-x bar-y inner-width bar-height))))
 
-(defun frame-title-text (frame)
-  "The text FRAME's bar shows: its shown client's title, else its application id, else \"\".
+(defun client-decoration-title (client)
+  "CLIENT's title, else its application id, else the empty string.
 
 The title is what a person reads, and the application id is the honest second choice: a
-client that sets no title still says what it is.  An empty frame answers the empty
-string, which is a bar with no text rather than a bar with nothing to say."
-  (let ((client (frame-shown-client frame)))
-    (or (and client (cf:window-title client)) "")))
+client that sets no title still says what it is."
+  (or (and client (cf:window-title client)) ""))
+
+(defun frame-title-text (frame)
+  "The text FRAME's bar shows for its shown client.
+
+An empty frame answers the empty string, which is a bar with no text rather than a bar
+with nothing to say."
+  (client-decoration-title (frame-shown-client frame)))
+
+(defun client-prefers-client-side-decoration-p (client)
+  "True when CLIENT told the compositor it draws its own window decorations.
+
+A client that never bound zxdg_decoration_manager_v1, or bound it and asked for nothing,
+has no preference and answers NIL: the compositor's default applies."
+  (let* ((shell (and client (srv:surface-shell-surface client)))
+         (toplevel (and shell (srv:xdg-surface-role shell))))
+    (and (typep toplevel 'srv:xdg-toplevel)
+         (eq (srv:xdg-toplevel-decoration-mode toplevel) :client-side))))
+
+(defun frame-drawing-decoration (frame)
+  "The decoration FRAME draws with: its own, unless its shown client draws its own chrome.
+
+A frame whose bar mode is :AUTO consults the client's decoration negotiation: a client
+that asked for client-side decorations draws its own title bar, so the frame draws the
+border and no bar, and the client gets the whole frame content.  A client that never
+asked has no preference, and a bar with a title is the better default.  :ALWAYS and
+:NEVER do not consult the client at all.  The answer changes the content inset as well as
+the drawing, which is why the layout asks this and not only the bar."
+  (let ((decoration (or (frame-decoration frame) +plain-decoration+)))
+    (if (and (eq (decoration-bar decoration) :auto)
+             (client-prefers-client-side-decoration-p (frame-shown-client frame)))
+        (decoration-over decoration (list :bar :never))
+        decoration)))
+
+(defun frame-tab-clients (frame)
+  "The clients FRAME shows as tabs: its stack when it holds more than one, else NIL.
+
+One client is a title, several are a tab strip (D163); a frame with none is an empty slot
+with a bar and no text."
+  (let ((stack (frame-stack frame)))
+    (and (> (length stack) 1) (copy-list stack))))
+
+(defun frame-tab-layout (frame decoration x y width height)
+  "The tabs FRAME's bar shows, as a list of (CLIENT X Y WIDTH HEIGHT TEXT).
+
+X, Y, WIDTH and HEIGHT are the frame's outer rectangle and DECORATION its values.  A
+frame with fewer than two clients answers NIL: its bar is a title, not a strip.  The tabs
+share the bar's inner width -- each as wide as its natural text size, capped by
+TAB-MAX-WIDTH, or equally narrowed when they would not all fit -- separated by TAB-GAP
+and truncated with an ellipsis to fit.  The same list is what is drawn and what a press
+is tested against, so a tab cannot look one width and be clicked at another."
+  (let ((clients (frame-tab-clients frame)))
+    (when (and clients (decoration-bar-drawn-p decoration))
+      (let* ((bar (frame-bar-rect decoration x y width height))
+             (gap (max 0 (decoration-tab-gap decoration)))
+             (max-width (max 1 (decoration-tab-max-width decoration)))
+             (count (length clients))
+             (room (- (third bar) (* 2 +bar-text-padding+)
+                      (* gap (1- count))))
+             (natural (floor (max 0 room) count))
+             (tab-width (max 1 (min max-width natural)))
+             (text-room (max 0 (- tab-width (* 2 +bar-text-padding+))))
+             (bar-y (second bar))
+             (bar-height (fourth bar)))
+        (loop for client in clients
+              for index from 0
+              for tab-x = (+ (first bar) +bar-text-padding+
+                             (* index (+ tab-width gap)))
+              collect (list client tab-x bar-y tab-width bar-height
+                            (font:truncate-text (client-decoration-title client)
+                                                text-room)))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; The nodes a frame draws
@@ -220,15 +288,19 @@ string, which is a bar with no text rather than a bar with nothing to say."
   "The scene nodes one frame draws its decoration with.
 
 BACKGROUND is the rounded rectangle behind the frame's contents; BORDER is the same
-rectangle stroked, the frame's visible edge; TITLE is the text node in the bar.  ANCHOR
-is the client node the block is placed beneath, so the block follows the tab the frame
-shows.  RECT, ACTIVE, VISIBLE and DECORATION are the values the last drawing used, which
-is what lets a commit redraw a bar without being told the frame's geometry again.  SCENE
-is the scene the nodes belong to."
+rectangle stroked, the frame's visible edge; TITLE is the text node a one-client bar
+draws; TABS is an alist from client to that client's text node, used when the frame holds
+several; HIGHLIGHT is the accent under the shown tab.  ANCHOR is the client node the
+block is placed beneath, so the block follows the tab the frame shows.  RECT, ACTIVE,
+VISIBLE and DECORATION are the values the last drawing used, which is what lets a commit
+redraw a bar without being told the frame's geometry again.  SCENE is the scene the nodes
+belong to."
   (scene nil)
   (background nil)
   (border nil)
   (title nil)
+  (tabs nil)
+  (highlight nil)
   (anchor nil)
   (rect nil)
   (active nil)
@@ -238,13 +310,15 @@ is the scene the nodes belong to."
 (defun make-frame-decoration-nodes (scene)
   "The nodes a frame draws with in SCENE, created but not yet placed.
 
-One background shape, one border shape and one text node for the bar, all one pixel
-square until the first drawing sizes them.  Returns the node record."
+One background shape, one border shape, one text node for a title and one accent for the
+shown tab, all one pixel square until the first drawing sizes them.  Tab text nodes are
+created as the frame's stack grows.  Returns the node record."
   (%make-frame-decoration-nodes
    :scene scene
    :background (scene:make-rect-node 1 1 0)
    :border (scene:make-rect-node 1 1 0 :thickness 1)
-   :title (scene:make-text-node "")))
+   :title (scene:make-text-node "")
+   :highlight (scene:make-rect-node 1 1 0)))
 
 (defun decoration-nodes (frame scene)
   "FRAME's decoration nodes in SCENE, creating them on first use."
@@ -260,9 +334,11 @@ client is what makes a border belong to the window it surrounds: a client raised
 click takes its decoration with it only as far as the block's own place in the stack
 allows, and a tab that is not shown has no decoration of its own.  Returns NODES."
   (let* ((scene (frame-decoration-nodes-scene nodes))
-         (ordered (list (frame-decoration-nodes-background nodes)
-                        (frame-decoration-nodes-border nodes)
-                        (frame-decoration-nodes-title nodes))))
+         (ordered (append (list (frame-decoration-nodes-background nodes)
+                                (frame-decoration-nodes-border nodes)
+                                (frame-decoration-nodes-title nodes))
+                          (mapcar #'cdr (frame-decoration-nodes-tabs nodes))
+                          (list (frame-decoration-nodes-highlight nodes)))))
     ;; Beneath a node is inserted immediately before it, so the order of insertion is
     ;; the order of drawing; with no anchor each insertion goes to the bottom, which
     ;; means the block is placed in reverse.
@@ -286,6 +362,32 @@ least one pixel, because a node with no size has nothing to draw.  Returns NODE.
         (scene:node-visible-p node) (and visible t))
   node)
 
+(defun ensure-tab-node (nodes client)
+  "NODES' text node for CLIENT, creating it when the frame's stack grew.
+
+Returns two values: the node, and true when it was made now.  A node is kept for each
+client so that rotating tabs reuses the rasters instead of allocating one per drawing."
+  (let ((entry (assoc client (frame-decoration-nodes-tabs nodes) :test #'eq)))
+    (if entry
+        (values (cdr entry) nil)
+        (let ((node (scene:make-text-node "")))
+          (push (cons client node) (frame-decoration-nodes-tabs nodes))
+          (values node t)))))
+
+(defun prune-tab-nodes (nodes clients)
+  "Drop NODES' text nodes for clients CLIENTS no longer holds.
+
+Returns true when one was removed, which means the block has to be placed again."
+  (let ((kept '())
+        (removed nil))
+    (dolist (entry (frame-decoration-nodes-tabs nodes))
+      (if (member (car entry) clients :test #'eq)
+          (push entry kept)
+          (progn (scene:scene-remove-node (cdr entry))
+                 (setf removed t))))
+    (setf (frame-decoration-nodes-tabs nodes) (nreverse kept))
+    removed))
+
 (defun sync-frame-decoration (scene frame x y width height
                               &key (decoration (or (frame-decoration frame)
                                                    +plain-decoration+))
@@ -295,13 +397,16 @@ least one pixel, because a node with no size has nothing to draw.  Returns NODE.
 
 DECORATION is the frame's values, ACTIVE says whether the frame holds the keyboard and
 therefore which colours are used, and VISIBLE says whether the frame is on screen.  The
-frame's background, four border rectangles and bar text are created on first use and
-then moved, resized, recoloured or hidden, so the nodes outlive a layout change and the
-scene's own diff repaints only what changed.  Returns FRAME."
+frame's background, border, bar text and tab accent are created on first use and then
+moved, resized, recoloured or hidden, so the nodes outlive a layout change and the
+scene's own diff repaints only what changed.  A frame with several clients draws one tab
+per client, the shown one accented and the rest in the inactive title colour.  Returns
+FRAME."
   (let* ((nodes (decoration-nodes frame scene))
          (background (frame-decoration-nodes-background nodes))
          (border-node (frame-decoration-nodes-border nodes))
          (title (frame-decoration-nodes-title nodes))
+         (highlight (frame-decoration-nodes-highlight nodes))
          (anchor (let ((client (frame-shown-client frame)))
                    (and client (cf:surface-scene-node client))))
          (border (max 0 (decoration-border-width decoration)))
@@ -312,42 +417,98 @@ scene's own diff repaints only what changed.  Returns FRAME."
                                 (decoration-background-active decoration)
                                 (decoration-background-inactive decoration)))
          (radius (max 0 (decoration-radius decoration)))
-         (bar (frame-bar-rect decoration x y width height)))
+         (bar (frame-bar-rect decoration x y width height))
+         (tabs (frame-tab-layout frame decoration x y width height))
+         (shown (frame-shown-client frame))
+         (created (or (prune-tab-nodes nodes (mapcar #'first tabs))
+                      (not (eq anchor (frame-decoration-nodes-anchor nodes)))
+                      (null (scene:node-parent background)))))
     (setf (frame-decoration-nodes-scene nodes) scene
           (frame-decoration-nodes-decoration nodes) decoration
           (frame-decoration-nodes-rect nodes) (list x y width height)
           (frame-decoration-nodes-active nodes) active
           (frame-decoration-nodes-visible nodes) visible)
-    (unless (and (eq anchor (frame-decoration-nodes-anchor nodes))
-                 (scene:node-parent background))
-      (place-decoration-nodes nodes anchor))
     (set-decoration-rect background x y width height background-colour visible
                          :radius radius)
     (set-decoration-rect border-node x y width height border-colour
                          (and visible (plusp border))
                          :radius radius :thickness border)
-    (if (and visible bar)
-        (let* ((padding +bar-text-padding+)
-               (room (max 0 (- (third bar) (* 2 padding))))
-               (text (font:truncate-text (frame-title-text frame) room))
-               (colour (if active
-                           (decoration-title-colour-active decoration)
-                           (decoration-title-colour-inactive decoration))))
-          (setf (scene:text-node-text title) text
-                (scene:text-node-colour title) colour)
-          (scene:set-node-position
-           title
-           (+ (first bar) padding)
-           (+ (second bar) (max 0 (floor (- (fourth bar) (font:text-height)) 2))))
-          (setf (scene:node-visible-p title) (and (plusp (length text)) t)))
-        (progn
-          (setf (scene:text-node-text title) ""
-                (scene:node-visible-p title) nil)))
+    ;; The text nodes have to exist before the block is placed, and the block has to be
+    ;; placed before anything is positioned: placing it puts its nodes at the anchor,
+    ;; which is the origin until the drawing below moves them.
+    (dolist (tab tabs)
+      (destructuring-bind (client tab-x tab-y tab-width tab-height text) tab
+        (declare (ignore tab-x tab-y tab-width tab-height text))
+        (multiple-value-bind (node made) (ensure-tab-node nodes client)
+          (declare (ignore node))
+          (when made (setf created t)))))
+    (when created
+      (place-decoration-nodes nodes anchor))
+    (dolist (tab tabs)
+      (destructuring-bind (client tab-x tab-y tab-width tab-height text) tab
+        (declare (ignore tab-width))
+        (multiple-value-bind (node made) (ensure-tab-node nodes client)
+          (declare (ignore made))
+          (setf (scene:text-node-text node) text
+                (scene:text-node-colour node)
+                (if (and active (eq client shown))
+                    (decoration-title-colour-active decoration)
+                    (decoration-title-colour-inactive decoration)))
+          (scene:set-node-position node (+ tab-x +bar-text-padding+)
+                                   (+ tab-y (max 0 (floor (- tab-height
+                                                             (font:text-height))
+                                                          2))))
+          (setf (scene:node-visible-p node) (and visible (plusp (length text)))))))
+    (let ((shown-tab (find shown tabs :key #'first :test #'eq)))
+      (if (and visible bar shown-tab)
+          (destructuring-bind (client tab-x tab-y tab-width tab-height text) shown-tab
+            (declare (ignore client text))
+            (set-decoration-rect highlight tab-x
+                                  (if (eq (decoration-bar-position decoration) :bottom)
+                                      tab-y
+                                      (- (+ tab-y tab-height) 2))
+                                  tab-width 2 border-colour t))
+          (setf (scene:node-visible-p highlight) nil)))
+    (if tabs
+        (setf (scene:node-visible-p title) nil)
+        (if (and visible bar)
+            (let* ((padding +bar-text-padding+)
+                   (room (max 0 (- (third bar) (* 2 padding))))
+                   (text (font:truncate-text (frame-title-text frame) room))
+                   (colour (if active
+                               (decoration-title-colour-active decoration)
+                               (decoration-title-colour-inactive decoration))))
+              (setf (scene:text-node-text title) text
+                    (scene:text-node-colour title) colour)
+              (scene:set-node-position
+               title
+               (+ (first bar) padding)
+               (+ (second bar) (max 0 (floor (- (fourth bar) (font:text-height)) 2))))
+              (setf (scene:node-visible-p title) (and (plusp (length text)) t)))
+            (progn
+              (setf (scene:text-node-text title) ""
+                    (scene:node-visible-p title) nil))))
     ;; The bar's own rectangle is not a node: the frame's background is already the
     ;; colour behind it, and the text is drawn on that.  A frame with a bar and no
     ;; client therefore still shows the bar's colour and border, which is what makes an
     ;; empty slot visible before it is filled.
     frame))
+
+(defun frame-tab-at (frame x y)
+  "The client whose tab in FRAME contains the point X, Y, or NIL.
+
+The bars that can be pressed are the ones that were drawn, so the answer is computed from
+the rectangle and decoration the last drawing used: an undrawn frame has no tabs to hit."
+  (let* ((nodes (frame-decoration-nodes frame))
+         (rect (and nodes (frame-decoration-nodes-rect nodes)))
+         (decoration (and nodes (frame-decoration-nodes-decoration nodes))))
+    (when (and nodes rect decoration (frame-decoration-nodes-visible nodes))
+      (destructuring-bind (rx ry rw rh) rect
+        (dolist (tab (frame-tab-layout frame decoration rx ry rw rh))
+          (destructuring-bind (client tx ty tw th text) tab
+            (declare (ignore text))
+            (when (and (<= tx x) (< x (+ tx tw)) (<= ty y) (< y (+ ty th)))
+              (return-from frame-tab-at client))))))))
 
 (defun frame-decoration-title (frame)
   "The text node FRAME's bar draws, or NIL before the frame has been drawn.
@@ -364,9 +525,11 @@ Hiding is a frame that a hidden group owns: the nodes keep their place and size 
 showing the group again draws them where they were.  Returns FRAME."
   (let ((nodes (frame-decoration-nodes frame)))
     (when nodes
-      (dolist (node (list (frame-decoration-nodes-background nodes)
-                          (frame-decoration-nodes-border nodes)
-                          (frame-decoration-nodes-title nodes)))
+      (dolist (node (append (list (frame-decoration-nodes-background nodes)
+                                  (frame-decoration-nodes-border nodes)
+                                  (frame-decoration-nodes-title nodes)
+                                  (frame-decoration-nodes-highlight nodes))
+                            (mapcar #'cdr (frame-decoration-nodes-tabs nodes))))
         (when node
           (setf (scene:node-visible-p node) nil))))
     frame))
@@ -379,10 +542,13 @@ picture and not for the scene: an invisible node stays in the draw list, so a se
 that closes and reopens windows would collect them.  Idempotent.  Returns FRAME."
   (let ((nodes (frame-decoration-nodes frame)))
     (when nodes
-      (dolist (node (list (frame-decoration-nodes-background nodes)
-                          (frame-decoration-nodes-border nodes)
-                          (frame-decoration-nodes-title nodes)))
+      (dolist (node (append (list (frame-decoration-nodes-background nodes)
+                                  (frame-decoration-nodes-border nodes)
+                                  (frame-decoration-nodes-title nodes)
+                                  (frame-decoration-nodes-highlight nodes))
+                            (mapcar #'cdr (frame-decoration-nodes-tabs nodes))))
         (when node (scene:scene-remove-node node)))
+      (setf (frame-decoration-nodes-tabs nodes) nil)
       (setf (frame-decoration-nodes frame) nil)))
   frame)
 

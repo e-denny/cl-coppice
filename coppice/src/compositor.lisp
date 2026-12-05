@@ -250,6 +250,51 @@ have changed.  Returns a DECORATION."
         (decoration-over base overrides)
         base)))
 
+(defun frame-workspace (frame &optional (compositor *compositor*))
+  "The group FRAME belongs to in COMPOSITOR, or NIL when it belongs to none.
+
+A frame is a leaf of one group's tree or one of its floating frames, so the first group
+that holds it is the answer."
+  (when (and frame compositor)
+    (dolist (output (compositor-outputs compositor))
+      (dolist (region (region-leaves (first (output-regions output))))
+        (dolist (group (coerce (region-groups region) 'list))
+          (when (or (member frame (container-frames (workspace-frames group))
+                            :test #'eq)
+                    (member frame (workspace-floating-frames group) :test #'eq))
+            (return-from frame-workspace group)))))))
+
+(defun tab-at (compositor x y)
+  "The frame and client whose tab in COMPOSITOR contains X, Y; two values or NIL.
+
+Only the groups a region is showing are tested, because a hidden group's bar is hidden
+and a press there is a press on whatever is actually drawn.  The tab rectangles are the
+ones the bar was drawn with, so a tab cannot look one width and be clicked at another."
+  (dolist (output (compositor-outputs compositor))
+    (dolist (region (region-leaves (first (output-regions output))))
+      (let ((selection (region-selection region)))
+        (when selection
+          (dolist (frame (append (container-frames (workspace-frames selection))
+                                 (workspace-floating-frames selection)))
+            (let ((client (frame-tab-at frame x y)))
+              (when client
+                (return-from tab-at (values frame client))))))))))
+
+(defun select-tab (frame client &optional (compositor *compositor*))
+  "Show CLIENT's tab in FRAME, give it the keyboard and return CLIENT.
+
+This is the operation ROTATE-FRAME performs, chosen by the tab a press landed on: the
+frame shows that client, the group remembers it as focused, the client is told it is
+activated, and the screen is laid out again so the bar's colours follow.  Returns NIL
+when CLIENT is not one of FRAME's tabs."
+  (let ((group (frame-workspace frame compositor)))
+    (when (and group client (member client (frame-stack frame) :test #'eq))
+      (frame-show-client frame client)
+      (workspace-note-focus group client)
+      (cf:focus-surface compositor (and (live-window-p client) client))
+      (apply-layout compositor)
+      client)))
+
 (defun window-frame (window &optional (compositor *compositor*))
   "The frame WINDOW is a member of in COMPOSITOR, or NIL.
 
@@ -767,7 +812,7 @@ COMPOSITOR defaults to *COMPOSITOR*.  Returns COMPOSITOR."
                                              base)))
                         (setf (frame-decoration frame) decoration)
                         (sync-frame-decoration scene frame x y width height
-                                               :decoration decoration
+                                               :decoration (frame-drawing-decoration frame)
                                                :active (and client (eq client focused))
                                                :visible t))))
                   (dolist (frame (append (container-frames (workspace-frames group))
@@ -1092,6 +1137,23 @@ group, layout or floating placement (PLACE-NEW-WINDOW).  Returns its scene node.
           (cf:raise-window-with-popups compositor shown)))
       (cf:request-frame compositor))
     node))
+
+(defmethod srv:toplevel-decoration-mode-changed ((surface cf:cf-surface) toplevel mode)
+  "A client has asked for server-side or client-side decorations: lay the frame out again.
+
+The bar the frame draws and the rectangle its client occupies both depend on the answer,
+so the screen is laid out again rather than only redrawn: a client that switches to its
+own header bar gains the row the compositor's bar was using, and a client that switches
+back loses it.  The client sees the new size in the configure that layout sends.  TOPLEVEL
+and MODE describe what changed; the window is what identifies the frame."
+  (declare (ignore toplevel mode))
+  (prog1 (call-next-method)
+    (let ((compositor *compositor*))
+      (when compositor
+        (let ((frame (window-frame surface compositor)))
+          (when frame
+            (setf (frame-decoration frame) (decoration-for-window surface compositor))
+            (apply-layout compositor)))))))
 
 (defmethod cf:on-surface-commit ((compositor coppice-compositor) surface)
   "Redraw the bar of SURFACE's frame: the client may have changed its title.

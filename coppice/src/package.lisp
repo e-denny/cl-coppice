@@ -106,6 +106,9 @@ on a VT -- and START/STOP own the lifetime of both.")
    #:compositor-decoration
    #:sync-decorations
    #:window-frame
+   #:frame-workspace
+   #:tab-at
+   #:select-tab
    #:compositor-cursor-shape
    #:set-cursor-shape
    #:cursor-image
@@ -324,7 +327,12 @@ on a VT -- and START/STOP own the lifetime of both.")
    #:frame-content-rect
    #:frame-bar-rect
    #:frame-title-text
+   #:frame-tab-clients
+   #:frame-tab-layout
+   #:frame-tab-at
    #:frame-decoration-title
+   #:frame-drawing-decoration
+   #:client-prefers-client-side-decoration-p
    #:sync-frame-decoration
    #:hide-frame-decoration
    #:resync-frame-decoration

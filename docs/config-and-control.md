@@ -726,8 +726,10 @@ scrolling column is consumed or expelled.
 **Status:** design accepted and implemented in part.  The `(decoration ...)` section and its
 per-rule overrides are checked like every other section; the content inset, the rounded
 border in the active or inactive colour, the rounded background and the title bar are
-drawn.  Tabs in the bar, tab clicks, `zxdg_decoration_manager_v1` and Pango-shaped text are
-still to come, and the bitmap font draws the title meanwhile.
+drawn; a frame with several clients draws a tab strip whose tabs are clicked to select
+the client they name; and `zxdg_decoration_manager_v1` is negotiated, so `:bar :auto`
+follows the client's answer.  Pango-shaped text is the remaining item, and the bitmap
+font draws titles meanwhile.
 
 A frame is the unit of decoration, because it is the unit of arrangement: one client is a
 window, several are tabs, and empty is a slot.  Its outer rectangle comes from the layout;
@@ -760,8 +762,11 @@ same helper, so the border is part of where a window is.
   the rest use the inactive ones.  A focus change damages two borders and two bars, not the
   screen.
 - **`:bar :auto`** draws a bar for a client that asks for server-side decoration and none
-  for one that draws its own; `:always` and `:never` override that.  The border is
-  independent: a client-side decoration still gets the frame's border unless its width is 0.
+  for one that draws its own; `:always` and `:never` override that.  A client that never
+  binds the manager has no preference and gets the bar.  The compositor agrees with the
+  mode a client requests rather than overriding it, because decorating a client that has
+  drawn its own header bar draws two.  The border is independent: a client-side decoration
+  still gets the frame's border unless its width is 0.
 - **Per-rule overrides.**  Every key above is also a `(rule ...)` key, and the first matching
   rule wins (D157).  A rule with `:border-width 0` and `:radius 0` is a borderless window.
 - **Rounded corners** apply to the frame's background and border: the background is a rounded

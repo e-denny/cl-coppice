@@ -24,6 +24,7 @@ Not a libwayland-server binding: the wire format and the object model are ours."
                (:file "src/surface")
                (:file "src/region")
                (:file "src/xdg-shell")
+               (:file "src/xdg-decoration")
                (:file "src/seat")
                (:file "src/events")
                (:file "src/data-device")

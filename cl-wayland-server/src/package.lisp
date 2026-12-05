@@ -328,6 +328,22 @@ transitions and error replies the protocol requires.")
                 #:+wl-shm-error-invalid-fd+
                 #:+wl-shm-pool-error-invalid-format+
                 #:+wl-shm-pool-error-invalid-stride+)
+  ;; xdg-decoration's requests and events, from its own generated package.  The
+  ;; manager and decoration objects are in OBJECTS.LISP and the state machine in
+  ;; XDG-DECORATION.LISP.
+  (:import-from #:xdg-decoration-unstable-v1
+                #:zxdg-decoration-manager-v1.destroy
+                #:zxdg-decoration-manager-v1.get-toplevel-decoration
+                #:zxdg-toplevel-decoration-v1.destroy
+                #:zxdg-toplevel-decoration-v1.set-mode
+                #:zxdg-toplevel-decoration-v1.unset-mode
+                #:+zxdg-toplevel-decoration-v1-configure+
+                #:+zxdg-toplevel-decoration-v1-error-unconfigured-buffer+
+                #:+zxdg-toplevel-decoration-v1-error-already-constructed+
+                #:+zxdg-toplevel-decoration-v1-error-orphaned+
+                #:+zxdg-toplevel-decoration-v1-error-invalid-mode+
+                #:+zxdg-toplevel-decoration-v1-mode-client-side+
+                #:+zxdg-toplevel-decoration-v1-mode-server-side+)
   ;; xdg-shell has its own protocol XML, so its requests live in a generated
   ;; package of their own.  This server implements version 1 of it; see
   ;; XDG-SHELL.LISP for the state machine and the objects.
@@ -630,6 +646,13 @@ transitions and error replies the protocol requires.")
    #:xdg-toplevel-mapped-p
    #:xdg-toplevel-closed-p
    #:xdg-toplevel-popups
+   ;; Decorations: the manager, the handle and the preference it negotiates.
+   #:zxdg-decoration-manager-v1
+   #:zxdg-toplevel-decoration-v1
+   #:zxdg-toplevel-decoration-v1-toplevel
+   #:xdg-toplevel-decoration
+   #:xdg-toplevel-decoration-mode
+   #:toplevel-decoration-mode-changed
    ;; Popups and positioners: where a popup goes, and when it is dismissed.
    #:xdg-positioner
    #:xdg-popup
