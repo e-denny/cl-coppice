@@ -430,6 +430,17 @@ override this method."
    ;; compositor owns asks for (D159).
    (cursor-image-hotspot-x :initform 0 :accessor scene-cursor-image-hotspot-x)
    (cursor-image-hotspot-y :initform 0 :accessor scene-cursor-image-hotspot-y)
+   ;; The image for a cursor shape the *client* named (cursor-shape-v1), if any,
+   ;; and where its hotspot sits.  It is a third picture beside the client's
+   ;; surface and the compositor's own image: the client asked for a named shape,
+   ;; the compositor drew the pixels, and a gesture the compositor owns may still
+   ;; override it.  NIL CURSOR-SHAPE means no named shape is in force.
+   (cursor-shape :initform nil :accessor scene-cursor-shape)
+   (cursor-shape-octets :initform nil :accessor scene-cursor-shape-octets)
+   (cursor-shape-width :initform 0 :accessor scene-cursor-shape-width)
+   (cursor-shape-height :initform 0 :accessor scene-cursor-shape-height)
+   (cursor-shape-hotspot-x :initform 0 :accessor scene-cursor-shape-hotspot-x)
+   (cursor-shape-hotspot-y :initform 0 :accessor scene-cursor-shape-hotspot-y)
    (cursor-override-p :initform nil :accessor scene-cursor-override-p)
    ;; Layout coordinate -> device pixel.  The tree, its positions, its sizes and
    ;; everything the compositor decides stay in layout coordinates; this is the
@@ -463,6 +474,23 @@ other nodes.  Returns the scene."
                                 :height +cursor-height+)))
     (make-instance 'scene :width width :height height :scale scale
                           :root root :overlay overlay :cursor cursor)))
+
+(defun set-scene-cursor-shape-image (scene shape octets width height
+                                      &key hotspot-x hotspot-y)
+  "Make SHAPE's image the named cursor SCENE draws for the client.
+
+SHAPE is the keyword the client named, or NIL to withdraw the shape; OCTETS,
+WIDTH and HEIGHT describe the compositor's picture for it, and HOTSPOT-X and
+HOTSPOT-Y default to 0.  The shape is drawn after a client's cursor surface and
+before the compositor's own image, so a gesture that sets CURSOR-OVERRIDE-P still
+wins.  Passing NIL as SHAPE clears the stored pixels.  Returns SCENE."
+  (setf (scene-cursor-shape scene) shape
+        (scene-cursor-shape-octets scene) (if shape octets nil)
+        (scene-cursor-shape-width scene) (if shape (or width 0) 0)
+        (scene-cursor-shape-height scene) (if shape (or height 0) 0)
+        (scene-cursor-shape-hotspot-x scene) (if shape (or hotspot-x 0) 0)
+        (scene-cursor-shape-hotspot-y scene) (if shape (or hotspot-y 0) 0))
+  scene)
 
 (defun set-scene-cursor-image (scene octets width height &key hotspot-x hotspot-y)
   "Make OCTETS, WIDTH x HEIGHT layout pixels, the pointer image SCENE draws itself.
@@ -971,6 +999,24 @@ resampled to some other size; it stays an arrow."
                             collect (surface-local-rect-to-device
                                      rect x y scale layout-width layout-height)))
             :cursor-p t))))
+      ((and (not (scene-cursor-override-p scene))
+            (scene-cursor-shape scene)
+            (scene-cursor-visible-p scene))
+       (%make-draw-item
+        :node cursor
+        :kind :image
+        :x (scale-coordinate (- (node-x cursor)
+                                (scene-cursor-shape-hotspot-x scene))
+                             scale)
+        :y (scale-coordinate (- (node-y cursor)
+                                (scene-cursor-shape-hotspot-y scene))
+                             scale)
+        :width (scale-length (scene-cursor-shape-width scene) scale)
+        :height (scale-length (scene-cursor-shape-height scene) scale)
+        :octets (scene-cursor-shape-octets scene)
+        :source-width (scene-cursor-shape-width scene)
+        :source-height (scene-cursor-shape-height scene)
+        :cursor-p t))
       ((and (scene-cursor-visible-p scene) (node-visible-p cursor))
        (%make-draw-item
         :node cursor

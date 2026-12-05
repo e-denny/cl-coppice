@@ -53,6 +53,7 @@
     wayland.test.layer-shell
     wayland.test.idle-inhibit
     wayland.test.presentation-time
+    wayland.test.cursor-shape
     wayland.test.tinywl
     wayland.test.coppice
     wayland.test.windows

@@ -642,7 +642,10 @@ Protocols (PLAN §6 "phase 6" rows)
 - [ ] `wl_compositor` v4 (`damage_buffer`): waybar and swaybg bind version 4 and refuse
       version 3, so a real bar needs this before layer rules can be exercised with one
 - [ ] `xdg-output`, `fractional-scale`, `viewporter`
-- [ ] `cursor-shape-v1`, `keyboard-shortcuts-inhibit`
+- [x] `cursor-shape-v1` (D169): the manager and per-pointer device, the enter-serial
+      and focus gates, version-gated shapes, and a table of framework-drawn pictures
+      with the scene's gesture override still winning; the tablet half is refused
+- [ ] `keyboard-shortcuts-inhibit`
 - [x] `idle-inhibit` (D167): the manager and inhibitor state, surface-lifetime handling,
       and `cf:idle-inhibited-p`; the idle timer that will consult it is the session item
       below, because there is no timeout or lock flow yet

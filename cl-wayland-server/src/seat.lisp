@@ -308,7 +308,8 @@ the client that owns the new surface hear enter.  Returns the serial used."
       (when surface
         (dolist (pointer (seat-pointer-for-client seat (resource-client surface)))
           (wl-pointer.enter pointer serial surface x y)
-          (setf (pointer-surface pointer) surface))))
+          (setf (pointer-enter-serial pointer) serial
+                (pointer-surface pointer) surface))))
     serial))
 
 ;;; ---------------------------------------------------------------------------
@@ -471,9 +472,11 @@ here).  Until an enter arrives the pointer is simply blank."
       ;; this guard here.
       (let ((focus (seat-pointer-focus seat)))
         (when (and focus (eq (resource-client focus) client))
-          (wl-pointer.enter pointer (display-next-serial (seat-display seat))
-                            focus (seat-pointer-x seat) (seat-pointer-y seat))
-          (setf (pointer-surface pointer) focus)))
+          (let ((serial (display-next-serial (seat-display seat))))
+            (wl-pointer.enter pointer serial
+                              focus (seat-pointer-x seat) (seat-pointer-y seat))
+            (setf (pointer-enter-serial pointer) serial
+                  (pointer-surface pointer) focus))))
       pointer)))
 
 (defmethod wl-seat.get-keyboard ((binding seat-resource))
@@ -581,6 +584,12 @@ were a window."
         (pointer-cursor-hotspot-x pointer) hotspot-x
         (pointer-cursor-hotspot-y pointer) hotspot-y
         (pointer-cursor-serial pointer) serial)
+  ;; A surface and a named shape are two answers to the same question, so naming
+  ;; one withdraws the other.  The announcement is for a compositor that draws the
+  ;; shape and has to go back to the client's surface.
+  (when (pointer-cursor-shape pointer)
+    (setf (pointer-cursor-shape pointer) nil))
+  (pointer-cursor-shape-changed pointer nil)
   (seat-cursor-changed (pointer-seat pointer) pointer surface)
   (log-message :debug "client ~D: cursor ~:[hidden~;surface ~D at ~D,~D~] (serial ~D)"
                (client-id (resource-client pointer))
@@ -601,7 +610,14 @@ is cleared."
   (dolist (binding (seat-bindings (pointer-seat pointer)))
     (setf (seat-resource-pointers binding)
           (remove pointer (seat-resource-pointers binding))))
-  (setf (pointer-surface pointer) nil))
+  ;; The cursor-shape devices made for this pointer become inert; their ids stay
+  ;; legal so the client can still destroy them.
+  (dolist (device (pointer-cursor-shape-devices pointer))
+    (setf (wp-cursor-shape-device-v1-pointer device) nil))
+  (setf (pointer-cursor-shape-devices pointer) nil
+        (pointer-surface pointer) nil
+        (pointer-cursor-surface pointer) nil
+        (pointer-cursor-shape pointer) nil))
 
 ;;; ---------------------------------------------------------------------------
 ;;; wl_keyboard

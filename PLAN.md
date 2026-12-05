@@ -976,6 +976,9 @@ gone; the control surface is exported functions plus a small eval channel.
   a shared CLOCK_MONOTONIC timestamp, discard on supersession or unmap, and `sync_output`
   naming the output the surface was shown on.  Refresh, retrace sequence and hardware
   flags are zero until a backend can report them.
+  *Landed (D169):* `cursor-shape-v1` at version 2 -- a per-pointer device, the latest-enter
+  and focus gates, version-gated CSS shape names, and framework-drawn pictures for them;
+  the tablet-tool half is refused because no tablet protocol exists.
 - **Data device:** clipboard, primary selection, drag and drop with serial validation.
   *Landed early (D64):* `wl_data_device_manager` v3 -- the selection, offers and DnD -- because
   GDK refuses to bind a seat without it, which cost every GTK client its keyboard.

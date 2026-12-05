@@ -440,6 +440,15 @@ transitions and error replies the protocol requires.")
                 #:+wp-presentation-feedback-sync-output+
                 #:+wp-presentation-feedback-presented+
                 #:+wp-presentation-feedback-discarded+)
+  ;; Named cursor shapes.  The objects are in OBJECTS.LISP and the state machine
+  ;; in CURSOR-SHAPE.LISP; the picture is a compositor answer.
+  (:import-from #:cursor-shape-v1
+                #:wp-cursor-shape-manager-v1.destroy
+                #:wp-cursor-shape-manager-v1.get-pointer
+                #:wp-cursor-shape-manager-v1.get-tablet-tool-v2
+                #:wp-cursor-shape-device-v1.destroy
+                #:wp-cursor-shape-device-v1.set-shape
+                #:+wp-cursor-shape-device-v1-error-invalid-shape+)
   ;; xdg-shell has its own protocol XML, so its requests live in a generated
   ;; package of their own.  This server implements version 1 of it; see
   ;; XDG-SHELL.LISP for the state machine and the objects.
@@ -775,6 +784,14 @@ transitions and error replies the protocol requires.")
    #:add-presentation-global
    #:presentation-sync-outputs
    #:presentation-refresh
+   ;; Named cursor shapes: the manager, the device and the shape enum.
+   #:wp-cursor-shape-manager-v1
+   #:wp-cursor-shape-device-v1
+   #:wp-cursor-shape-manager-v1-devices
+   #:wp-cursor-shape-device-v1-manager
+   #:wp-cursor-shape-device-v1-pointer
+   #:add-cursor-shape-manager-global
+   #:+cursor-shape-version+
    #:+presentation-version+
    #:+presentation-clock-id+
    ;; Popups and positioners: where a popup goes, and when it is dismissed.
@@ -869,6 +886,10 @@ transitions and error replies the protocol requires.")
    #:pointer-cursor-hotspot-x
    #:pointer-cursor-hotspot-y
    #:pointer-cursor-serial
+   #:pointer-enter-serial
+   #:pointer-cursor-shape
+   #:pointer-cursor-shape-devices
+   #:pointer-cursor-shape-changed
    #:keyboard
    #:keyboard-seat
    #:keyboard-surface

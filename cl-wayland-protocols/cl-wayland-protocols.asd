@@ -28,7 +28,9 @@ system is written by hand."
        (:module "staging"
         :components
         ((:module "ext-data-control"
-          :components ((:wayland-protocol "ext-data-control-v1")))))
+          :components ((:wayland-protocol "ext-data-control-v1")))
+         (:module "cursor-shape"
+          :components ((:wayland-protocol "cursor-shape-v1")))))
        (:module "unstable"
         :components
         ((:module "xdg-decoration"

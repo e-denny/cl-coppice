@@ -382,6 +382,10 @@ global stays at version 3 rather than naming a device that does not exist."
     ;; this compositor answers from the frame that drew them, naming the output the
     ;; client bound.  The protocol state machine is the server's.
     (srv:add-presentation-global display)
+    ;; Named cursor shapes: a client names a CSS cursor and this compositor draws its
+    ;; own picture for it.  The state machine is the server's; the art is
+    ;; CURSOR-SHAPE.LISP.
+    (srv:add-cursor-shape-manager-global display)
     ;; The seat is advertised at version 4: capabilities and name, keymap and
     ;; repeat_info, pointer and keyboard events.  The keymap is generated from the
     ;; framework's own table, so nothing here links libxkbcommon.
@@ -655,6 +659,23 @@ before it names it, at which point nothing here can know yet."
           thereis (loop for pointer in (srv:seat-resource-pointers binding)
                         thereis (eq (srv:pointer-cursor-surface pointer) surface)))))
 
+(defmethod srv:pointer-cursor-shape-changed ((pointer srv:pointer) shape)
+  "A client named a cursor shape; ask for the frame that shows it.
+
+The scene asks for the shape each frame, so there is nothing to store here, but a
+shape can be set without a motion or a commit: the request itself is the only event
+that says the pointer's picture changed.  The compositor is found through the
+focused surface, because the protocol only accepts a shape while the pointer is over
+the client's own surface.  SHAPE is ignored beyond that."
+  (declare (ignore shape))
+  (let* ((seat (srv:pointer-seat pointer))
+         (focus (srv:seat-pointer-focus seat))
+         (owner (and focus (srv:surface-owner focus)))
+         (compositor (and (typep owner 'cf-compositor)
+                          (cf-compositor-headless owner))))
+    (when compositor (request-frame compositor)))
+  nil)
+
 (defmethod srv:seat-cursor-changed ((seat srv:seat) pointer (surface cf-surface))
   "Record that SURFACE is a cursor image, and take back any node it already has.
 
@@ -893,6 +914,24 @@ to the client the pointer is over."
                                       (srv:pointer-cursor-hotspot-y pointer))))))))
   nil)
 
+(defun seat-pointer-cursor-shape (seat)
+  "The named cursor shape the focused client last set, or NIL.
+
+Only a shape belonging to the client that owns the pointer focus counts, for the
+same reason a surface image does: every client may keep a shape installed, and the
+only one that means anything is the one the pointer is over.  Returns a keyword such
+as :TEXT, or NIL."
+  (let ((focus (srv:seat-pointer-focus seat)))
+    (when focus
+      (let ((client (srv:resource-client focus)))
+        (loop for binding in (srv:seat-bindings seat)
+              do (loop for pointer in (srv:seat-resource-pointers binding)
+                       when (and (eq client (srv:resource-client pointer))
+                                 (srv:pointer-cursor-shape pointer))
+                         do (return-from seat-pointer-cursor-shape
+                              (srv:pointer-cursor-shape pointer)))))))
+  nil)
+
 (defun sync-cursor-image (compositor)
   "Point the scene's cursor at the image the focused client has installed.
 
@@ -901,8 +940,14 @@ client may name an image and never commit anything, and a client that hides its 
 sends nothing at all.  So the frame path asks instead of being told.  That is one
 comparison per frame, and it cannot go stale the way a missed event would: a motion
 always produces the next frame, and the next frame is the one that would have shown the
-wrong picture."
-  (let ((scene (compositor-scene compositor)))
+wrong picture.
+
+Two pictures are asked for: the surface wl_pointer.set_cursor named, and the shape
+cursor-shape-v1 named.  They replace each other in the protocol, and the scene keeps
+them apart because a shape's pixels are the compositor's and a gesture the compositor
+owns may still override it."
+  (let ((scene (compositor-scene compositor))
+        (changed nil))
     (multiple-value-bind (surface hotspot-x hotspot-y)
         (seat-pointer-cursor-image (compositor-seat compositor))
       (unless (and (eq surface (scene:scene-cursor-surface scene))
@@ -911,7 +956,19 @@ wrong picture."
         (setf (scene:scene-cursor-surface scene) surface
               (scene:scene-cursor-hotspot-x scene) (or hotspot-x 0)
               (scene:scene-cursor-hotspot-y scene) (or hotspot-y 0))
-        (setf (compositor-dirty-p compositor) t)))))
+        (setf changed t)))
+    (let ((shape (seat-pointer-cursor-shape (compositor-seat compositor))))
+      (unless (eq shape (scene:scene-cursor-shape scene))
+        (if shape
+            (multiple-value-bind (octets width height shape-x shape-y)
+                (cursor-shape-image shape)
+              (scene:set-scene-cursor-shape-image scene shape octets width height
+                                                  :hotspot-x shape-x
+                                                  :hotspot-y shape-y))
+            (scene:set-scene-cursor-shape-image scene nil nil 0 0))
+        (setf changed t)))
+    (when changed
+      (setf (compositor-dirty-p compositor) t))))
 
 (defun sync-hardware-cursor (compositor)
   "Ask the backend to put the pointer where the scene says it is: :PLANE or :SCENE.

@@ -664,7 +664,17 @@ two separately identified objects."))
    ;; animation, and a gate needs it as proof that the client received the enter
    ;; that invited the request, which is otherwise invisible from the server's
    ;; side.
-   (cursor-serial :initform nil :accessor pointer-cursor-serial))
+   (cursor-serial :initform nil :accessor pointer-cursor-serial)
+   ;; The serial of the latest wl_pointer.enter this object was sent.  A cursor
+   ;; shape request names the enter that invited it, so this is what set_shape
+   ;; compares against; the set_cursor serial above is a different request.
+   (enter-serial :initform nil :accessor pointer-enter-serial)
+   ;; The named cursor shape the client last set, or NIL when the last request
+   ;; named a surface instead.  set_cursor and set_shape replace each other.
+   (cursor-shape :initform nil :accessor pointer-cursor-shape)
+   ;; The wp_cursor_shape_device_v1 objects made for this pointer.  They become
+   ;; inert when the pointer dies, so the pointer keeps the list.
+   (cursor-shape-devices :initform nil :accessor pointer-cursor-shape-devices))
   (:documentation
    "wl_pointer: enter, leave, motion, button and axis for one client.
 
@@ -1027,6 +1037,38 @@ the protocol says destroying the manager does not affect objects it made."))
 The object delivers exactly one event, presented or discarded, and that event is
 its destructor.  It is armed by the feedback request and bound to a commit by
 SURFACE-COMMIT-NOTED; the compositor's presentation of that commit answers it."))
+
+;;; ---------------------------------------------------------------------------
+;;; Named cursor shapes
+;;;
+;;; wp_cursor_shape_manager_v1 hands a client a wp_cursor_shape_device_v1 for one
+;;; wl_pointer.  The device is the client's handle: set_shape names one of the
+;;; protocol's enumerated cursors, and the compositor draws its own picture for
+;;; it.  The requested shape lives on the pointer, beside the cursor surface that
+;;; wl_pointer.set_cursor names, because a pointer draws exactly one image and the
+;;; two requests replace each other.
+;;; ---------------------------------------------------------------------------
+
+(defclass wp-cursor-shape-manager-v1 (resource)
+  ((devices :initform nil :accessor wp-cursor-shape-manager-v1-devices))
+  (:documentation
+   "wp_cursor_shape_manager_v1: the global a client binds to use named cursors.
+
+The manager remembers the devices it made only so destroying it can unlink them.
+A device survives its manager, as the objects a Wayland manager creates generally
+do."))
+
+(defclass wp-cursor-shape-device-v1 (resource)
+  ((manager :initarg :manager :initform nil
+            :accessor wp-cursor-shape-device-v1-manager)
+   (pointer :initarg :pointer :initform nil
+            :accessor wp-cursor-shape-device-v1-pointer))
+  (:documentation
+   "wp_cursor_shape_device_v1: one pointer's handle on the named-cursor protocol.
+
+The device becomes inert when its wl_pointer is destroyed; set_shape on an inert
+device is ignored rather than refused.  Destroying the device leaves the cursor
+shape in force, as the protocol says."))
 
 ;;; A role object that is not an xdg_surface has no xdg role.  The framework asks
 ;;; every surface's role object whether it is a window, and a layer surface is a

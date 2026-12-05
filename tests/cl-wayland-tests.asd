@@ -69,6 +69,7 @@
                              (:file "layer-shell")
                              (:file "idle-inhibit")
                              (:file "presentation-time")
+                             (:file "cursor-shape")
                              (:file "tinywl")
                              (:file "coppice")
                              (:file "windows")

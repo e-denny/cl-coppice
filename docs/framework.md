@@ -808,6 +808,20 @@ target has no vertical retrace to report; a DRM backend can answer `presentation
 and later claim hardware timing.  Occlusion is not modelled, so a mapped surface that is
 drawn is answered even if another window covers it.
 
+**cursor-shape-v1**: a manager hands a client a device for one `wl_pointer`;
+`set_shape` names one of the CSS cursors, and the compositor draws its own picture instead
+of accepting a cursor surface.  The state is on the pointer, beside the surface
+`wl_pointer.set_cursor` names, because the two requests replace each other.  A request is
+ignored unless its serial is the latest `wl_pointer.enter` and the pointer is over the
+client's own surface; a value the device's version does not define is `invalid_shape`.
+The server (`cl-wayland-server/src/cursor-shape.lisp`) announces
+`pointer-cursor-shape-changed`; the framework's `src/cursor-shape.lisp` draws the default
+pictures, and the scene keeps a named-shape image beside the client's surface and the
+compositor's gesture image, with the gesture override still winning.  The tablet-tool half
+of the manager is refused: this server has no tablet protocol.  Not every CSS name has
+unique art -- aliases share the nearest picture -- and a compositor with its own theme is
+expected to replace the default.
+
 **data-device**: sources/offers with mime types, `set_selection`/`set_primary_selection`
 serial validation, DnD with `enter`/`motion`/`drop`/`leave` and cursor surfaces, and the
 awkward part — offers must be created on the target client's connection, not the source's.
@@ -836,6 +850,7 @@ ranges, initial events and the protocol set to compile:
    (wlr-layer-shell   :version 4)
    (idle-inhibit      :version 1)
    (presentation-time :version 3)
+   (cursor-shape      :version 2)
    (xdg-decoration    :version 1)
    …))
 ```

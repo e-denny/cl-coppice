@@ -184,10 +184,13 @@ What exists:
   (D167).  Presentation-time feedback is armed by the next commit and answered by the
   frame that paints it with a shared CLOCK_MONOTONIC timestamp -- or discarded when a
   newer commit, an unmap or a destroyed surface supersedes it -- and names the output the
-  surface was shown on (D168).  A session is headless, nested inside another compositor,
-  or on a VT: `coppice:main` nests by default when WAYLAND_DISPLAY names a live
-  compositor, and `--headless`/`--nested`/`--drm` choose explicitly. A new window joins the
-  focused region's selected group and is tiled
+  surface was shown on (D168).  `cursor-shape-v1` lets a client name an I-beam, a resize
+  arrow or one of the other CSS cursors, gated by the latest pointer enter and the client's
+  own surface, and the framework draws the picture while a coppice gesture can still
+  override it (D169).  A session is headless, nested inside another compositor, or on a VT:
+  `coppice:main` nests by default when WAYLAND_DISPLAY names a live compositor, and
+  `--headless`/`--nested`/`--drm` choose explicitly. A new window joins the focused
+  region's selected group and is tiled
   unless a `(rule ...)` sends it elsewhere -- a rule matches the client's application id or
   title and names a region, a group, a layout or a floating frame, and the first match wins
   (D157) -- Alt+j and Alt+k walk the windows, Alt along with 1-9 switches group, a closed

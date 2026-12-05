@@ -609,6 +609,12 @@ Policy stays outside: this package knows nothing about seats, toplevels or focus
    #:scene-cursor-surface
    #:scene-cursor-hotspot-x
    #:scene-cursor-hotspot-y
+   #:scene-cursor-shape
+   #:scene-cursor-shape-octets
+   #:scene-cursor-shape-width
+   #:scene-cursor-shape-height
+   #:scene-cursor-shape-hotspot-x
+   #:scene-cursor-shape-hotspot-y
    #:client-cursor-usable-p
    #:scene-add-node
    #:scene-place-node-below
@@ -680,7 +686,8 @@ Policy stays outside: this package knows nothing about seats, toplevels or focus
    #:+cursor-width+
    #:+cursor-height+
    #:make-cursor-image
-   #:set-scene-cursor-image))
+   #:set-scene-cursor-image
+   #:set-scene-cursor-shape-image))
 
 (defpackage #:cf.grab
   (:use #:cl)
@@ -1391,6 +1398,7 @@ the INJECT-* calls stand in for an input device.")
    #:compositor-cursor-x
    #:compositor-cursor-y
    #:seat-pointer-cursor-image
+   #:cursor-shape-image
    #:sync-cursor-image
    #:sync-hardware-cursor
    #:compositor-cursor-visible-p
@@ -1716,6 +1724,7 @@ START-SWITCHER; ADVANCE-SWITCHER lets its own policy move the selection.")
                 #:compositor-cursor-x
                 #:compositor-cursor-y
                 #:seat-pointer-cursor-image
+                #:cursor-shape-image
                 #:sync-cursor-image
                 #:compositor-cursor-visible-p
                 #:compositor-cursor-mover
@@ -1891,6 +1900,7 @@ defines it.")
    #:compositor-cursor-x
    #:compositor-cursor-y
    #:seat-pointer-cursor-image
+   #:cursor-shape-image
    #:sync-cursor-image
    #:sync-hardware-cursor
    #:compositor-cursor-visible-p

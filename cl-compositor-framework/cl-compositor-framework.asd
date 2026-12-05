@@ -20,6 +20,7 @@ scene graph, seat and focus policy, and the shell protocol state machines."
                (:file "src/font")
                (:file "src/text")
                (:file "src/scene")
+               (:file "src/cursor-shape")
                (:file "src/grab")
                (:file "src/keybindings")
                (:file "src/xkb")
