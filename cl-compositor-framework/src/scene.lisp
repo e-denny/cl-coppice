@@ -579,19 +579,26 @@ Idempotent: a node that has no parent is left alone.  Returns NODE."
   node)
 
 (defun scene-order-nodes (scene nodes anchor)
-  "Make NODES one contiguous run of SCENE's root children, in the order given.
+  "Make NODES one contiguous run among ANCHOR's siblings, in the order given.
 
-ANCHOR is one of NODES and already a root child; the run takes ANCHOR's place, so
-the order of everything else is unchanged.  A surface's node is placed by the
-compositor's policy, and this is what gathers its sub-surfaces around it without
-moving the window: the node stays where it was and the children are inserted just
-before or just after it.  Nodes that are somewhere else are taken out of their
-parent first.  Returns NODES."
-  (let ((root (scene-root scene)))
+ANCHOR is one of NODES and already has a parent; the run takes ANCHOR's place in
+that parent's children, so the order of everything else is unchanged.  The parent is
+whatever holds the anchor -- the scene's root for a window, the scene's overlay for a
+lock surface -- which is what lets a sub-surface of either be gathered around it
+without the caller knowing which.  A surface's node is placed by the compositor's
+policy, and this is what gathers its sub-surfaces around it without moving the
+window: the node stays where it was and the children are inserted just before or
+just after it.  Nodes that are somewhere else are taken out of their parent and
+adopted by ANCHOR's.  Returns NODES."
+  (declare (ignore scene))
+  (let ((parent (node-parent anchor)))
+    (unless parent
+      (return-from scene-order-nodes nodes))
     (dolist (node nodes)
-      (unless (eq (node-parent node) root)
-        (scene-remove-node node)))
-    (let* ((children (node-children root))
+      (unless (eq (node-parent node) parent)
+        (scene-remove-node node)
+        (setf (node-parent node) parent)))
+    (let* ((children (node-children parent))
            (anchor-position (position anchor children :test #'eq)))
       (unless anchor-position
         (return-from scene-order-nodes nodes))
@@ -605,7 +612,7 @@ parent first.  Returns NODES."
                                        (member child nodes :test #'eq))
                                      after))))
         (unless (equal run children)
-          (setf (node-children root) run))))
+          (setf (node-children parent) run))))
     nodes))
 
 (defun node-raised (node)
@@ -1016,7 +1023,8 @@ mapped, and a cursor image is not a window; it is drawn whenever the client has
 put pixels in it."
   (and surface
        (not (resource-destroyed-p surface))
-       (surface-current-buffer surface)))
+       (let ((buffer (surface-current-buffer surface)))
+         (and buffer (srv:buffer-usable-p buffer)))))
 
 (defun make-cursor-item (scene scale)
   "Return the pointer's draw item, or NIL when the frame must not contain one.
@@ -1182,8 +1190,14 @@ than as the body of it."
          (dolist (child (node-children node))
            (setf items (collect-draw-items child x y scale items))))
         ((buffer-node-p node)
-         (let ((surface (buffer-node-surface node)))
-           (when (and surface (surface-mapped-p surface) (surface-current-buffer surface))
+         (let* ((surface (buffer-node-surface node))
+                (buffer (and surface (surface-current-buffer surface))))
+           ;; A client may destroy its wl_buffer and still expect the picture to
+           ;; stay up; the surface retains the pixels until it replaces them, so the
+           ;; question is the buffer's own answer rather than the resource's.
+           (when (and buffer
+                      (srv:buffer-usable-p buffer)
+                      (surface-mapped-p surface))
              (push (make-buffer-item node surface scale) items))))
         ((rect-node-p node)
          (let* ((colour (rect-node-color node))

@@ -60,6 +60,8 @@
     wayland.test.output-protocols
     wayland.test.viewporter
     wayland.test.subsurface
+    wayland.test.damage-buffer
+    wayland.test.buffer-lifetime
     wayland.test.screencopy
     wayland.test.activation-toplevels
     wayland.test.session-lock

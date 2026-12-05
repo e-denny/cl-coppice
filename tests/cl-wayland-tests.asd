@@ -76,6 +76,8 @@
                              (:file "output-protocols")
                              (:file "viewporter")
                              (:file "subsurface")
+                             (:file "damage-buffer")
+                             (:file "buffer-lifetime")
                              (:file "screencopy")
                              (:file "activation-toplevels")
                              (:file "session-lock")

@@ -820,6 +820,8 @@ transitions and error replies the protocol requires.")
    #:surface-input-region
    #:surface-pending-opaque-region
    #:surface-pending-input-region
+   #:surface-buffer-damage
+   #:surface-pending-buffer-damage
    #:surface-shell-check-commit
    #:surface-shell-committed
    #:surface-shell-lost
@@ -863,6 +865,9 @@ transitions and error replies the protocol requires.")
    #:release-surface-buffer
    #:claim-buffer
    #:release-buffer
+   #:retain-buffer
+   #:unretain-buffer
+   #:buffer-usable-p
    #:protocol-error
    #:shm
    #:shm-pool

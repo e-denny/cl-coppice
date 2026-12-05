@@ -263,6 +263,40 @@ nothing and returns NIL; a buffer kind specialises this to send wl_buffer.releas
     (declare (ignore buffer))
     nil))
 
+(defgeneric retain-buffer (buffer)
+  (:documentation
+   "Keep BUFFER's pixels readable while a surface shows them, and return BUFFER.
+
+A surface's current buffer outlives the client's wl_buffer resource: the client may
+destroy it as soon as the compositor has released it and still expect the picture to
+stay on screen, which is exactly what swaylock does.  Retaining is what keeps the
+pixels mapped and any renderer's copy alive past that request; UNRETAIN-BUFFER is
+called when the surface replaces the buffer or dies.  The default does nothing, for a
+buffer kind whose lifetime is its own.")
+  (:method (buffer)
+    buffer))
+
+(defgeneric unretain-buffer (buffer)
+  (:documentation
+   "Stop retaining BUFFER, finishing its destruction if the client is done with it.
+
+Called when a surface no longer shows BUFFER, either because another buffer replaced
+it or because the surface died.  The default does nothing; a kind that counts retains
+finishes the destroy here when the last one goes and the wl_buffer resource is
+already gone.  Returns BUFFER.")
+  (:method (buffer)
+    buffer))
+
+(defgeneric buffer-usable-p (buffer)
+  (:documentation
+   "Whether BUFFER's pixels may still be read by a compositor.
+
+A wl_buffer resource the client destroyed is not usable, unless a surface retains it;
+a buffer that failed to import is not usable either.  The default answers for a plain
+resource: usable until it is destroyed.  Returns a boolean.")
+  (:method (buffer)
+    (not (resource-destroyed-p buffer))))
+
 (defmethod claim-buffer ((buffer shm-buffer))
   (claim-shm-buffer buffer))
 
@@ -335,6 +369,9 @@ Returns NIL."
       (setf (surface-shell-surface surface) nil)
       (surface-shell-lost shell surface)))
   (surface-destroyed surface)
+  (let ((buffer (surface-current-buffer surface)))
+    (when buffer
+      (unretain-buffer buffer)))
   (release-surface-buffer surface)
   (dolist (callback (append (surface-committed-callbacks surface)
                             (surface-pending-frame-callbacks surface)))
@@ -400,6 +437,19 @@ Nothing is clipped here: only the renderer knows the buffer's bounds.  Returns
 SURFACE."
   (push (list (or x 0) (or y 0) (or width 0) (or height 0))
         (surface-pending-damage surface))
+  surface)
+
+(defmethod wl-surface.damage-buffer ((surface surface) x y width height)
+  "Add one damage rectangle in the buffer's own pixels to SURFACE's pending damage.
+
+X, Y, WIDTH and HEIGHT are buffer coordinates: unaffected by the buffer scale and the
+buffer transform, which is why a client that draws with a library that knows neither
+can still say what it repainted.  The rectangle is kept apart from the surface-local
+damage until the commit, because the transform and scale may change in between; the
+compositor converts it then, when those are current.  A rectangle with no area is
+ignored, which is what the protocol's silence about it amounts to.  Returns SURFACE."
+  (when (and (plusp width) (plusp height))
+    (push (list x y width height) (surface-pending-buffer-damage surface)))
   surface)
 
 (defmethod wl-surface.frame ((surface surface))
@@ -506,13 +556,24 @@ SURFACE."
               (surface-mapped-p surface) (and new t)
               (surface-pending-attach-p surface) nil
               (surface-pending-buffer surface) nil)
+        ;; The new buffer becomes the compositor's to read until it is replaced,
+        ;; even if the client destroys the resource meanwhile.
+        (when (and new (not (eq old new)))
+          (retain-buffer new))
         ;; A buffer replaced without ever being presented (two commits in one
         ;; batch) is released here, or the client would wait for it forever.  A
         ;; buffer that *was* presented has been released already and this is a
         ;; no-op.
         (when (and old (not (eq old new)))
+          (unretain-buffer old)
           (release-buffer old))))
     (setf (surface-pending-damage surface) nil)
+    ;; The buffer-coordinate damage becomes current here, alongside the state that
+    ;; says how to read it.  The compositor converts it after this returns.
+    (when (surface-pending-buffer-damage surface)
+      (setf (surface-buffer-damage surface)
+            (nreverse (surface-pending-buffer-damage surface))
+            (surface-pending-buffer-damage surface) nil))
     ;; Regions were copied when they were set (the client may have destroyed the
     ;; wl_region since), so committing only moves the pending copy to current.
     (when (surface-pending-opaque-region-p surface)

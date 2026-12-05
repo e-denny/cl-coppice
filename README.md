@@ -133,7 +133,8 @@ What exists:
   subscribe to logind's `PrepareForSleep` and the session's `Lock`/`Unlock`, including the
   delay inhibitor that makes a sleep wait for the locked frame (D175, D176).  `wl_subcompositor`
   and `wl_subsurface` let a client build one window out of several surfaces, with the
-  protocol's synchronized-commit rule (D177).  What is
+  protocol's synchronized-commit rule (D177), and `wl_compositor` v4's buffer-coordinate
+  damage converts at commit, which is what swaylock binds (D178).  What is
   left of phase 4 is tinywl on DRM and a cursor in the scanout buffer (4d); GPU rendering is
   phase 5.
 - `coppice` — the daily-driver compositor's first slices: a `coppice-compositor` over the
@@ -219,6 +220,9 @@ What exists:
   suspend or a `loginctl lock-session` locks through the same path, and a session with
   no system bus simply has fewer signals (D175).  A sleep is also held by logind until
   the locked frame is on screen, so the machine does not race the lock client (D176).
+  `swaylock` runs as a third-party lock client: `wl_subcompositor` gives it the indicator
+  surface, `wl_compositor` v4 the buffer damage it asks for, and a buffer's pixels now
+  outlive the client's `wl_buffer` while they are on screen (D177, D178).
   A session is
   headless, nested inside another compositor,
   or on a VT:

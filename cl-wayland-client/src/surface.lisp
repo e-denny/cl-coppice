@@ -155,6 +155,20 @@ usable.  Returns the request description from SEND-REQUEST."
   (send-request surface (interface-request (proxy-interface surface) 2)
                 x y width height))
 
+(defmethod wl-surface.damage-buffer ((surface surface) x y width height)
+  "Add a damage rectangle in SURFACE's buffer pixels to its pending damage.
+
+X, Y, WIDTH and HEIGHT are buffer coordinates, unaffected by the buffer scale and the
+buffer transform, which is what makes this the request a drawing library can answer
+without knowing either.  It accumulates with any surface-local damage until the
+commit; the compositor turns both into one space after that.  A rectangle with no
+area is ignored.  Signals DESTROYED-PROXY when SURFACE is no longer usable, and the
+compositor refuses it below wl_compositor version 4.  Returns the request description
+from SEND-REQUEST."
+  (check-live surface)
+  (send-request surface (interface-request (proxy-interface surface) 9)
+                x y width height))
+
 (defmethod wl-surface.frame ((surface surface))
   "Request a frame callback for SURFACE and return the new CALLBACK proxy.
 

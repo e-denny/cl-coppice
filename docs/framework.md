@@ -36,7 +36,7 @@ decomposition is the part worth copying.
 | `cf.switcher` | (none) | 3i | the visible Alt+Tab overlay over the focus stack, a picture and a title per row (D51, D52) |
 | `cf.output` | `wlr_output` | 2 | mode/scale/transform state, commit, frame scheduling |
 | `cf.util.output-layout` | `wlr_output_layout` | 2 | arrangement in layout coordinates |
-| `cf.types.compositor`, `.surface`, `.region` | `wlr_compositor`, `wlr_surface` | 2 | core protocol objects + surface state machine |
+| `cf.types.compositor`, `.surface`, `.region` | `wlr_compositor`, `wlr_surface` | 2 | core protocol objects + surface state machine; advertised at version 4, so `damage_buffer` is converted at commit and a buffer a surface still shows outlives its resource (D178) |
 | `cf.types.output` | `wlr_output` protocol side | 2 | `wl_output`, `zxdg_output_v1` |
 | `cf.types.seat`, `.cursor` | `wlr_seat`, `wlr_cursor` | 3 | focus, capabilities, pointer/keyboard/touch, cursor |
 | `cf.types.xdg-shell` | `wlr_xdg_shell` | 3 | policy over the v1 state machine in `cl-wayland-server`; popups and positioners in 3f (D44) |

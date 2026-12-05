@@ -208,25 +208,58 @@ copy.")
     (declare (ignore buffer))
     nil))
 
-(defun destroy-shm-buffer (buffer)
-  "Drop BUFFER's reference to its pool, unmapping the pool if it was the last.
+(defun finish-shm-buffer (buffer)
+  "Finish destroying BUFFER once neither the client nor a surface needs it.
 
-wl_shm_pool.destroy may arrive immediately after create_buffer, since the
-protocol says a buffer keeps its pool alive; in practice the mapping belongs to
-the buffers, and the last one out turns off the lights."
-  ;; First, while the buffer is still whole: a renderer's cache of these pixels
-  ;; is released by a method on BUFFER-DESTROYED, which reads the buffer's size,
-  ;; format and cache list.  The mapping outlives every buffer in its pool, so
-  ;; even a method that looked at the pixels would read live ones.
-  (buffer-destroyed buffer)
-  (let ((pool (shm-buffer-pool buffer)))
-    (setf (shm-pool-buffers pool)
-          (remove buffer (shm-pool-buffers pool)))
-    ;; The pool object is gone and this was its last buffer: nobody can see the
-    ;; pixels again.
-    (when (and (resource-destroyed-p pool)
-               (null (shm-pool-buffers pool)))
-      (release-shm-pool-mapping pool))))
+The wl_buffer resource may go while a surface still shows the pixels: a client is
+allowed to destroy a released buffer, and the picture it put on screen must not
+vanish with it.  So the resource's destroy is a note, and the real work -- releasing
+a renderer's copy, unmapping the pool if the pool object is gone too -- happens when
+RETAINED reaches zero.  Idempotent, because both the resource and the last surface
+can arrive in either order.  Returns BUFFER."
+  (when (and (resource-destroyed-p buffer)
+             (not (shm-buffer-finished-p buffer))
+             (zerop (shm-buffer-retained buffer)))
+    (setf (shm-buffer-finished-p buffer) t)
+    ;; While the buffer is still whole: a renderer's cache of these pixels is
+    ;; released by a method on BUFFER-DESTROYED, which reads the buffer's size,
+    ;; format and cache list.  The mapping outlives every buffer in its pool, so
+    ;; even a method that looked at the pixels would read live ones.
+    (buffer-destroyed buffer)
+    (let ((pool (shm-buffer-pool buffer)))
+      (setf (shm-pool-buffers pool)
+            (remove buffer (shm-pool-buffers pool)))
+      (when (and (resource-destroyed-p pool)
+                 (null (shm-pool-buffers pool)))
+        (release-shm-pool-mapping pool))))
+  buffer)
+
+(defun destroy-shm-buffer (buffer)
+  "BUFFER's id is gone; finish it unless a surface still shows its pixels.
+
+wl_shm_pool.destroy may arrive immediately after create_buffer, since the protocol
+says a buffer keeps its pool alive; in practice the mapping belongs to the buffers,
+and the last one out turns off the lights.  A buffer a surface is still showing is
+only marked here, and FINISH-SHM-BUFFER completes it when the surface moves on."
+  (log-message :debug "client ~D: buffer ~D destroyed~:[~;, still shown~]"
+               (client-id (resource-client buffer)) (resource-id buffer)
+               (plusp (shm-buffer-retained buffer)))
+  (finish-shm-buffer buffer))
+
+(defmethod retain-buffer ((buffer shm-buffer))
+  "A surface is showing BUFFER: keep its pixels mapped; returns BUFFER."
+  (incf (shm-buffer-retained buffer))
+  buffer)
+
+(defmethod unretain-buffer ((buffer shm-buffer))
+  "A surface stopped showing BUFFER: finish it if its id is already gone."
+  (when (plusp (shm-buffer-retained buffer))
+    (decf (shm-buffer-retained buffer)))
+  (finish-shm-buffer buffer))
+
+(defmethod buffer-usable-p ((buffer shm-buffer))
+  "A destroyed buffer is still readable while a surface retains it."
+  (not (shm-buffer-finished-p buffer)))
 
 (defun destroy-shm-pool (pool)
   "Release POOL's descriptor, and its mapping when it has no buffers left.
@@ -236,6 +269,9 @@ goes here because the mapping does not need it, while the mapping stays until
 the last buffer that points into it is destroyed.  Closing it early is not just
 tidiness: a client that destroys its pool and keeps drawing has no business
 keeping a descriptor alive in our process."
+  (log-message :debug "client ~D: pool ~D destroyed with ~D buffer~:P"
+               (client-id (resource-client pool)) (resource-id pool)
+               (length (shm-pool-buffers pool)))
   (when (>= (shm-pool-fd pool) 0)
     (close-fd (shm-pool-fd pool))
     (setf (shm-pool-fd pool) -1))
@@ -335,6 +371,9 @@ or a crash, so they all run before a pointer exists."
             (shm-buffer-height buffer) height
             (shm-buffer-stride buffer) stride
             (shm-buffer-format buffer) format)
+      (log-message :debug "client ~D: buffer ~D in pool ~D, ~Dx~D"
+                   (client-id client) (resource-id buffer) (resource-id pool)
+                   width height)
       (push buffer (shm-pool-buffers pool))
       buffer)))
 

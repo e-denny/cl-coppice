@@ -287,6 +287,13 @@ output can change while a client is bound to it."))
    (pending-x :initform 0 :accessor surface-pending-x)
    (pending-y :initform 0 :accessor surface-pending-y)
    (pending-damage :initform nil :accessor surface-pending-damage)
+   ;; Damage in *buffer* coordinates, from wl_surface.damage_buffer (version 4).
+   ;; It cannot be mixed with the surface-local list until the commit, because
+   ;; the buffer transform and scale may change in between; a compositor converts
+   ;; it after the commit has made those current.  PENDING is this commit cycle's,
+   ;; BUFFER-DAMAGE the committed list a compositor has not consumed yet.
+   (pending-buffer-damage :initform nil :accessor surface-pending-buffer-damage)
+   (buffer-damage :initform nil :accessor surface-buffer-damage)
    (pending-frame-callbacks :initform nil :accessor surface-pending-frame-callbacks)
    (current-buffer :initform nil :accessor surface-current-buffer)
    (current-x :initform 0 :accessor surface-current-x)
@@ -644,6 +651,14 @@ ownership ends."))
    ;; compositor's back.
    (in-use-p :initform nil :accessor shm-buffer-in-use-p)
    (released-p :initform t :accessor shm-buffer-released-p)
+   ;; How many surfaces are showing these pixels.  A client may destroy its
+   ;; wl_buffer resource once the compositor has released it and then keep the
+   ;; picture on screen -- swaylock does exactly that -- so the resource going
+   ;; away is not the end of the pixels: the pool's mapping and any renderer's
+   ;; copy stay until the last surface stops showing it.  FINISHED-P says the
+   ;; buffer has been finished for real, so the work happens once.
+   (retained :initform 0 :type integer :accessor shm-buffer-retained)
+   (finished-p :initform nil :accessor shm-buffer-finished-p)
    ;; What the client said it changed in these pixels since a renderer last read
    ;; them, in buffer pixels, and how many times it has said so.  Both are
    ;; opaque to the server: the compositor's renderer stores a region it can

@@ -485,6 +485,42 @@ missing one leaves a stale pixel on screen for as long as the buffer lives."
                  (bottom (min buffer-height (ceiling (max near-y far-y)))))
             (list left top (max 0 (- right left)) (max 0 (- bottom top)))))))))
 
+(defun buffer-rect-to-surface-rect (rect layout-width layout-height
+                                    buffer-width buffer-height transform)
+  "RECT, in the buffer's own pixels, as a rectangle in surface-local coordinates.
+
+RECT is (X Y WIDTH HEIGHT) in the buffer's coordinate system, which is what
+wl_surface.damage_buffer carries: unaffected by the buffer scale and the buffer
+transform.  LAYOUT-WIDTH and LAYOUT-HEIGHT are the rectangle the buffer is drawn
+into -- the surface's layout size, or the viewport destination -- and TRANSFORM one
+of the eight wl_output.transform values.  Returns (X Y WIDTH HEIGHT) in surface-local
+coordinates, rounded outwards and clipped to the layout rectangle.
+
+This is SURFACE-RECT-TO-BUFFER-RECT's inverse, built from the same table and by
+inverting the affine map, so the two directions cannot disagree about a buffer scale
+or a transform.  The translation matters as much as the rotation: a quarter turn puts
+the buffer's origin in a corner rather than at the surface's origin, and a damage
+rectangle that ignored that would repaint the wrong part of the window."
+  (destructuring-bind (x y width height) rect
+    (let ((matrix (transform-matrix buffer-width buffer-height
+                                    layout-width layout-height transform)))
+      (destructuring-bind (a b tx c d ty &rest _) matrix
+        (declare (ignore _))
+        (let ((det (- (* a d) (* b c))))
+          (when (zerop det)
+            (return-from buffer-rect-to-surface-rect (list 0 0 0 0)))
+          (flet ((surface-x (sx sy) (/ (- (* d (- sx tx)) (* b (- sy ty))) det))
+                 (surface-y (sx sy) (/ (- (* a (- sy ty)) (* c (- sx tx))) det)))
+            (let* ((far-x (surface-x (+ x width) (+ y height)))
+                   (far-y (surface-y (+ x width) (+ y height)))
+                   (near-x (surface-x x y))
+                   (near-y (surface-y x y))
+                   (left (min layout-width (max 0 (floor (min near-x far-x)))))
+                   (top (min layout-height (max 0 (floor (min near-y far-y)))))
+                   (right (min layout-width (ceiling (max near-x far-x))))
+                   (bottom (min layout-height (ceiling (max near-y far-y)))))
+              (list left top (max 0 (- right left)) (max 0 (- bottom top))))))))))
+
 (defgeneric note-buffer-damage (buffer surface damage)
   (:documentation
    "Tell BUFFER that DAMAGE, a list of surface-local rectangles, has changed.

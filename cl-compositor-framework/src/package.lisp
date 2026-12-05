@@ -80,6 +80,7 @@ a difference between two frames of one scene is a renderer's own bug.")
    #:buffer-display-size
    #:transform-matrix
    #:surface-rect-to-buffer-rect
+   #:buffer-rect-to-surface-rect
    #:note-buffer-damage
    ;; Client buffers, and the questions both renderers answer about them
    #:buffer-pixel-width

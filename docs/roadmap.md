@@ -217,8 +217,8 @@ compositor is open below.
       and the child's is the protocol's; visibility follows the parent's
 - [x] `scripts/subsurface-demo.sh` draws a window with a child surface inside it, above
       or below, synchronized or not
-- [ ] `wl_compositor` v4 is still needed before swaylock will run: it binds version 4
-      before it ever looks for `wl_subcompositor`
+- [x] swaylock runs: `wl_compositor` v4 landed with D178, so the lock surface and its
+      indicator sub-surface are drawn by a third-party C client
 
 `cf.types.xdg-shell` (core)
 - [x] `xdg_wm_base` ping/pong; error conditions (`role`, `defunct_surfaces`)
@@ -662,9 +662,12 @@ Protocols (PLAN §6 "phase 6" rows)
 - [x] `wlr-layer-shell` (D166): the manager and layer surface state machine, the
       configure/ack handshake, popup parenting, and a placement policy that honours anchors,
       margins, exclusive zones, the four layers and keyboard interactivity
-- [ ] `wl_compositor` v4 (`damage_buffer`): waybar, swaybg and swaylock bind version 4 and
-      refuse version 3, so a real bar needs this before layer rules can be exercised with
-      one, and swaylock is the next step to a third-party lock client (D177)
+- [x] `wl_compositor` v4 (`damage_buffer`): waybar, swaybg and swaylock bind version 4 and
+      refuse version 3 (D178).  Damage in buffer coordinates is kept apart from
+      surface-local damage until the commit, converted with the same transform table the
+      renderer draws with, and clipped to the layout rectangle.  A buffer's pixels now
+      outlive its `wl_buffer` resource while a surface still shows them, which swaylock
+      needs and a real frame found (D178); waybar and swaybg are consumers still to run
 - [x] `xdg-output` v3, `fractional-scale` v1 and `viewporter` v1 (D170): logical output
       rectangles and their resize updates, preferred scale in 120ths, and double-buffered
       crop/scale with the commit-time errors; the framework also announces and withdraws

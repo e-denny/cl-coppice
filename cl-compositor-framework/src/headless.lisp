@@ -550,14 +550,14 @@ global stays at version 3 rather than naming a device that does not exist."
     ;; request reaches the compositor through this link rather than through
     ;; SURFACE-OWNER.
     (setf (srv:display-compositor display) compositor)
-    ;; wl_compositor version 3: weston's window.c clients bind 3 unconditionally, so v3
-    ;; is the lowest version that lets a real pointer-using client connect.  v3 adds one
-    ;; request, set_buffer_scale, and it is honoured: the output advertises the same
-    ;; scale and the renderer divides a client's buffer scale back out.  v4 would promise
-    ;; damage_buffer.
+    ;; wl_compositor version 4: v3 is the lowest version that lets a real
+    ;; pointer-using client connect (weston's window.c binds 3 unconditionally) and
+    ;; adds set_buffer_scale, which is honoured.  v4 adds damage_buffer, which this
+    ;; compositor converts to surface coordinates at commit time; waybar, swaybg and
+    ;; swaylock all bind 4 and refuse anything lower.
     (srv:add-global display
                                :interface "wl_compositor"
-                               :version 3
+                               :version 4
                                :resource-class 'cf-compositor
                                :bind (lambda (resource)
                                        ;; Surfaces this client creates are
@@ -1236,6 +1236,30 @@ follows has nothing to draw.  Returns SURFACE."
                  (typep (grab:grab-node grab) 'scene:buffer-node)
                  (eq (scene:buffer-node-surface (grab:grab-node grab)) surface))
         (grab:grab-anchored grab)))
+    ;; wl_surface.damage_buffer speaks in the buffer's own pixels, and the commit
+    ;; just made the buffer, its scale and its transform current, so this is the
+    ;; moment the two kinds of damage can be turned into one space.  The conversion
+    ;; lives here because the transform table and the surface's layout size do;
+    ;; the protocol layer carries the rectangles and nothing else.
+    (let ((buffer-damage (srv:surface-buffer-damage surface)))
+      (when buffer-damage
+        (setf (srv:surface-buffer-damage surface) nil)
+        (let ((buffer (srv:surface-current-buffer surface)))
+          (when buffer
+            (multiple-value-bind (layout-width layout-height)
+                (scene:surface-layout-size surface)
+              (let ((buffer-width (render:buffer-pixel-width buffer))
+                    (buffer-height (render:buffer-pixel-height buffer))
+                    (transform (or (srv:surface-buffer-transform surface) 0)))
+                (when (and (plusp buffer-width) (plusp buffer-height)
+                           (plusp layout-width) (plusp layout-height))
+                  (setf damage
+                        (append damage
+                                (loop for rect in buffer-damage
+                                      collect (render:buffer-rect-to-surface-rect
+                                               rect layout-width layout-height
+                                               buffer-width buffer-height
+                                               transform)))))))))))
     ;; What the client says it changed, unioned with what it said before: two
     ;; commits between frames are two damages, and the frame owes both.
     (when damage

@@ -133,6 +133,7 @@ about.")
                 #:wl-surface.attach
                 #:wl-surface.damage
                 #:wl-surface.frame
+                #:wl-surface.damage-buffer
                 #:wl-surface.set-opaque-region
                 #:wl-surface.set-input-region
                 #:wl-surface.commit
@@ -448,6 +449,7 @@ about.")
    #:wl-surface.attach
    #:wl-surface.damage
    #:wl-surface.frame
+   #:wl-surface.damage-buffer
    #:wl-surface.set-opaque-region
    #:wl-surface.set-input-region
    #:wl-surface.commit
