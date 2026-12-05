@@ -640,12 +640,15 @@ Protocols (PLAN §6 "phase 6" rows)
 - [ ] `wl_touch` if a touch device is available
 
 Decorations and text
-- [ ] server-side decoration negotiation (`zxdg_decoration_manager_v1`) and a `(decoration ...)`
-      section with per-rule overrides: active/inactive border and background colours, width,
-      corner radius, bar mode, height, font, title colours, tab width (D163)
-- [ ] a frame drawn: border, background and one bar that is the shown client's title or the
-      frame's tabs; content inset, tab click, focus colours, damage limited to the bar and
-      border (D163)
+- [x] a `(decoration ...)` section and per-rule overrides: active/inactive border and
+      background colours, width, corner radius, bar mode, height, font, title colours, tab
+      width (D163).  The radius is checked and stored; the primitives that draw it are the
+      item below.
+- [x] a frame drawn: border, background and the shown client's title in one bar; content
+      inset, focus colours, damage decided by the scene diff (D163).  The title is drawn
+      with the bitmap font until `cf.text` lands.
+- [ ] tabs in the bar, a press that selects one, and `zxdg_decoration_manager_v1` for
+      `:bar :auto` (D163)
 - [ ] rounded rectangle primitives in pixman and GLES2, antialiased and cached per size and
       radius, with radius 0 on the existing rectangle path (D163)
 - [ ] `cf.text`: Pango/PangoCairo shaped text as a cached image, at the output's scale, with

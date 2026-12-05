@@ -85,6 +85,10 @@ follows the clients.  WORKSPACE-COUNT must be positive.  Returns the output."
    ;; they live here rather than being reached through CONFIG so that placement never
    ;; depends on which configuration object is current.
    (rules :initform nil :accessor compositor-rules)
+   ;; The decoration every frame starts from, resolved from the configuration's
+   ;; (decoration ...) section or the built-in plain default.  A frame's own
+   ;; DECORATION is this value, or this value with a window rule's overrides applied.
+   (decoration :initform +plain-decoration+ :accessor compositor-decoration)
    ;; The pointer picture this compositor is drawing, as a shape keyword: :ARROW when it
    ;; leaves the pointer to the client's image or to the scene's own arrow (CURSOR.lisp).
    (cursor-shape :initform :arrow :accessor compositor-cursor-shape)
@@ -229,6 +233,35 @@ one."
   (and compositor
        (find-if (lambda (rule) (rule-matches-p rule surface))
                 (compositor-rules compositor))))
+
+(defun decoration-for-window (window &optional (compositor *compositor*))
+  "The decoration WINDOW's frame draws with in COMPOSITOR.
+
+The compositor's decoration is the base -- what the configuration's (decoration ...)
+section says -- and the first window rule that names WINDOW may replace any of its keys.
+A frame holds one decoration, so a tab group draws with the decoration of the tab it is
+showing: a frame resolves this again whenever it draws, which is when the shown tab can
+have changed.  Returns a DECORATION."
+  (let* ((base (or (and compositor (compositor-decoration compositor))
+                   +plain-decoration+))
+         (rule (and compositor window (matching-rule window compositor)))
+         (overrides (and rule (getf rule :decoration))))
+    (if overrides
+        (decoration-over base overrides)
+        base)))
+
+(defun window-frame (window &optional (compositor *compositor*))
+  "The frame WINDOW is a member of in COMPOSITOR, or NIL.
+
+A client belongs to one frame of one group of one region per output, so the first frame
+that holds it is the answer; a client that is in no frame -- one being moved, or one
+that has just mapped -- answers NIL."
+  (when (and window compositor)
+    (dolist (output (compositor-outputs compositor))
+      (dolist (region (region-leaves (first (output-regions output))))
+        (dolist (group (coerce (region-groups region) 'list))
+          (let ((frame (workspace-frame-of group window)))
+            (when frame (return-from window-frame frame))))))))
 
 (defun rule-destination (compositor rule)
   "Where RULE sends a window: two values, the REGION and the GROUP.
@@ -700,7 +733,47 @@ two of these running with different layouts.  Returns COMPOSITOR."
   (dolist (output (compositor-outputs compositor))
     (dolist (region (region-leaves (first (output-regions output))))
       (region-apply-layout region)))
-  (cf:request-frame compositor)
+  (sync-decorations compositor)
+  compositor)
+
+(defun sync-decorations (&optional (compositor *compositor*))
+  "Draw the chrome of every visible frame and hide it for a group that is not shown.
+
+Called after a layout, a focus change or a configuration change.  The geometry is the
+frame's own; the colours are the active ones for the frame holding the keyboard and the
+inactive ones for the rest; and a frame of a hidden group has its nodes hidden with the
+group's clients, so switching back finds the chrome where it was.  Each frame's
+decoration is resolved from the client it shows, so the rule in force is the shown
+tab's.  Requests a frame, because chrome that no client committed is still new pixels.
+COMPOSITOR defaults to *COMPOSITOR*.  Returns COMPOSITOR."
+  (when compositor
+    (let ((scene (cf:compositor-scene compositor))
+          (focused (first (cf:compositor-focus-stack compositor)))
+          (base (or (compositor-decoration compositor) +plain-decoration+)))
+      (dolist (output (compositor-outputs compositor))
+        (dolist (region (region-leaves (first (output-regions output))))
+          (let ((selection (region-selection region)))
+            (dolist (group (coerce (region-groups region) 'list))
+              (if (eq group selection)
+                  (dolist (rect (workspace-frame-rects group
+                                                       (region-x region)
+                                                       (region-y region)
+                                                       (region-width region)
+                                                       (region-height region)))
+                    (destructuring-bind (frame x y width height) rect
+                      (let* ((client (frame-shown-client frame))
+                             (decoration (if client
+                                             (decoration-for-window client compositor)
+                                             base)))
+                        (setf (frame-decoration frame) decoration)
+                        (sync-frame-decoration scene frame x y width height
+                                               :decoration decoration
+                                               :active (and client (eq client focused))
+                                               :visible t))))
+                  (dolist (frame (append (container-frames (workspace-frames group))
+                                         (workspace-floating-frames group)))
+                    (hide-frame-decoration frame)))))))
+      (cf:request-frame compositor)))
   compositor)
 
 (defun sync-output-size (&optional (compositor *compositor*))
@@ -832,7 +905,7 @@ requested.  Returns the focused window, or NIL when the group has none."
         (let ((node (scene-node target)))
           (when node (cf:raise-window-with-popups compositor node)))
         (cf:focus-surface compositor target)
-        (cf:request-frame compositor)
+        (sync-decorations compositor)
         target))))
 
 (defun focus-next-window (&optional (compositor *compositor*))
@@ -1019,3 +1092,14 @@ group, layout or floating placement (PLACE-NEW-WINDOW).  Returns its scene node.
           (cf:raise-window-with-popups compositor shown)))
       (cf:request-frame compositor))
     node))
+
+(defmethod cf:on-surface-commit ((compositor coppice-compositor) surface)
+  "Redraw the bar of SURFACE's frame: the client may have changed its title.
+
+A title or an application id is set on the toplevel and arrives with a commit, and the
+bar is the thing that says it.  Only the window's own frame is drawn again; whether the
+rest of the screen changed is the scene's diff to decide.  Returns the framework's
+answer."
+  (prog1 (call-next-method)
+    (let ((frame (window-frame surface compositor)))
+      (when frame (resync-frame-decoration frame)))))

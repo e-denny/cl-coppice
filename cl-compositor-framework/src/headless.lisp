@@ -695,6 +695,19 @@ something to draw now, without reaching into the compositor's state."
 ;;; Commit: what a compositor does about it
 ;;; ---------------------------------------------------------------------------
 
+(defgeneric on-surface-commit (compositor surface)
+  (:documentation
+   "SURFACE, a mapped surface of COMPOSITOR, has committed, and the commit is seen.
+
+Called after the framework has recorded the damage and before it marks the output
+dirty, so a compositor can notice what a commit changed that is not pixels -- a
+window's title or application id, which a bar draws -- and arrange a frame if it
+needs one.  The default does nothing, because a compositor without drawn chrome has
+nothing to notice.  Returns COMPOSITOR.")
+  (:method ((compositor headless-compositor) surface)
+    (declare (ignore surface))
+    nil))
+
 (defmethod srv:surface-committed ((surface cf-surface) damage)
   "Mark the output dirty, remember what the client damaged, arrange one render.
 
@@ -740,6 +753,8 @@ follows has nothing to draw.  Returns SURFACE."
       (let ((buffer (srv:surface-current-buffer surface)))
         (when buffer
           (render:note-buffer-damage buffer surface damage))))
+    (when (srv:surface-mapped-p surface)
+      (on-surface-commit compositor surface))
     (mark-dirty compositor)
     surface))
 

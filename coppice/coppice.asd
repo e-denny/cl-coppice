@@ -11,6 +11,7 @@ and a control surface that is just the running Lisp image."
   :components ((:file "src/package")
                (:file "src/layout")
                (:file "src/frame")
+               (:file "src/decoration")
                (:file "src/workspace")
                (:file "src/region")
                ;; One file per layout policy.  Each registers itself with DEFINE-LAYOUT,

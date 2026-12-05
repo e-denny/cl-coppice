@@ -263,6 +263,10 @@ Callers check that FRAME is empty; this only decides whether to keep it."
                 t)))
     (when (eq (workspace-target-frame workspace) frame)
       (setf (workspace-target-frame workspace) nil))
+    (unless (or (member frame (workspace-floating-frames workspace) :test #'eq)
+                (member frame (container-frames (workspace-frames workspace))
+                        :test #'eq))
+      (remove-frame-decoration frame))
     t))
 
 (defun workspace-add-window (workspace window &key frame (focus t) float)
@@ -517,16 +521,21 @@ on screen."
 (defun apply-workspace-layout (workspace x y width height)
   "Place WORKSPACE's frames in X, Y, WIDTH, HEIGHT and return the rectangles.
 
-Every client moves to its frame's rectangle and is asked for its size; whether it is
-shown is the layout's answer (WORKSPACE-VISIBLE-CLIENTS), so a tabbed frame shows one
-client, a stacking layout shows the pile, and a monocle shows the focused frame.  Empty
-frames place nothing and still take their share of the space.  Returns the frame
-rectangles, as WORKSPACE-FRAME-RECTS gives them."
+Every client moves inside its frame's own decoration -- the border and the bar are not
+the client's space -- and is asked for that inner size; whether it is shown is the
+layout's answer (WORKSPACE-VISIBLE-CLIENTS), so a tabbed frame shows one client, a
+stacking layout shows the pile, and a monocle shows the focused frame.  Empty frames
+place nothing and still take their share of the space.  Returns the frame rectangles,
+as WORKSPACE-FRAME-RECTS gives them, so a caller that draws the chrome has the outer
+rectangle the frame was given."
   (let ((rects (workspace-frame-rects workspace x y width height))
         (visible (workspace-visible-clients workspace)))
     (dolist (rect rects)
       (destructuring-bind (frame frame-x frame-y frame-width frame-height) rect
-        (dolist (client (frame-stack frame))
-          (place-window client frame-x frame-y frame-width frame-height
-                        :visible (and (member client visible :test #'eq) t)))))
+        (multiple-value-bind (content-x content-y content-width content-height)
+            (frame-content-rect (or (frame-decoration frame) +plain-decoration+)
+                                frame-x frame-y frame-width frame-height)
+          (dolist (client (frame-stack frame))
+            (place-window client content-x content-y content-width content-height
+                          :visible (and (member client visible :test #'eq) t))))))
     rects))

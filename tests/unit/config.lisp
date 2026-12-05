@@ -268,7 +268,8 @@ When HINT is given, the condition's hint must contain it."
 (deftest a-session-starts-with-its-config-applied
   (with-directory (directory)
     (let* ((path (write-config directory
-                               "(layout :default :master :master-count 3)"))
+                               "(layout :default :master :master-count 3)
+(decoration :border-width 5 :bar :never)"))
            (srv:*log-level* :warn)
            (session (coppice:start :mode :headless
                                    :width 400 :height 300
@@ -277,11 +278,14 @@ When HINT is given, the condition's hint must contain it."
                                    :state-file nil
                                    :config-path path)))
       (unwind-protect
-           (ok (= 3 (coppice:master-count
-                     (coppice:workspace-layout
-                      (coppice:current-workspace
-                       (coppice:session-compositor session)))))
-               "the session's workspaces carry the configured layout")
+           (let ((compositor (coppice:session-compositor session)))
+             (ok (= 3 (coppice:master-count
+                       (coppice:workspace-layout
+                        (coppice:current-workspace compositor))))
+                 "the session's workspaces carry the configured layout")
+             (ok (= 5 (coppice:decoration-border-width
+                       (coppice:compositor-decoration compositor)))
+                 "and so does its frame decoration"))
         (coppice:stop session)))))
 
 (deftest a-bad-config-does-not-start-a-session
@@ -808,3 +812,70 @@ When HINT is given, the condition's hint must contain it."
     (ok (string= "HDMI-A-1" (getf (first (coppice:config-rules config)) :output))
         "an output name travels with the rule"))
   (check-fails "(rule :app-id \"mpv\" :output)"))
+
+;;; ---------------------------------------------------------------------------
+;;; Decorations (D163)
+;;;
+;;; A colour is a value the schema checks, not an integer a user derives: the tests
+;;; write what a person writes and read the premultiplied number the renderer stores.
+
+(deftest a-colour-is-written-in-css-order
+  (ok (= #xFF4A90D9 (coppice:parse-colour "#4a90d9"))
+      "six digits are an opaque colour")
+  (ok (= #xFF4A90D9 (coppice:parse-colour "#4A90D9"))
+      "and the digits are case-insensitive")
+  (ok (= #x80800000 (coppice:parse-colour "#ff000080"))
+      "eight digits put the alpha last and premultiply the colour")
+  (ok (zerop (coppice:parse-colour "#00000000"))
+      "a fully transparent colour is zero")
+  (ok (null (coppice:parse-colour "blue")) "a name is not a colour")
+  (ok (null (coppice:parse-colour "#12345")) "five digits are not a colour")
+  (ok (null (coppice:parse-colour "#gggggg")) "nor is a non-hex digit"))
+
+(deftest a-decoration-section-is-checked-and-kept
+  (let* ((config (parse-text "(decoration :border-width 3 :border-active \"#ff0000\"
+                                   :radius 0 :bar :never :bar-position :bottom)"))
+         (plist (coppice:config-decoration config)))
+    (ok (= 3 (getf plist :border-width)) "the width is kept")
+    (ok (= #xFFFF0000 (getf plist :border-active))
+        "a colour is stored premultiplied")
+    (ok (eq :never (getf plist :bar)) "the bar mode is kept")
+    (ok (eq :bottom (getf plist :bar-position)) "and the bar's side")
+    (ok (= 1 (coppice:config-section-count config)) "the section is counted")))
+
+(deftest a-decoration-value-must-have-its-type
+  (check-fails "(decoration :border-active \"blue\")")
+  (check-fails "(decoration :bar :sometimes)" :hint ":AUTO")
+  (check-fails "(decoration :border-widht 2)" :hint ":BORDER-WIDTH")
+  (check-fails "(decoration :radius -1)"))
+
+(deftest the-decoration-section-appears-once
+  (check-fails "(decoration :border-width 1)
+(decoration :border-width 2)"))
+
+(deftest a-rule-may-override-the-decoration
+  (let* ((config (parse-text "(rule :app-id \"firefox\" :border-width 0 :radius 0)"))
+         (rule (first (coppice:config-rules config))))
+    (ok (equal '(:border-width 0 :radius 0) (getf rule :decoration))
+        "a rule carries only the decoration keys it names")))
+
+(deftest applying-a-configuration-sets-the-frame-decoration
+  (with-compositor (compositor)
+    (with-directory (directory)
+      (let* ((path (write-config directory
+                                 "(decoration :border-width 4 :radius 0 :bar :never)"))
+             (config (coppice:parse-config path :known-workspaces '("1" "2" "3"))))
+        (ok (zerop (coppice:decoration-border-width
+                    (coppice:compositor-decoration compositor)))
+            "a session with no configuration draws no chrome")
+        (coppice:apply-config compositor config)
+        (ok (= 4 (coppice:decoration-border-width
+                  (coppice:compositor-decoration compositor)))
+            "the section's width becomes the compositor's")
+        (ok (= #xFF4A90D9 (coppice:decoration-border-active
+                           (coppice:compositor-decoration compositor)))
+            "and a colour it did not name keeps the built-in default")
+        (coppice:apply-config compositor nil)
+        (ok (zerop (coppice:decoration-border-width
+                    (coppice:compositor-decoration compositor)))
+            "applying no configuration goes back to no chrome")))))

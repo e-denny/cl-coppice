@@ -575,6 +575,7 @@ Policy stays outside: this package knows nothing about seats, toplevels or focus
    #:scene-cursor-hotspot-y
    #:client-cursor-usable-p
    #:scene-add-node
+   #:scene-place-node-below
    #:scene-remove-node
    #:scene-hit-test
    #:scene-scale
@@ -1350,6 +1351,7 @@ the INJECT-* calls stand in for an input device.")
    #:compositor-placement-y
    #:on-new-toplevel
    #:on-new-popup
+   #:on-surface-commit
    #:raise-window-with-popups
    #:sync-popup-positions
    #:popup-parent-geometry
@@ -1665,6 +1667,7 @@ START-SWITCHER; ADVANCE-SWITCHER lets its own policy move the selection.")
                 #:compositor-placement-y
                 #:on-new-toplevel
                 #:on-new-popup
+                #:on-surface-commit
                 #:raise-window-with-popups
                 #:sync-popup-positions
                 #:popup-parent-geometry
@@ -1828,6 +1831,7 @@ defines it.")
    #:compositor-placement-y
    #:on-new-toplevel
    #:on-new-popup
+   #:on-surface-commit
    #:raise-window-with-popups
    #:sync-popup-positions
    #:popup-parent-geometry

@@ -84,6 +84,8 @@ on a VT -- and START/STOP own the lifetime of both.")
    #:config-output-region
    #:config-group-layouts
    #:config-rules
+   #:config-decoration
+   #:make-decoration-from-config
    #:config-bindings
    #:config-binding
    #:config-binding-key
@@ -101,6 +103,9 @@ on a VT -- and START/STOP own the lifetime of both.")
    #:compositor-config
    #:compositor-config-bindings
    #:compositor-rules
+   #:compositor-decoration
+   #:sync-decorations
+   #:window-frame
    #:compositor-cursor-shape
    #:set-cursor-shape
    #:cursor-image
@@ -131,6 +136,7 @@ on a VT -- and START/STOP own the lifetime of both.")
    #:surface-app-id
    #:surface-title
    #:matching-rule
+   #:decoration-for-window
    #:split-region
    #:resize-column
    #:adjust-master-ratio
@@ -270,6 +276,8 @@ on a VT -- and START/STOP own the lifetime of both.")
    #:frame-stack
    #:frame-shown
    #:frame-rect
+   #:frame-decoration
+   #:frame-decoration-nodes
    #:frame-empty-p
    #:frame-client-count
    #:frame-shown-client
@@ -291,6 +299,36 @@ on a VT -- and START/STOP own the lifetime of both.")
    #:split-ratio
    #:split-first
    #:split-second
+   ;; decorations: the values a frame draws with, and the geometry they imply
+   #:+plain-decoration+
+   #:decoration
+   #:make-decoration
+   #:decoration-plist
+   #:decoration-over
+   #:parse-colour
+   #:decoration-border-width
+   #:decoration-border-active
+   #:decoration-border-inactive
+   #:decoration-radius
+   #:decoration-background-active
+   #:decoration-background-inactive
+   #:decoration-bar
+   #:decoration-bar-height
+   #:decoration-bar-font
+   #:decoration-title-colour-active
+   #:decoration-title-colour-inactive
+   #:decoration-tab-max-width
+   #:decoration-tab-gap
+   #:decoration-bar-position
+   #:decoration-bar-drawn-p
+   #:frame-content-rect
+   #:frame-bar-rect
+   #:frame-title-text
+   #:frame-decoration-title
+   #:sync-frame-decoration
+   #:hide-frame-decoration
+   #:resync-frame-decoration
+   #:remove-frame-decoration
    ;; layouts: the protocol and the registry
    #:layout
    #:layout-name

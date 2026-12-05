@@ -10078,7 +10078,10 @@ but no card was programmed.
 ## D163 -- A frame is drawn: a border with a colour and a radius, and one bar that is a title or a tab strip
 
 **Date:** 2026-12-04
-**Status:** accepted (design); implementation is the phase 6 decoration item.
+**Status:** accepted and implemented in part: the `(decoration ...)` section with per-rule
+overrides, the content inset, and the border, background and title bar in the active and
+inactive colours; tabs, tab clicks, `zxdg_decoration_manager_v1` and the rounded-rectangle
+primitives remain.
 **Slice:** borders, corner radius, title bars and tab strips, all configured by the user
 
 D144 made a frame the unit of arrangement: a stack of clients with one shown, so one

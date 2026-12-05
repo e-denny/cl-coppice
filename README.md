@@ -164,9 +164,11 @@ What exists:
   the region's edge when it comes within eight pixels of it (D160); and the overview is
   drawn -- a grid of every group of every region, each arrangement scaled into its tile
   with a picture of each window, chosen by keys, click, drag or a close box (D161).  The
-  design adds compositor-drawn frames -- a border with active and inactive colours and a
-  corner radius, and one bar that is the shown client's title or the frame's tabs -- with
-  per-rule overrides and title text shaped by Pango (D163, D164).  A session is
+  compositor draws a frame's chrome: a border in the active or inactive colour, a
+  background, and one bar that is the shown client's title, configured by a
+  `(decoration ...)` section with per-rule overrides and inset into the client's
+  rectangle (D163).  Corner rounding, tabs in the bar and title text shaped by Pango are
+  the rest of that design (D163, D164).  A session is
   headless, nested inside another compositor, or on a VT: `coppice:main` nests by default
   when WAYLAND_DISPLAY names a live compositor, and `--headless`/`--nested`/`--drm` choose
   explicitly. A new window joins the focused region's selected group and is tiled
@@ -177,7 +179,8 @@ What exists:
   `$XDG_STATE_HOME/coppice/state.sexp` atomically and restored at startup. The
   configuration file (`$XDG_CONFIG_HOME/coppice/init.lisp`) is read with every `#` reader
   macro disabled and checked against a schema before anything is applied: `layout`,
-  `workspace-layout`, `region`, `split`, `group`, `rule` and `bind` sections are supported
+  `workspace-layout`, `region`, `split`, `group`, `decoration`, `rule` and `bind`
+  sections are supported
   today --
   a region describes a leaf, a split joins two of them into the screen's tree and a group
   gives one group its own layout, with the tree checked as a whole (D149), an `(output ...)`

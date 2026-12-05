@@ -427,6 +427,29 @@ Returns NODE."
         (append (node-children (scene-root scene)) (list node)))
   node)
 
+(defun scene-place-node-below (scene node &key below (x 0) (y 0))
+  "Put NODE in SCENE's root directly beneath BELOW, at (X, Y).
+
+BELOW is a sibling node or NIL; beneath it in draw order, so a decoration is
+behind the window it belongs to rather than over it.  NIL puts NODE at the
+bottom of the stack, below every other root child.  NODE is taken out of
+whatever parent it had first, so placing a node twice moves it rather than
+duplicating it.  Returns NODE."
+  (scene-remove-node node)
+  (let* ((root (scene-root scene))
+         (children (node-children root))
+         (position (and below (position below children :test #'eq))))
+    (setf (node-parent node) root
+          (node-x node) x
+          (node-y node) y
+          (node-children root)
+          (if position
+              (append (subseq children 0 position)
+                      (list node)
+                      (subseq children position))
+              (cons node children))))
+  node)
+
 (defun scene-remove-node (node)
   "Take NODE out of its parent's children and clear its parent.
 

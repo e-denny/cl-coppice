@@ -454,10 +454,16 @@ space, a visibility flag and a parent.
   image (`wl_pointer.set_cursor`), which is never drawn: it is a cursor picture, not a window,
   and a roleless surface given a node puts it at the output's origin for good (D40).
 - **Stacking** is the order nodes were placed in, not the order they committed in: committing
-  is not raising (D31.3). `scene:node-raised` is the call a click-to-raise policy makes.
+  is not raising (D31.3). `scene:node-raised` is the call a click-to-raise policy makes, and
+  `scene:scene-place-node-below` puts a node directly beneath a sibling — how a frame's border
+  and bar are drawn under the client they belong to rather than over it.
 - **Placement** is a policy hook, not a framework rule:
   `(defmethod cf:on-new-toplevel ((c my-compositor) surface) ...)`. The default is a cascade
   at 32-pixel steps from the origin, which is enough to make two windows two windows.
+- **A commit is a policy hook too**: `(defmethod cf:on-surface-commit ((c my-compositor)
+  surface) ...)` runs after a mapped surface's damage is recorded. It is how drawn chrome
+  learns that a window's title or application id changed, which is a commit with no pixels
+  of its own to show for it.
 - **The cursor is drawn last** — literally last in the draw list, after every window, because a
   pointer drawn under a window is a pointer nobody can see (a bug this slice had, and the scene
   gate's cursor check found it). At output scale 2 it is drawn 32x32 device pixels rather than

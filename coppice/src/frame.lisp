@@ -34,7 +34,9 @@ order and never needs to know the shape of the tree above them."))
 (defclass frame (container)
   ((stack :initarg :stack :initform nil :accessor frame-stack)
    (shown :initarg :shown :initform 0 :accessor frame-shown)
-   (rect :initarg :rect :initform nil :accessor frame-rect))
+   (rect :initarg :rect :initform nil :accessor frame-rect)
+   (decoration :initarg :decoration :initform nil :accessor frame-decoration)
+   (decoration-nodes :initform nil :accessor frame-decoration-nodes))
   (:documentation
    "One container of a group: a stack of clients with one of them shown.
 
@@ -43,7 +45,12 @@ the index of the visible one, so a frame with two or more clients is a tab group
 empty STACK is an empty frame: a slot the user made on purpose and has not filled.
 RECT is the frame's own rectangle, set by a FLOATING layout and ignored by the others;
 it is also where a split remembers where the user put a frame, and the rectangle a
-floating frame keeps because no layout divides the space for it."))
+floating frame keeps because no layout divides the space for it.
+
+DECORATION is the DECORATION the frame draws with, resolved from the configuration
+when a client joins it; DECORATION-NODES are the scene nodes that draw it, created on
+first use.  Both live with the frame, so hiding a group hides its chrome with its
+clients and a frame that is thrown away takes its nodes with it."))
 
 (defclass frame-split (container)
   ((direction :initarg :direction :initform :row :accessor split-direction)

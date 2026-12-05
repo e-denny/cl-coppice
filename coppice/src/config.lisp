@@ -227,6 +227,28 @@ forgotten, because a schema that grew a key per policy would refuse a file that 
 key its chosen layout does not use -- and a user switching between two policies would
 have to edit the file rather than the type.")
 
+(defparameter *decoration-keys*
+  '((:border-width . non-negative-integer)
+    (:border-active . colour)
+    (:border-inactive . colour)
+    (:radius . non-negative-integer)
+    (:background-active . colour)
+    (:background-inactive . colour)
+    (:bar . bar-mode)
+    (:bar-height . non-negative-integer)
+    (:bar-font . font-description)
+    (:title-colour-active . colour)
+    (:title-colour-inactive . colour)
+    (:tab-max-width . positive-integer)
+    (:tab-gap . non-negative-integer)
+    (:bar-position . bar-position))
+  "The options a decoration accepts, and the type each value must have.
+
+The list is shared by the (decoration ...) section and by (rule ...), because a rule
+that overrides a frame's chrome says the same keys a section does.  A colour is written
+in CSS order (#RRGGBB or #RRGGBBAA) and checked into the premultiplied value the
+renderer stores, so a user never derives an integer or reorders the channels.")
+
 (defparameter *schema*
   `((:layout
      :positional ((:name . layout-name) (:type . layout-type))
@@ -255,6 +277,9 @@ have to edit the file rather than the type.")
     (:output
      :positional ((:name . output-name))
      :keys ())
+    (:decoration
+     :positional ()
+     :keys ,*decoration-keys*)
     (:rule
      :positional ()
      :keys ((:app-id . app-id)
@@ -264,7 +289,8 @@ have to edit the file rather than the type.")
             (:workspace . group-name)
             (:float . boolean)
             (:layout . layout-form)
-            ,@*layout-keys*))
+            ,@*layout-keys*
+            ,@*decoration-keys*))
     (:bind
      :positional ((:key . key-spec) (:action . command-form))
      :keys ()))
@@ -523,6 +549,40 @@ was found, and FILE and LINE locate it for the report."
        (unless (and (stringp value) (plusp (length value)))
          (wrong "a title such as \"Picture-in-Picture\""))
        value)
+      (colour
+       (or (parse-colour value)
+           (config-fail (format nil "~A ~A must be a colour such as \"#4a90d9\", not ~S"
+                                key section value)
+                        :file file :line line
+                        :expected "a colour as \"#RRGGBB\" or \"#RRGGBBAA\""
+                        :got value
+                        :hint "six or eight hexadecimal digits after a #, with alpha last")))
+      (bar-mode
+       (let ((keyword (and (name-string value)
+                           (intern (string-upcase (name-string value)) :keyword))))
+         (unless (member keyword '(:auto :always :never))
+           (config-fail (format nil "~A ~A must be :AUTO, :ALWAYS or :NEVER, not ~S"
+                                key section value)
+                        :file file :line line
+                        :expected "one of :AUTO, :ALWAYS, :NEVER" :got value
+                        :hint (enumeration-hint value '(":AUTO" ":ALWAYS" ":NEVER"))))
+         keyword))
+      (bar-position
+       (let ((keyword (and (name-string value)
+                           (intern (string-upcase (name-string value)) :keyword))))
+         (unless (member keyword '(:top :bottom))
+           (config-fail (format nil "~A ~A must be :TOP or :BOTTOM, not ~S"
+                                key section value)
+                        :file file :line line
+                        :expected "one of :TOP, :BOTTOM" :got value
+                        :hint (enumeration-hint value '(":TOP" ":BOTTOM"))))
+         keyword))
+      (font-description
+       (unless (and (stringp value)
+                    (plusp (length (string-trim " " value)))
+                    (not (find #\Newline value)))
+         (wrong "a font description such as \"Inter 10\""))
+       value)
       (boolean
        (unless (or (eq value t) (null value))
          (wrong "t or nil"))
@@ -716,6 +776,17 @@ designator, the positional argument list and the checked keyword plist."
   "The option keys ENTRY allows, as keywords."
   (mapcar #'car (getf (rest entry) :keys)))
 
+(defun decoration-options (options)
+  "The decoration keys present in OPTIONS, as a plist in the schema's own order.
+
+OPTIONS is a section's checked keyword/value list.  A (rule ...) may carry any of the
+decoration keys among its own, so this is what separates the chrome a rule overrides
+from the placement it asks for.  Returns the plist, empty when the rule overrides
+nothing."
+  (loop for (key . type) in *decoration-keys*
+        when (member key options)
+          append (list key (getf options key))))
+
 (defun check-options (options entry file line section-name)
   "Check OPTIONS, a keyword/value list, against ENTRY's allowed keys and types.
 
@@ -841,7 +912,7 @@ is the line the whole top-level form started on, which is what the reader report
   "Check one configuration FORM and return the section it describes.
 
 The result is a plist whose :KIND is :LAYOUT, :WORKSPACE-LAYOUT, :REGION, :SPLIT,
-:GROUP, :RULE or :BIND, with the validated values under keys of their own.  A :SPLIT
+:GROUP, :DECORATION, :RULE or :BIND, with the validated values under keys of their own.  A :SPLIT
 describes a tree whose leaves are region names, so the sections may appear in any order
 and the references are resolved once the whole file has been read.  Signals CONFIG-ERROR
 for anything the schema does not allow."
@@ -926,6 +997,9 @@ for anything the schema does not allow."
                  :name (second argument-values)
                  :spec (merged-layout-spec (getf options :layout) options
                                            section-name file line)))
+          (:decoration
+           (list :kind :decoration :line line
+                 :decoration (decoration-options options)))
           (:rule
            (let ((app-id (getf options :app-id))
                  (title (getf options :title))
@@ -949,6 +1023,7 @@ for anything the schema does not allow."
                    :region (getf options :region)
                    :workspace workspace
                    :float (getf options :float)
+                   :decoration (decoration-options options)
                    :spec (merged-layout-spec (getf options :layout) options
                                              section-name file line))))
           (:bind
@@ -1135,6 +1210,7 @@ named a layout."
    (outputs :initarg :outputs :initform nil :reader config-outputs)
    (group-layouts :initarg :group-layouts :initform nil :reader config-group-layouts)
    (rules :initarg :rules :initform nil :reader config-rules)
+   (decoration :initarg :decoration :initform nil :reader config-decoration)
    (bindings :initarg :bindings :initform nil :reader config-bindings)
    (section-count :initarg :section-count :initform 0 :reader config-section-count))
   (:documentation
@@ -1150,9 +1226,11 @@ OUTPUTS is the same three things per (output ...) block, each a plist of :NAME, 
 :REGIONS, :TREE and :GROUP-LAYOUTS: a file describes every output with one tree, or each
 output with its own, never both.  RULES is the list of
 window rules in file order, each a plist of :APP-ID, :TITLE, :REGION, :WORKSPACE,
-:FLOAT and :SPEC, where :APP-ID and :TITLE are what the rule matches and :SPEC is the
-layout it gives the destination group.  BINDINGS is a list of checked binding objects, in
-file order.  Nothing here has touched a compositor: APPLY-CONFIG is the step that does."))
+:FLOAT, :DECORATION and :SPEC, where :APP-ID and :TITLE are what the rule matches,
+:SPEC is the layout it gives the destination group and :DECORATION is the chrome it
+overrides.  DECORATION is the (decoration ...) section's checked plist, or NIL for the
+built-in plain default.  BINDINGS is a list of checked binding objects, in file
+order.  Nothing here has touched a compositor: APPLY-CONFIG is the step that does."))
 
 (defstruct (config-binding (:constructor make-config-binding
                               (key modifiers function description)))
@@ -1256,6 +1334,8 @@ exactly once."
            (splits '())
            (group-sections '())
            (rules '())
+           (decoration nil)
+           (decoration-seen nil)
            (region-references '())
            (bindings '())
            (count 0))
@@ -1287,6 +1367,12 @@ exactly once."
                     (setf splits (add-section splits output section)))
                    (:group
                     (setf group-sections (add-section group-sections output section)))
+                   (:decoration
+                    (when decoration-seen
+                      (config-fail "the decoration is configured more than once"
+                                   :file file :line line :form form))
+                    (setf decoration-seen t
+                          decoration (getf section :decoration)))
                    (:rule
                     (when (getf section :region)
                       (push (cons (getf section :region) line) region-references))
@@ -1377,6 +1463,7 @@ exactly once."
                            :outputs output-descriptions
                            :group-layouts group-layouts
                            :rules rules
+                           :decoration decoration
                            :bindings (nreverse bindings)
                            :section-count count)))))))
 
@@ -1553,6 +1640,14 @@ case made safe rather than a step a launch depends on."
     (dolist (output (compositor-outputs compositor))
       (let* ((old (first (output-regions output)))
              (clients (and old (region-tree-clients old))))
+        ;; The old tree's frames are about to be dropped; their decoration nodes go
+        ;; with them rather than staying in the scene as invisible leftovers.
+        (when old
+          (dolist (leaf (region-leaves old))
+            (dolist (group (coerce (region-groups leaf) 'list))
+              (dolist (frame (append (container-frames (workspace-frames group))
+                                     (workspace-floating-frames group)))
+                (remove-frame-decoration frame)))))
         (multiple-value-bind (description regions) (output-region-tree config output)
           (let ((tree (if description
                           (make-region-tree description regions
@@ -1575,6 +1670,17 @@ case made safe rather than a step a launch depends on."
                                    :focus nil :compositor compositor)))))
             (push tree trees)))))
     (nreverse trees)))
+
+(defun make-decoration-from-config (plist)
+  "The DECORATION a configuration's checked decoration PLIST asks for.
+
+A (decoration ...) section gives the frame defaults and its own keys replace them; a
+configuration with no such section, or NIL for no configuration at all, answers the
+plain decoration -- no border and no bar -- so that a session which has not asked for
+chrome behaves as it did before there was any.  Returns a DECORATION."
+  (if plist
+      (apply #'make-decoration plist)
+      +plain-decoration+))
 
 (defun apply-config (compositor config)
   "Apply CONFIG to COMPOSITOR and return COMPOSITOR.
@@ -1623,7 +1729,9 @@ them."
       (push (cons (config-binding-key binding) (config-binding-modifiers binding))
             (compositor-config-bindings compositor))))
   (setf (compositor-config compositor) config
-        (compositor-rules compositor) (and config (config-rules config)))
+        (compositor-rules compositor) (and config (config-rules config))
+        (compositor-decoration compositor)
+        (make-decoration-from-config (and config (config-decoration config))))
   (apply-layout compositor)
   compositor)
 

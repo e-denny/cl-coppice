@@ -187,6 +187,24 @@ concerned; the protocol state machine has its own tests in wayland.test.server."
       (declare (ignore x y))
       (ok (null hit) "a removed node is gone"))))
 
+(deftest a-node-can-be-placed-beneath-a-sibling
+  (let* ((scene (scene:make-scene 100 100))
+         (bottom (scene:scene-add-node scene (scene:make-rect-node 1 1 #xFF000000)))
+         (middle (scene:scene-add-node scene (scene:make-rect-node 1 1 #xFF000000)))
+         (top (scene:scene-add-node scene (scene:make-rect-node 1 1 #xFF000000)))
+         (decoration (scene:make-rect-node 1 1 #xFF000000)))
+    (scene:scene-place-node-below scene decoration :below middle :x 3 :y 4)
+    (ok (equal (list bottom decoration middle top)
+               (scene:node-children (scene:scene-root scene)))
+        "the node draws directly beneath the sibling it was placed under")
+    (ok (equal '(3 4) (multiple-value-list (scene:node-position decoration))))
+    (scene:scene-place-node-below scene decoration :below nil)
+    (ok (eq decoration (first (scene:node-children (scene:scene-root scene))))
+        "with no sibling it goes to the bottom of the stack")
+    (scene:scene-place-node-below scene decoration :below top)
+    (ok (= 1 (count decoration (scene:node-children (scene:scene-root scene))))
+        "placing it again moves it rather than duplicating it")))
+
 ;;; ---------------------------------------------------------------------------
 ;;; The cursor, and a real frame
 ;;; ---------------------------------------------------------------------------

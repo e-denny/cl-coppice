@@ -14,7 +14,12 @@ if [ ! -t 1 ] || [ -n "${NO_COLOR:-}" ]; then
   color_eval='(setf rove:*enable-colors* nil)'
 fi
 
-exec sbcl --non-interactive --no-userinit --no-sysinit \
+# Compiling twenty-odd test systems in one image is a large, sharp allocation
+# peak.  The default heap is enough most of the time and not every time, so the
+# suite gets room: a heap exhaustion during compilation reads as a test failure
+# and is not one.
+exec sbcl --dynamic-space-size "${CL_WAYLAND_TEST_HEAP_MB:-4096}" \
+  --non-interactive --no-userinit --no-sysinit \
   "${sbcl_evals[@]}" \
   --eval '(asdf:load-system "cl-wayland-tests")' \
   ${color_eval:+--eval "$color_eval"} \

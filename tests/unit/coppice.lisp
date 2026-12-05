@@ -2207,3 +2207,185 @@ which is the link WL_COMPOSITOR.CREATE_SURFACE makes in a real session."
              "the output is called what the session was told")
       (coppice:stop session)
       (ignore-errors (uiop:delete-directory-tree (pathname directory) :validate t)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Frame decorations (D163)
+;;;
+;;; The geometry is checked on numbers, because an inset is arithmetic.  The drawing is
+;;; checked on pixels, because "the border is drawn in the active colour" is a claim
+;;; about a picture, and the scene's own diff is what turns node changes into one.
+
+(defun find-title-node (frame)
+  "The text node FRAME's bar draws, or NIL."
+  (coppice:frame-decoration-title frame))
+
+(deftest a-plain-frame-has-no-chrome
+  (let ((decoration coppice:+plain-decoration+))
+    (ok (zerop (coppice:decoration-border-width decoration))
+        "a session that asks for nothing draws no border")
+    (ok (not (coppice:decoration-bar-drawn-p decoration))
+        "and no bar")
+    (ok (equal '(10 20 300 200)
+               (multiple-value-list
+                (coppice:frame-content-rect decoration 10 20 300 200)))
+        "so its content is the whole frame")))
+
+(deftest an-unconfigured-frame-leaves-the-output-alone
+  ;; A session that has asked for no chrome must draw exactly what it drew before there
+  ;; was any: the compositor's background, not a frame's.
+  (with-coppice (compositor :width 200 :height 200 :workspace-count 1)
+    (coppice:apply-layout compositor)
+    (cf:inject-pointer-motion compositor 190 190)
+    (cf:render-frame compositor)
+    (ok (= #xFF000000 (cf:frame-pixel compositor 100 100))
+        "an empty frame with the plain decoration paints nothing")))
+
+(deftest a-border-and-a-bar-inset-the-content
+  (let ((decoration (coppice:make-decoration :border-width 2 :bar :always
+                                             :bar-height 26)))
+    (ok (equal '(2 28 996 570)
+               (multiple-value-list
+                (coppice:frame-content-rect decoration 0 0 1000 600)))
+        "the client starts inside the border and below the top bar")
+    (let ((bottom (coppice:make-decoration :border-width 2 :bar :always
+                                           :bar-height 26 :bar-position :bottom)))
+      (ok (equal '(2 2 996 570)
+                 (multiple-value-list
+                  (coppice:frame-content-rect bottom 0 0 1000 600)))
+          "a bottom bar is taken from the bottom instead"))))
+
+(deftest a-bar-mode-decides-whether-the-bar-is-reserved
+  (let ((never (coppice:make-decoration :border-width 2 :bar :never :bar-height 26)))
+    (ok (equal '(2 2 996 596)
+               (multiple-value-list
+                (coppice:frame-content-rect never 0 0 1000 600)))
+        "a bar that is never drawn takes no room")
+    (ok (null (coppice:frame-bar-rect never 0 0 1000 600))
+        "and has no rectangle")
+    (let ((always (coppice:make-decoration :border-width 2 :bar :always :bar-height 26)))
+      (ok (equal '(2 2 996 26) (coppice:frame-bar-rect always 0 0 1000 600))
+          "the bar spans the frame's inner width, inside the border"))))
+
+(deftest a-decoration-section-is-the-frame-default
+  (with-coppice (compositor :width 800 :height 600)
+    (apply-rule-config compositor "(decoration :border-width 3 :bar :never)")
+    (multiple-value-bind (surface node toplevel) (fake-window compositor)
+      (declare (ignore node))
+      (coppice:apply-layout compositor)
+      (ok (equal '(3 3) (node-position surface))
+          "the client is placed inside the border")
+      (run-idles compositor)
+      (ok (some (lambda (configure)
+                  (and (= 794 (first configure)) (= 594 (second configure))))
+                (configure-shapes toplevel))
+          (format nil "and is asked for the inner size, got ~S"
+                  (configure-shapes toplevel))))))
+
+(deftest a-rule-overrides-the-decoration-of-the-window-it-names
+  (with-coppice (compositor :width 800 :height 600)
+    (apply-rule-config compositor "(decoration :border-width 2 :bar :never)
+(rule :app-id \"firefox\" :border-width 6)")
+    (multiple-value-bind (surface) (fake-window compositor :app-id "firefox")
+      (coppice:apply-layout compositor)
+      (let ((frame (coppice:window-frame surface compositor)))
+        (ok (= 6 (coppice:decoration-border-width
+                  (coppice:frame-decoration frame)))
+            "the rule's width is the frame's")
+        (ok (equal '(6 6) (node-position surface))
+            "and the client is inset by it")))))
+
+(deftest the-focused-frame-uses-the-active-colours
+  (with-coppice (compositor :width 1000 :height 600)
+    (apply-rule-config compositor
+                       "(decoration :border-width 4 :bar :never
+  :border-active \"#ff0000\" :border-inactive \"#0000ff\")")
+    (fake-window compositor)
+    (fake-window compositor)
+    (coppice:apply-layout compositor)
+    (cf:inject-pointer-motion compositor 950 550)
+    (cf:render-frame compositor)
+    (ok (= #xFFFF0000 (cf:frame-pixel compositor 550 0))
+        "the focused frame's border is the active colour")
+    (ok (= #xFF0000FF (cf:frame-pixel compositor 0 0))
+        "the other frame's border is the inactive one")
+    (coppice:focus-window :direction :previous :compositor compositor)
+    (cf:render-frame compositor)
+    (ok (= #xFFFF0000 (cf:frame-pixel compositor 0 0))
+        "focusing a frame colours its border active")
+    (ok (= #xFF0000FF (cf:frame-pixel compositor 550 0))
+        "and colours the frame it left inactive")))
+
+(deftest a-hidden-group-takes-its-chrome-with-it
+  (with-coppice (compositor :width 400 :height 300 :workspace-count 2)
+    (apply-rule-config compositor
+                       "(decoration :border-width 4 :bar :never
+  :border-active \"#00ff00\" :border-inactive \"#0000ff\")")
+    (fake-window compositor)
+    (coppice:apply-layout compositor)
+    (cf:inject-pointer-motion compositor 350 250)
+    (cf:render-frame compositor)
+    (ok (= #xFF00FF00 (cf:frame-pixel compositor 0 0))
+        "the shown group's frame is active and green")
+    (coppice:switch-workspace "2" :compositor compositor)
+    (cf:render-frame compositor)
+    (ok (= #xFF0000FF (cf:frame-pixel compositor 0 0))
+        "the empty group's frame is drawn inactive, so the green border is gone")
+    (coppice:switch-workspace "1" :compositor compositor)
+    (cf:render-frame compositor)
+    (ok (= #xFF00FF00 (cf:frame-pixel compositor 0 0))
+        "switching back draws the active border again")))
+
+(deftest an-empty-frame-still-shows-its-bar
+  (with-coppice (compositor :width 400 :height 300)
+    (apply-rule-config compositor
+                       "(decoration :border-width 2 :bar :always :bar-height 20
+  :border-inactive \"#445566\" :background-inactive \"#112233\")")
+    (coppice:apply-layout compositor)
+    (cf:inject-pointer-motion compositor 350 250)
+    (cf:render-frame compositor)
+    (ok (= #xFF445566 (cf:frame-pixel compositor 0 0))
+        "a frame with no client still draws its border")
+    (ok (= #xFF112233 (cf:frame-pixel compositor 10 10))
+        "and its bar, so an empty slot is visible before it is filled")))
+
+(deftest the-bar-shows-the-window-name
+  (with-coppice (compositor :width 400 :height 300)
+    (apply-rule-config compositor
+                       "(decoration :border-width 0 :bar :always :bar-height 20
+  :title-colour-active \"#ffffff\" :background-active \"#000000\")")
+    (multiple-value-bind (surface node toplevel)
+        (fake-window compositor :app-id "demo" :title "a demo window")
+      (declare (ignore node))
+      (coppice:apply-layout compositor)
+      (let* ((window (first (coppice:workspace-windows
+                             (coppice:current-workspace compositor))))
+             (frame (coppice:window-frame window compositor))
+             (title (find-title-node frame)))
+        (ok (typep title 'scene:text-node) "the frame owns a title node")
+        (ok (equal "a demo window" (scene:text-node-text title))
+            "the bar says the client's title")
+        (cf:inject-pointer-motion compositor 350 250)
+        (cf:render-frame compositor)
+        (ok (loop for y from 0 below 20
+                  thereis (loop for x from 0 below 200
+                                thereis (= #xFFFFFFFF
+                                           (cf:frame-pixel compositor x y))))
+            "and the title's pixels reach the frame")
+        (setf (srv:xdg-toplevel-title toplevel) "renamed")
+        (cf:on-surface-commit compositor surface)
+        (ok (equal "renamed" (scene:text-node-text title))
+            "a commit after a title change renames the bar")
+        (setf (srv:xdg-toplevel-title toplevel) nil)
+        (cf:on-surface-commit compositor surface)
+        (ok (equal "demo" (scene:text-node-text title))
+            "a client with no title is named by its application id")))))
+
+(deftest a-frame-with-no-rule-uses-the-section
+  (with-coppice (compositor :width 800 :height 600)
+    (apply-rule-config compositor "(decoration :border-width 5 :bar :never)")
+    (multiple-value-bind (surface) (fake-window compositor :app-id "other")
+      (coppice:apply-layout compositor)
+      (ok (= 5 (coppice:decoration-border-width
+                (coppice:frame-decoration
+                 (coppice:window-frame surface compositor))))
+          "a window no rule names keeps the section's decoration"))))
