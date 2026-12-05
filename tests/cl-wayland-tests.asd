@@ -67,6 +67,7 @@
                              (:file "text")
                              (:file "data-device")
                              (:file "layer-shell")
+                             (:file "idle-inhibit")
                              (:file "tinywl")
                              (:file "coppice")
                              (:file "windows")

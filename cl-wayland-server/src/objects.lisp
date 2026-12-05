@@ -252,7 +252,12 @@ print."))
    ;; The shell object that gave this surface a role (an XDG-SURFACE, here), or
    ;; NIL for a bare surface.  A wl_surface has at most one role, and the shell
    ;; object rather than this slot is where the role's state lives.
-   (shell-surface :initform nil :accessor surface-shell-surface))
+   (shell-surface :initform nil :accessor surface-shell-surface)
+   ;; The live zwp_idle_inhibitor_v1 objects made for this surface.  An idle
+   ;; inhibitor is not a role: it does not change what the surface is, only what
+   ;; the compositor may do to the output while the surface is visible.  More
+   ;; than one client object may inhibit the same surface, so this is a list.
+   (idle-inhibitors :initform nil :accessor surface-idle-inhibitors))
   (:documentation
    "wl_surface: the pending/current double buffer of everything a client draws.
 
@@ -943,6 +948,41 @@ properties: set_size, set_anchor, set_exclusive_zone, set_margin,
 set_keyboard_interactivity and set_layer all write PENDING, and the next wl_surface
 commit applies it.  CONFIGURED-P and PENDING-SERIALS make the configure/ack exchange
 mean something; MAPPED-P follows the wl_surface's buffer."))
+
+;;; ---------------------------------------------------------------------------
+;;; Idle inhibition
+;;;
+;;; zwp_idle_inhibit_manager_v1 creates a zwp_idle_inhibitor_v1 for a wl_surface.
+;;; The inhibitor is a separate object, not a role: any surface may have one, a
+;;; surface may have several, and destroying one says nothing about the others.
+;;; The live set is kept on the surface, because that is the question the
+;;; compositor asks: "may this surface keep the output awake?".
+;;; ---------------------------------------------------------------------------
+
+(defclass zwp-idle-inhibit-manager-v1 (resource)
+  ((inhibitors :initform nil :accessor zwp-idle-inhibit-manager-v1-inhibitors))
+  (:documentation
+   "zwp_idle_inhibit_manager_v1: the global a client binds to inhibit idle.
+
+The manager remembers the inhibitor objects it made only so that destroying it can
+unlink them from it; the inhibitors themselves survive their manager, as the objects
+made by a Wayland manager outlive the manager's own destructor."))
+
+(defclass zwp-idle-inhibitor-v1 (resource)
+  ((manager :initarg :manager :initform nil
+            :accessor zwp-idle-inhibitor-v1-manager)
+   (surface :initarg :surface :initform nil
+            :accessor zwp-idle-inhibitor-v1-surface)
+   ;; NIL once the wl_surface it named is gone.  The object stays alive because
+   ;; the client still owns the id; it simply stops inhibiting anything.
+   (live-p :initform t :accessor zwp-idle-inhibitor-v1-live-p))
+  (:documentation
+   "zwp_idle_inhibitor_v1: one surface's request to keep the output awake.
+
+The protocol has no events and no double-buffered state.  Creating the object is
+the request taking effect; destroying it is the request ending.  Whether the
+compositor honours it also depends on the surface being visible, which is the
+query SURFACE-IDLE-INHIBITED-P answers."))
 
 ;;; A role object that is not an xdg_surface has no xdg role.  The framework asks
 ;;; every surface's role object whether it is a window, and a layer surface is a

@@ -421,6 +421,12 @@ transitions and error replies the protocol requires.")
                 #:+zwlr-layer-surface-v1-anchor-bottom+
                 #:+zwlr-layer-surface-v1-anchor-left+
                 #:+zwlr-layer-surface-v1-anchor-right+)
+  ;; Idle inhibition.  Its objects are in OBJECTS.LISP and the state machine in
+  ;; IDLE-INHIBIT.LISP; the policy that would use it belongs to the compositor.
+  (:import-from #:idle-inhibit-unstable-v1
+                #:zwp-idle-inhibit-manager-v1.destroy
+                #:zwp-idle-inhibit-manager-v1.create-inhibitor
+                #:zwp-idle-inhibitor-v1.destroy)
   ;; xdg-shell has its own protocol XML, so its requests live in a generated
   ;; package of their own.  This server implements version 1 of it; see
   ;; XDG-SHELL.LISP for the state machine and the objects.
@@ -636,6 +642,9 @@ transitions and error replies the protocol requires.")
    #:surface-shell-check-commit
    #:surface-shell-committed
    #:surface-shell-lost
+   #:surface-destroyed
+   #:surface-idle-inhibitors
+   #:surface-idle-inhibited-p
    #:surface-committed
    #:surface-damage-since-frame
    #:surface-presented
@@ -730,6 +739,15 @@ transitions and error replies the protocol requires.")
    #:xdg-toplevel-decoration
    #:xdg-toplevel-decoration-mode
    #:toplevel-decoration-mode-changed
+   ;; Idle inhibition: the manager, the inhibitors, and the question a
+   ;; compositor asks of a surface.
+   #:zwp-idle-inhibit-manager-v1
+   #:zwp-idle-inhibitor-v1
+   #:zwp-idle-inhibit-manager-v1-inhibitors
+   #:zwp-idle-inhibitor-v1-manager
+   #:zwp-idle-inhibitor-v1-surface
+   #:zwp-idle-inhibitor-v1-live-p
+   #:add-idle-inhibit-manager-global
    ;; Popups and positioners: where a popup goes, and when it is dismissed.
    #:xdg-positioner
    #:xdg-popup

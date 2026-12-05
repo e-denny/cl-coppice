@@ -1408,6 +1408,7 @@ the INJECT-* calls stand in for an input device.")
    #:stack-layer-surface
    #:shell-takes-keyboard-focus
    #:layer-exclusive-focus-held-p
+   #:idle-inhibited-p
    #:on-surface-commit
    #:raise-window-with-popups
    #:sync-popup-positions
@@ -1732,6 +1733,7 @@ START-SWITCHER; ADVANCE-SWITCHER lets its own policy move the selection.")
                 #:stack-layer-surface
                 #:shell-takes-keyboard-focus
                 #:layer-exclusive-focus-held-p
+                #:idle-inhibited-p
                 #:on-surface-commit
                 #:raise-window-with-popups
                 #:sync-popup-positions
@@ -1906,6 +1908,7 @@ defines it.")
    #:stack-layer-surface
    #:shell-takes-keyboard-focus
    #:layer-exclusive-focus-held-p
+   #:idle-inhibited-p
    #:on-surface-commit
    #:raise-window-with-popups
    #:sync-popup-positions

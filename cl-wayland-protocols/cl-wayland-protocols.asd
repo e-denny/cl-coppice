@@ -32,7 +32,9 @@ system is written by hand."
         ((:module "xdg-decoration"
           :components ((:wayland-protocol "xdg-decoration-unstable-v1")))
          (:module "primary-selection"
-          :components ((:wayland-protocol "primary-selection-unstable-v1")))))))
+          :components ((:wayland-protocol "primary-selection-unstable-v1")))
+         (:module "idle-inhibit"
+          :components ((:wayland-protocol "idle-inhibit-unstable-v1")))))))
      (:module "wlr-protocols"
       :components
       ((:module "unstable"

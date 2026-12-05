@@ -373,6 +373,11 @@ global stays at version 3 rather than naming a device that does not exist."
     ;; protocol's state machine is the server's; where a surface goes is this
     ;; compositor's placement policy, in LAYER-SHELL.LISP.
     (srv:add-layer-shell-global display)
+    ;; Idle inhibition: a client asking that the output not blank or lock while
+    ;; it shows something that needs watching.  Nothing consults the answer yet
+    ;; because there is no idle timer; IDLE-INHIBITED-P is the state one will
+    ;; read.  The protocol lives in the server's IDLE-INHIBIT.LISP.
+    (srv:add-idle-inhibit-manager-global display)
     ;; The seat is advertised at version 4: capabilities and name, keymap and
     ;; repeat_info, pointer and keyboard events.  The keymap is generated from the
     ;; framework's own table, so nothing here links libxkbcommon.

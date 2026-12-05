@@ -144,6 +144,19 @@ otherwise reach a dead resource.  The default returns NIL.")
     (declare (ignore shell-surface surface))
     nil))
 
+(defgeneric surface-destroyed (surface)
+  (:documentation
+   "Called when SURFACE is about to be destroyed.
+
+The generic hook for objects that refer to a surface without being its role; an
+idle inhibitor is one.  It runs after SURFACE-SHELL-LOST and before the buffers are
+released, so a method may still read the surface.  Every such object must stop
+pointing at SURFACE: its own id may outlive the surface, but no request on it may
+reach the destroyed resource.  The default returns NIL.")
+  (:method (surface)
+    (declare (ignore surface))
+    nil))
+
 (defun frame-timestamp ()
   "The current time in milliseconds, wrapped to 32 bits.
 
@@ -274,12 +287,15 @@ A callback that will never fire is destroyed rather than leaked: the client's id
 comes back, and the client's event loop stops waiting for it.  A shell role that
 describes this surface is told it has lost it, so that no later request can write
 to an id that no longer exists.  The role is dropped first, so the hooks cannot see
-half-cleared state.  Only the current buffer is released; a buffer attached but
-never committed is dropped without a release.  Returns NIL."
+half-cleared state, and objects that merely refer to the surface -- an idle
+inhibitor -- are told through SURFACE-DESTROYED next.  Only the current buffer is
+released; a buffer attached but never committed is dropped without a release.
+Returns NIL."
   (let ((shell (surface-shell-surface surface)))
     (when shell
       (setf (surface-shell-surface surface) nil)
       (surface-shell-lost shell surface)))
+  (surface-destroyed surface)
   (release-surface-buffer surface)
   (dolist (callback (append (surface-committed-callbacks surface)
                             (surface-pending-frame-callbacks surface)))

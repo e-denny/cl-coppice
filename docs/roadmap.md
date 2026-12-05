@@ -642,7 +642,10 @@ Protocols (PLAN §6 "phase 6" rows)
 - [ ] `wl_compositor` v4 (`damage_buffer`): waybar and swaybg bind version 4 and refuse
       version 3, so a real bar needs this before layer rules can be exercised with one
 - [ ] `xdg-output`, `fractional-scale`, `viewporter`
-- [ ] `cursor-shape-v1`, `idle-inhibit`, `keyboard-shortcuts-inhibit`
+- [ ] `cursor-shape-v1`, `keyboard-shortcuts-inhibit`
+- [x] `idle-inhibit` (D167): the manager and inhibitor state, surface-lifetime handling,
+      and `cf:idle-inhibited-p`; the idle timer that will consult it is the session item
+      below, because there is no timeout or lock flow yet
 - [ ] `presentation-time`, `wlr-screencopy`, `wlr-output-management` (basic)
 - [ ] `xdg-activation`, `wlr-foreign-toplevel`
 - [ ] `ext-session-lock`
@@ -669,7 +672,9 @@ Decorations and text
       bitmap as the no-Pango fallback (D164)
 
 Session
-- [ ] lock screen flow; idle timeouts; logind sleep/lid; child process supervision
+- [ ] lock screen flow; idle timeouts; logind sleep/lid; child process supervision.
+      `idle-inhibit` state and the `cf:idle-inhibited-p` query are in place (D167); the
+      timer, blanking and lock flow that consume them are this item
 - [ ] screenshot tool; screencopy path for the portal
 
 **Gate:** the daily-driver checklist in PLAN §5, phase 6 — a full week of real use.

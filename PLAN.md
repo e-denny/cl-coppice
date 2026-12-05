@@ -968,6 +968,10 @@ gone; the control surface is exported functions plus a small eval channel.
   *Landed (D166):* `wlr-layer-shell` at version 4, with the configure/ack handshake, popup
   parenting, and a placement policy for anchors, margins, exclusive zones, the four layers
   and keyboard interactivity.
+  *Landed (D167):* `idle-inhibit` at version 1 -- the manager, the inhibitor state and
+  surface-lifetime handling -- with `cf:idle-inhibited-p` as the compositor's answer.  The
+  idle timeout, blanking and lock flow that will consult it are the session item below,
+  because the protocol has no effect until a policy reads it.
 - **Data device:** clipboard, primary selection, drag and drop with serial validation.
   *Landed early (D64):* `wl_data_device_manager` v3 -- the selection, offers and DnD -- because
   GDK refuses to bind a seat without it, which cost every GTK client its keyboard.

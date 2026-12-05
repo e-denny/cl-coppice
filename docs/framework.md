@@ -782,6 +782,19 @@ One output is the framework's model today, so an exclusive zone is the whole out
 layer rules -- a namespace choosing a layer, a named bar's placement -- remain the roadmap's
 "layer rules" item and need a configuration consumer.
 
+**idle-inhibit**: a client creates a `zwp_idle_inhibitor_v1` for one of its surfaces, and
+while it lives the compositor should not blank, dim, lock or power down the output showing
+that surface.  The protocol has no events, no error enum and no double-buffered state; its
+objects and lifetime handling are in `cl-wayland-server/src/idle-inhibit.lisp`.  An
+inhibitor is not a role -- any surface may have one, and a surface may have several -- so
+the live set is a list on the `wl_surface`.  An inhibitor whose surface is destroyed,
+unmapped or hidden is not honoured, but the client's object stays alive and destroyable;
+`surface-destroyed` is how the surface tells it to let go.  The compositor-facing answer is
+`cf:idle-inhibited-p`: true when a mapped surface of the compositor holds a live inhibitor.
+Occlusion is not modelled, since the framework has one output and no occluded-surface
+state.  There is no idle timeout or lock flow yet, so nothing consults the answer outside
+the tests; the timer that will is the session roadmap item.
+
 **data-device**: sources/offers with mime types, `set_selection`/`set_primary_selection`
 serial validation, DnD with `enter`/`motion`/`drop`/`leave` and cursor surfaces, and the
 awkward part — offers must be created on the target client's connection, not the source's.
@@ -808,6 +821,7 @@ ranges, initial events and the protocol set to compile:
    (wl-output       :version 4)
    (xdg-wm-base     :version 6)
    (wlr-layer-shell :version 4)
+   (idle-inhibit    :version 1)
    (xdg-decoration  :version 1)
    …))
 ```

@@ -51,6 +51,7 @@
     wayland.test.text
     wayland.test.data-device
     wayland.test.layer-shell
+    wayland.test.idle-inhibit
     wayland.test.tinywl
     wayland.test.coppice
     wayland.test.windows
