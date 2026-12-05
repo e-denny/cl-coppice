@@ -965,6 +965,9 @@ gone; the control surface is exported functions plus a small eval channel.
   `wlr-screencopy`, `xdg-activation`, `ext-session-lock`, `wlr-foreign-toplevel`,
   `presentation-time`, `wlr-output-management` (basic). `wp-viewporter` is also what
   `xwayland-satellite` needs, so X support becomes almost free once it lands (D12).
+  *Landed (D166):* `wlr-layer-shell` at version 4, with the configure/ack handshake, popup
+  parenting, and a placement policy for anchors, margins, exclusive zones, the four layers
+  and keyboard interactivity.
 - **Data device:** clipboard, primary selection, drag and drop with serial validation.
   *Landed early (D64):* `wl_data_device_manager` v3 -- the selection, offers and DnD -- because
   GDK refuses to bind a seat without it, which cost every GTK client its keyboard.

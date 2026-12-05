@@ -50,6 +50,7 @@
     wayland.test.switcher
     wayland.test.text
     wayland.test.data-device
+    wayland.test.layer-shell
     wayland.test.tinywl
     wayland.test.coppice
     wayland.test.windows

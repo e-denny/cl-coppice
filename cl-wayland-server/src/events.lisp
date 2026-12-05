@@ -362,3 +362,15 @@ reaching the wire."
 (defmethod ext-data-control-source-v1.cancelled
     ((source ext-data-control-source))
   (send-event source +ext-data-control-source-v1-cancelled+))
+
+;;; ---------------------------------------------------------------------------
+;;; The layer shell
+;;; ---------------------------------------------------------------------------
+
+(defmethod zwlr-layer-surface-v1.configure
+    ((layer-surface zwlr-layer-surface-v1) serial width height)
+  (send-event layer-surface +zwlr-layer-surface-v1-configure+
+              serial width height))
+
+(defmethod zwlr-layer-surface-v1.closed ((layer-surface zwlr-layer-surface-v1))
+  (send-event layer-surface +zwlr-layer-surface-v1-closed+))

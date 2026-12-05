@@ -1218,9 +1218,10 @@ gone."
 POPUP is the role object and SURFACE its wl_surface.  Unlike a toplevel there is
 nothing for the client to choose: the size comes from the positioner and the position
 from the compositor, so the configure is a decision.  A popup with no parent is not
-configured at all, because in v1 a null parent means some other protocol provides one,
-and none does here.  Returns the serial, or NIL when nothing was configured."
-  (let ((parent (xdg-popup-parent popup)))
+configured at all, because in v1 a null parent means some other protocol provides one;
+a layer surface's get_popup is that other protocol.  Returns the serial, or NIL when
+nothing was configured."
+  (let ((parent (or (xdg-popup-parent popup) (xdg-popup-layer-parent popup))))
     (cond
       ((null parent)
        (log-message :debug "popup ~D has no parent and no other protocol gives it one; not mapping"

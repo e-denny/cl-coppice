@@ -1,0 +1,308 @@
+;;;; SPDX-FileCopyrightText: 2026 Edgar Denny
+;;;; SPDX-License-Identifier: GPL-3.0-or-later
+;;;;
+;;;; Placement policy for layer surfaces: where a panel, a wallpaper and a
+;;;; notification go, and how much of the output each reserves.
+;;;;
+;;;; The protocol state machine is cl-wayland-server's LAYER-SHELL.LISP.  The one
+;;;; thing it cannot answer is a size: "0 means the compositor assigns it" is a
+;;;; question only the compositor can answer, because it knows the output and the
+;;;; other surfaces' exclusive zones.  This file is that answer, and the stacking
+;;;; and focusing that go with it:
+;;;;
+;;;;   * a layer surface is placed inside the output rectangle by its anchors and
+;;;;     margins, with both opposite anchors spanning the space between them;
+;;;;   * a positive exclusive zone reserves its distance plus the margin on that
+;;;;     edge, and a zero zone places the surface inside the usable area instead;
+;;;;   * the four layers stack below and above ordinary windows, background at the
+;;;;     bottom and overlay at the top;
+;;;;   * keyboard interactivity decides whether a surface can take the keyboard,
+;;;;     and an `exclusive' surface on the top or overlay layer keeps it.
+;;;;
+;;;; One output is the framework's model today, so an exclusive zone is the
+;;;; whole output's.  A multi-output compositor narrows each arrangement to its
+;;;; output's box, which is why the arithmetic takes a box rather than reading the
+;;;; compositor everywhere.
+
+(in-package #:cf.backend.headless)
+
+;;; ---------------------------------------------------------------------------
+;;; The state the protocol exposes
+;;; ---------------------------------------------------------------------------
+
+(defun layer-surface-exclusive-edge (layer-surface)
+  "The one edge LAYER-SURFACE's positive exclusive zone applies to, or NIL.
+
+The protocol makes a positive zone meaningful only when the surface is anchored to
+one edge, or to one edge and both perpendicular ones (a bar).  A corner anchor, two
+parallel anchors, all four anchors or none make the zone meaningless, and the spec
+says such a zone is treated as zero -- which is what NIL means here."
+  (let ((anchor (srv:layer-surface-anchor layer-surface)))
+    (when (plusp (srv:layer-surface-exclusive-zone layer-surface))
+      (let ((top (logtest anchor +zwlr-layer-surface-v1-anchor-top+))
+            (bottom (logtest anchor +zwlr-layer-surface-v1-anchor-bottom+))
+            (left (logtest anchor +zwlr-layer-surface-v1-anchor-left+))
+            (right (logtest anchor +zwlr-layer-surface-v1-anchor-right+)))
+        (cond
+          ;; Exactly one edge: a wallpaper, a side dock, a notification column.
+          ((and top (not bottom) (not left) (not right)) :top)
+          ((and bottom (not top) (not left) (not right)) :bottom)
+          ((and left (not right) (not top) (not bottom)) :left)
+          ((and right (not left) (not top) (not bottom)) :right)
+          ;; One edge and both perpendicular ones: a bar.
+          ((and top (not bottom) left right) :top)
+          ((and bottom (not top) left right) :bottom)
+          ((and left (not right) top bottom) :left)
+          ((and right (not left) top bottom) :right)
+          (t nil))))))
+
+(defun layer-surface-mapped-p (surface)
+  "Whether SURFACE is a live, mapped layer surface the compositor should arrange."
+  (let ((shell (and (srv:surface-mapped-p surface)
+                    (srv:surface-shell-surface surface))))
+    (and (typep shell 'srv:zwlr-layer-surface-v1)
+         (srv:zwlr-layer-surface-v1-live-p shell)
+         (not (srv:zwlr-layer-surface-v1-closed-p shell))
+         t)))
+
+;;; ---------------------------------------------------------------------------
+;;; The usable area
+;;; ---------------------------------------------------------------------------
+
+(defun layer-usable-area (compositor &optional exclude)
+  "The output rectangle left after every mapped positive exclusive zone.
+
+Returns four values: X, Y, WIDTH and HEIGHT in output space.  EXCLUDE is a layer
+surface to leave out, which is the surface being arranged: a bar does not reserve
+space from itself.  A zone's margin counts as part of the reservation, as the
+protocol says.
+
+Only a zone with an edge (LAYER-SURFACE-EXCLUSIVE-EDGE) reserves anything; the same
+surface that is treated as zero for placement because it is corner-anchored therefore
+reserves nothing.  A mapped surface with zone -1 reserves nothing either: it asked to
+stretch below the others."
+  (let ((left 0) (top 0) (right 0) (bottom 0))
+    (dolist (surface (compositor-surfaces compositor))
+      (let ((shell (and (layer-surface-mapped-p surface)
+                        (srv:surface-shell-surface surface))))
+        (when (and shell (not (eq shell exclude)))
+          (let ((edge (layer-surface-exclusive-edge shell)))
+            (when edge
+              (let ((zone (srv:layer-surface-exclusive-zone shell)))
+                (multiple-value-bind (margin-top margin-right margin-bottom margin-left)
+                    (srv:layer-surface-margins shell)
+                  (ecase edge
+                    (:top (setf top (max top (+ zone margin-top))))
+                    (:bottom (setf bottom (max bottom (+ zone margin-bottom))))
+                    (:left (setf left (max left (+ zone margin-left))))
+                    (:right (setf right (max right (+ zone margin-right))))))))))))
+    (let ((width (compositor-width compositor))
+          (height (compositor-height compositor)))
+      (values left top
+              (max 0 (- width left right))
+              (max 0 (- height top bottom))))))
+
+;;; ---------------------------------------------------------------------------
+;;; One surface's rectangle
+;;; ---------------------------------------------------------------------------
+
+(defun layer-surface-placement (compositor layer-surface)
+  "Where LAYER-SURFACE belongs on COMPOSITOR, as X, Y, WIDTH and HEIGHT.
+
+The rectangle is in output space.  A zero requested dimension is the span between the
+two opposite anchors, margins and any exclusive zones included; the protocol has
+already refused a zero dimension without opposite anchors.  A zero exclusive zone
+places the surface inside the usable area, so it moves out of the way of bars; a
+positive zone or -1 places it against the output's own edges."
+  (multiple-value-bind (usable-x usable-y usable-width usable-height)
+      (layer-usable-area compositor layer-surface)
+    (let* ((zone (srv:layer-surface-exclusive-zone layer-surface))
+           (relative (zerop zone))
+           (bounds-x (if relative usable-x 0))
+           (bounds-y (if relative usable-y 0))
+           (bounds-width (if relative usable-width (compositor-width compositor)))
+           (bounds-height (if relative usable-height (compositor-height compositor)))
+           (anchor (srv:layer-surface-anchor layer-surface))
+           (left-anchored (logtest anchor +zwlr-layer-surface-v1-anchor-left+))
+           (right-anchored (logtest anchor +zwlr-layer-surface-v1-anchor-right+))
+           (top-anchored (logtest anchor +zwlr-layer-surface-v1-anchor-top+))
+           (bottom-anchored (logtest anchor +zwlr-layer-surface-v1-anchor-bottom+)))
+      (multiple-value-bind (margin-top margin-right margin-bottom margin-left)
+          (srv:layer-surface-margins layer-surface)
+        (multiple-value-bind (requested-width requested-height)
+            (srv:layer-surface-size layer-surface)
+          (let* ((width (cond ((plusp requested-width) requested-width)
+                              ((and left-anchored right-anchored)
+                               (max 0 (- bounds-width margin-left margin-right)))
+                              (t 0)))
+                 (height (cond ((plusp requested-height) requested-height)
+                               ((and top-anchored bottom-anchored)
+                                (max 0 (- bounds-height margin-top margin-bottom)))
+                               (t 0)))
+                 (x (cond ((and left-anchored right-anchored)
+                           (+ bounds-x margin-left))
+                          (left-anchored (+ bounds-x margin-left))
+                          (right-anchored
+                           (- (+ bounds-x bounds-width) width margin-right))
+                          (t (+ bounds-x (floor (- bounds-width width) 2)))))
+                 (y (cond ((and top-anchored bottom-anchored)
+                           (+ bounds-y margin-top))
+                          (top-anchored (+ bounds-y margin-top))
+                          (bottom-anchored
+                           (- (+ bounds-y bounds-height) height margin-bottom))
+                          (t (+ bounds-y (floor (- bounds-height height) 2))))))
+            (values x y width height)))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Stacking
+;;; ---------------------------------------------------------------------------
+
+(defun layer-rank (layer)
+  "The draw-order rank of a layer: background, bottom, windows, top, overlay.
+
+Windows and everything with no layer rank sit between bottom and top, which is what
+the protocol's own description of the layers says."
+  (case layer
+    (:background 0)
+    (:bottom 1)
+    (:top 3)
+    (:overlay 4)
+    (t 2)))
+
+(defun layer-node-rank (node)
+  "The rank of NODE in the root's draw order: its surface's layer, or a window's 2."
+  (let* ((surface (and (typep node 'scene:buffer-node)
+                       (scene:buffer-node-surface node)))
+         (shell (and surface (srv:surface-shell-surface surface))))
+    (if (typep shell 'srv:zwlr-layer-surface-v1)
+        (layer-rank (srv:layer-surface-layer shell))
+        2)))
+
+(defun stack-layer-surface (compositor node layer)
+  "Put NODE in COMPOSITOR's root at the boundary its LAYER names, and return NODE.
+
+A node goes directly below the first sibling of a higher layer; the top layer has no
+higher sibling and is raised.  Nodes of the same layer keep whatever order they had,
+which the protocol leaves undefined, and the function never moves a non-layer node."
+  (let* ((scene (compositor-scene compositor))
+         (root (scene:scene-root scene))
+         (rank (layer-rank layer))
+         (children (scene:node-children root))
+         (higher (find-if (lambda (sibling)
+                            (and (not (eq sibling node))
+                                 (> (layer-node-rank sibling) rank)))
+                          children))
+         (x (scene:node-x node))
+         (y (scene:node-y node)))
+    (if higher
+        (scene:scene-place-node-below scene node :below higher :x x :y y)
+        (progn
+          (scene:set-node-position node x y)
+          (scene:node-raised node)))
+    node))
+
+;;; ---------------------------------------------------------------------------
+;;; Arranging
+;;; ---------------------------------------------------------------------------
+
+(defun arrange-layer-surfaces (compositor)
+  "Place every mapped layer surface of COMPOSITOR and configure a changed size.
+
+Each surface is stacked by layer and moved to its rectangle; one whose decided size
+differs from the size it was last configured with is sent a configure, and the
+CONFIGURE-LAYER-SURFACE call is what decides that, so a commit that changed only a
+buffer costs no protocol traffic.  Returns true when any node moved."
+  (let ((moved nil))
+    (dolist (surface (compositor-surfaces compositor))
+      (let ((layer-surface (srv:surface-shell-surface surface)))
+        (when (and (typep layer-surface 'srv:zwlr-layer-surface-v1)
+                   (srv:zwlr-layer-surface-v1-live-p layer-surface)
+                   (not (srv:zwlr-layer-surface-v1-closed-p layer-surface))
+                   (srv:surface-committed-p surface))
+          (multiple-value-bind (x y width height)
+              (layer-surface-placement compositor layer-surface)
+            ;; A surface that has not mapped has no node yet; its configure is
+            ;; still owed, because the size is what lets it attach a buffer.
+            (let ((node (and (srv:surface-mapped-p surface)
+                             (surface-scene-node surface))))
+              (when node
+                (unless (and (= x (scene:node-x node))
+                             (= y (scene:node-y node)))
+                  (scene:set-node-position node x y)
+                  (setf moved t))
+                (stack-layer-surface compositor node
+                                     (srv:layer-surface-layer layer-surface))))
+            (srv:configure-layer-surface layer-surface width height)))))
+    moved))
+
+;;; ---------------------------------------------------------------------------
+;;; The hooks the server calls
+;;; ---------------------------------------------------------------------------
+
+(defmethod srv:layer-surface-committed ((surface cf-surface)
+                                        (layer-surface srv:zwlr-layer-surface-v1))
+  "Arrange every layer surface after SURFACE's commit made its state current.
+
+Arranging all of them, rather than only the one that committed, is what makes an
+exclusive zone take effect on its neighbours: a bar that grows by eight pixels moves
+the notification below it without the notification's client doing anything.  A
+compositor with no layer surfaces pays one walk of its surface list per commit."
+  (let* ((owner (srv:surface-owner surface))
+         (compositor (and owner (cf-compositor-headless owner))))
+    (when compositor
+      ;; The commit path adds SURFACE to the list only after this hook, so the
+      ;; first configure would otherwise be arranged without the surface that
+      ;; asked for it.
+      (unless (member surface (compositor-surfaces compositor))
+        (setf (compositor-surfaces compositor)
+              (append (compositor-surfaces compositor) (list surface))))
+      (arrange-layer-surfaces compositor)))
+  nil)
+
+(defmethod srv:layer-surface-closed ((surface cf-surface)
+                                     (layer-surface srv:zwlr-layer-surface-v1))
+  "Take a closed layer surface off the screen; its client may still destroy it."
+  (declare (ignore layer-surface))
+  (let* ((owner (srv:surface-owner surface))
+         (compositor (and owner (cf-compositor-headless owner))))
+    (when compositor
+      (forget-surface compositor surface)))
+  nil)
+
+(defmethod on-new-layer-surface ((compositor headless-compositor) surface
+                                 (layer-surface srv:zwlr-layer-surface-v1))
+  "Give a mapped layer surface its node, then place and stack it.
+
+CALL-NEXT-METHOD creates the node and records it on the surface; the arrangement that
+follows reads the state the commit just applied."
+  (declare (ignore layer-surface))
+  (prog1 (call-next-method)
+    (arrange-layer-surfaces compositor)))
+
+;;; ---------------------------------------------------------------------------
+;;; Keyboard interactivity
+;;; ---------------------------------------------------------------------------
+
+(defmethod shell-takes-keyboard-focus ((compositor headless-compositor)
+                                       (shell srv:zwlr-layer-surface-v1))
+  "Whether a layer surface may take the keyboard, from its interactivity and layer.
+
+`exclusive' means the top and overlay layers keep the keyboard, and the protocol
+leaves the bottom and background layers to normal focus semantics.  `on-demand' is a
+normal focusable surface, which the map path does not focus by itself: the user's
+click does."
+  (declare (ignore compositor))
+  (case (srv:layer-surface-keyboard-interactivity shell)
+    (:exclusive (and (member (srv:layer-surface-layer shell) '(:top :overlay)) t))
+    (:on-demand t)
+    (t nil)))
+
+(defmethod layer-exclusive-focus-held-p ((compositor headless-compositor))
+  "Whether a mapped exclusive layer surface on the top or overlay layer exists."
+  (loop for surface in (compositor-surfaces compositor)
+        thereis (let ((shell (and (layer-surface-mapped-p surface)
+                                  (srv:surface-shell-surface surface))))
+                  (and shell
+                       (member (srv:layer-surface-layer shell) '(:top :overlay))
+                       (eq (srv:layer-surface-keyboard-interactivity shell)
+                           :exclusive)))))

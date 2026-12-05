@@ -41,7 +41,7 @@ decomposition is the part worth copying.
 | `cf.types.seat`, `.cursor` | `wlr_seat`, `wlr_cursor` | 3 | focus, capabilities, pointer/keyboard/touch, cursor |
 | `cf.types.xdg-shell` | `wlr_xdg_shell` | 3 | policy over the v1 state machine in `cl-wayland-server`; popups and positioners in 3f (D44) |
 | `cf.types.subcompositor` | `wlr_subcompositor` | 3 | subsurfaces, sync/desync, sublayers |
-| `cf.types.layer-shell` | `wlr_layer_shell_v1` | 6 | panels, notifications, exclusive zones |
+| `cf.types.layer-shell` | `wlr_layer_shell_v1` | 6 | panels, notifications, exclusive zones; the state machine is `cl-wayland-server/src/layer-shell.lisp`, the placement policy `cf.backend.headless`'s `src/layer-shell.lisp` |
 | `cf.types.data-device` | `wlr_data_device_manager` | 6 | the v3 protocol (selection + DnD) lives in `cl-wayland-server/src/data-device.lisp` and is published by the compositor (D64); primary selection and data-control are beside it in `primary-selection.lisp` and `data-control.lisp` (D165), sharing one source interface; a drawn drag icon is still phase 6 |
 | `cf.types.decoration` | `wlr_xdg_decoration` | 6 | server-side decoration negotiation |
 | `cf.types.screencopy` | `wlr_screencopy` | 6 | capture, portals |
@@ -751,13 +751,36 @@ subclass that specialises the same hooks. What is implemented:
   `xdg_popup.grab`), and a grab is refused — and therefore the popup dismissed — when its serial
   is not one this display issued.
 - **Not yet**: `reposition` and reactive positioning (v3+, so the global stays at v1),
-  decoration negotiation, configure bounds and `wm_capabilities` (v4/v5), and popups parented by
-  "some other protocol" (a null parent is created but never mapped: no layer-shell exists yet to
-  give it one).
+  decoration negotiation, configure bounds and `wm_capabilities` (v4/v5).  A popup whose parent
+  is supplied by another protocol is supported for the layer shell: `zwlr_layer_surface_v1.get_popup`
+  adopts it and `popup-parent-surface` gives placement the layer surface's wl_surface.
 - `move`/`resize` requests start grabs only if the serial is valid and the surface has focus.
 
 **layer-shell**: anchors, margins, exclusive zones (reserve space before placing content),
 keyboard interactivity (none/on-demand/exclusive), popup parenting, per-output layers.
+
+The protocol's double-buffered state and the configure/ack exchange are the server's
+(`cl-wayland-server/src/layer-shell.lisp`), because they are the same kind of thing as
+xdg-shell's handshake.  What needs the framework is the one question the state machine cannot
+answer: a zero size means "compositor assigns it", and only the compositor knows the output.
+`cf.backend.headless`'s `src/layer-shell.lisp` therefore answers `layer-surface-committed` with
+`configure-layer-surface` and owns the placement:
+
+- a positive exclusive zone, with a single edge or a bar's edge plus both perpendicular ones,
+  reserves its distance plus the margin; a corner, parallel, all-edge or unanchored zone reserves
+  nothing, as the protocol says;
+- an exclusive zone of zero places the surface inside the usable area, so a notification moves
+  down for a bar without its client doing anything; -1 stretches to the output's edges;
+- a zero dimension is the span between opposite anchors, margins and exclusive zones included;
+- the four layers stack below and above ordinary windows (background, bottom, top, overlay), and
+  a node is inserted at its layer's boundary rather than raised over everything;
+- keyboard interactivity decides focus: `exclusive` on the top or overlay layer holds the
+  keyboard, `on-demand` is focusable by click, and `none` never is.  A window cannot take the
+  keyboard from an exclusive surface, which is the lock-screen and password-prompt rule.
+
+One output is the framework's model today, so an exclusive zone is the whole output's.  Full
+layer rules -- a namespace choosing a layer, a named bar's placement -- remain the roadmap's
+"layer rules" item and need a configuration consumer.
 
 **data-device**: sources/offers with mime types, `set_selection`/`set_primary_selection`
 serial validation, DnD with `enter`/`motion`/`drop`/`leave` and cursor surfaces, and the

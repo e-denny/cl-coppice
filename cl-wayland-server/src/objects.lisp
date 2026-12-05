@@ -451,9 +451,12 @@ the positioner afterwards changes nothing."))
 (defclass xdg-popup (resource)
   ((shell-surface :initarg :shell-surface :initform nil
                   :accessor xdg-popup-shell-surface)
-   ;; The parent xdg_surface, or NIL for the case the XML allows and this server
-   ;; cannot honour: another protocol, a layer surface say, naming the parent.
+   ;; The parent xdg_surface, or NIL when the parent is a layer surface (LAYER-PARENT)
+   ;; or no other protocol has provided one.
    (parent :initform nil :accessor xdg-popup-parent)
+   ;; The parent layer surface when zwlr_layer_surface_v1.get_popup named one.  A
+   ;; popup has one parent, so at most one of PARENT and LAYER-PARENT is set.
+   (layer-parent :initform nil :accessor xdg-popup-layer-parent)
    ;; The positioner rule as it was when get_popup was called.
    (rule :initform nil :accessor xdg-popup-rule)
    ;; Where the compositor placed it, relative to the parent's window geometry:
@@ -477,9 +480,10 @@ geometry, which is why the arithmetic lives with the protocol (POPUP-POSITION)
 and the boundary comes from the compositor (POPUP-CONSTRAINT-BOX), given in the
 same space.
 
-DISMISSED-P is not the same as destroyed: the compositor takes a popup off the
-screen and tells the client (xdg_popup.popup_done), and the client destroys the
-object afterwards, in its own time."))
+PARENT is the xdg_surface it was made against, or NIL when a layer surface adopted
+it (LAYER-PARENT); POPUP-PARENT-SURFACE answers either kind.  DISMISSED-P is not the
+same as destroyed: the compositor takes a popup off the screen and tells the client
+(xdg_popup.popup_done), and the client destroys the object afterwards, in its own time."))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Shared memory
@@ -880,6 +884,90 @@ offer's mime types, and may set either from a source of its own."))
 
 It is the same bridge a wl_data_offer is: RECEIVE forwards to the source's send
 event, and the two clients never name each other."))
+
+;;; ---------------------------------------------------------------------------
+;;; The layer shell
+;;;
+;;; A layer surface is a role object of the same kind an xdg_surface is: it is
+;;; linked from the wl_surface's SHELL-SURFACE slot and the commit path calls its
+;;; role hooks.  What it is not is a window: it has no title, no app id and no
+;;; place in the focus stack.  Its state -- layer, anchor, desired size, margins,
+;;; exclusive zone and keyboard interactivity -- is double-buffered by this
+;;; protocol, so the class keeps the committed state and the pending one; the
+;;; state itself is a struct in LAYER-SHELL.LISP.
+;;; ---------------------------------------------------------------------------
+
+(defclass zwlr-layer-shell-v1 (resource)
+  ((surfaces :initform nil :accessor zwlr-layer-shell-v1-surfaces))
+  (:documentation
+   "zwlr_layer_shell_v1: the global a panel, wallpaper or notification binds.
+
+The manager remembers the layer surfaces it made only so that destroying it can say
+what survived, which the protocol already says: the surfaces stay alive.  It holds no
+placement policy; where a surface goes is the compositor's answer."))
+
+(defclass zwlr-layer-surface-v1 (resource)
+  ((manager :initarg :manager :initform nil :accessor zwlr-layer-surface-v1-manager)
+   (surface :initarg :surface :initform nil :accessor zwlr-layer-surface-v1-surface)
+   (output :initarg :output :initform nil :accessor zwlr-layer-surface-v1-output)
+   (namespace :initarg :namespace :initform "" :accessor zwlr-layer-surface-v1-namespace)
+   ;; The committed state and the state a commit will apply, both layer-surface-state
+   ;; structs (LAYER-SHELL.LISP).  Requests write the pending one.
+   (state :initform nil :accessor zwlr-layer-surface-v1-state)
+   (pending :initform nil :accessor zwlr-layer-surface-v1-pending)
+   ;; The configure/ack handshake, as for an xdg_surface: a buffer is legal only
+   ;; after the first configure has been acked, and every serial sent is kept until
+   ;; an ack consumes it.
+   (configured-p :initform nil :accessor zwlr-layer-surface-v1-configured-p)
+   (acknowledged-p :initform nil :accessor zwlr-layer-surface-v1-acknowledged-p)
+   (configure-serial :initform nil :accessor zwlr-layer-surface-v1-configure-serial)
+   (pending-serials :initform nil :accessor zwlr-layer-surface-v1-pending-serials)
+   (last-acked-serial :initform nil :accessor zwlr-layer-surface-v1-last-acked-serial)
+   (ack-count :initform 0 :accessor zwlr-layer-surface-v1-ack-count)
+   ;; The size last configured, so a compositor can avoid repeating a configure that
+   ;; says nothing new, and the tests can read what the client was told.
+   (configure-width :initform 0 :accessor zwlr-layer-surface-v1-configure-width)
+   (configure-height :initform 0 :accessor zwlr-layer-surface-v1-configure-height)
+   (configure-count :initform 0 :accessor zwlr-layer-surface-v1-configure-count)
+   (mapped-p :initform nil :accessor zwlr-layer-surface-v1-mapped-p)
+   ;; CLOSED-P is the compositor's closed event: the surface will not be shown again,
+   ;; and every later request that would change it is ignored rather than refused.
+   (closed-p :initform nil :accessor zwlr-layer-surface-v1-closed-p)
+   ;; NIL once the wl_surface it was made for is gone.
+   (live-p :initform t :accessor zwlr-layer-surface-v1-live-p))
+  (:documentation
+   "zwlr_layer_surface_v1: one surface's role as a layer of the desktop.
+
+The state is double-buffered by the protocol itself, unlike xdg-shell's immediate
+properties: set_size, set_anchor, set_exclusive_zone, set_margin,
+set_keyboard_interactivity and set_layer all write PENDING, and the next wl_surface
+commit applies it.  CONFIGURED-P and PENDING-SERIALS make the configure/ack exchange
+mean something; MAPPED-P follows the wl_surface's buffer."))
+
+;;; A role object that is not an xdg_surface has no xdg role.  The framework asks
+;;; every surface's role object whether it is a window, and a layer surface is a
+;;; role object too: the answer is no, rather than a type error on the commit path.
+
+(defmethod xdg-surface-role ((shell resource)) nil)
+(defmethod xdg-surface-role-name ((shell resource)) nil)
+(defmethod xdg-surface-window-geometry ((shell resource)) nil)
+
+;;; A layer surface does have a name, and the one place that benefits is the error a
+;;; client gets for trying to give a second role to a surface: "already has the NIL
+;;; role" would be true but useless.
+(defmethod xdg-surface-role-name ((shell zwlr-layer-surface-v1)) :layer-surface)
+
+(defgeneric popup-parent-surface (popup)
+  (:documentation
+   "The wl_surface POPUP is placed against, or NIL when it has no parent yet.
+
+An xdg_popup's parent is an xdg_surface or, as the layer shell allows, a layer
+surface; this is the one question placement asks of either.")
+  (:method ((popup xdg-popup))
+    (let ((shell (xdg-popup-parent popup)))
+      (or (and shell (xdg-surface-surface shell))
+          (let ((layer (xdg-popup-layer-parent popup)))
+            (and layer (zwlr-layer-surface-v1-surface layer)))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; The shared source interface

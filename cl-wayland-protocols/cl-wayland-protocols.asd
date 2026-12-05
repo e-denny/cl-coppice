@@ -32,5 +32,10 @@ system is written by hand."
         ((:module "xdg-decoration"
           :components ((:wayland-protocol "xdg-decoration-unstable-v1")))
          (:module "primary-selection"
-          :components ((:wayland-protocol "primary-selection-unstable-v1"))))))))))
+          :components ((:wayland-protocol "primary-selection-unstable-v1")))))))
+     (:module "wlr-protocols"
+      :components
+      ((:module "unstable"
+        :components
+        ((:wayland-protocol "wlr-layer-shell-unstable-v1"))))))))
 )

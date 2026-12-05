@@ -622,7 +622,8 @@ Window management
       suggestions, applied when a window maps, first match wins, and a rule's layout goes to
       the destination group (D157)
 - [ ] window rules that name an output or a size, and `:reapply` for windows already on screen
-- [ ] layer rules (bar/notification placement, exclusive zones)
+- [ ] layer rules (a namespace's layer, bar/notification placement): the protocol and a
+      basic policy have landed (D166); a rule that reads a namespace needs a config consumer
 - [ ] focus policy: follow-mouse vs click-to-focus, raise-on-focus, urgent hints
 - [ ] fullscreen/maximize, close, kill, scratchpad (cheap; add if time allows)
 
@@ -635,7 +636,10 @@ Protocols (PLAN §6 "phase 6" rows)
       interface (D165); live wl-clipboard 2.3 copies and pastes both selections
 - [ ] a drawn drag icon
 - [x] `xdg-decoration` (D163)
-- [ ] `wlr-layer-shell`, `xdg-output`, `fractional-scale`, `viewporter`
+- [x] `wlr-layer-shell` (D166): the manager and layer surface state machine, the
+      configure/ack handshake, popup parenting, and a placement policy that honours anchors,
+      margins, exclusive zones, the four layers and keyboard interactivity
+- [ ] `xdg-output`, `fractional-scale`, `viewporter`
 - [ ] `cursor-shape-v1`, `idle-inhibit`, `keyboard-shortcuts-inhibit`
 - [ ] `presentation-time`, `wlr-screencopy`, `wlr-output-management` (basic)
 - [ ] `xdg-activation`, `wlr-foreign-toplevel`

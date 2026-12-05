@@ -369,6 +369,10 @@ global stays at version 3 rather than naming a device that does not exist."
                     :interface "zxdg_decoration_manager_v1"
                     :version 1
                     :resource-class 'srv:zxdg-decoration-manager-v1)
+    ;; Layer surfaces: panels, wallpapers, notifications and lock screens.  The
+    ;; protocol's state machine is the server's; where a surface goes is this
+    ;; compositor's placement policy, in LAYER-SHELL.LISP.
+    (srv:add-layer-shell-global display)
     ;; The seat is advertised at version 4: capabilities and name, keymap and
     ;; repeat_info, pointer and keyboard events.  The keymap is generated from the
     ;; framework's own table, so nothing here links libxkbcommon.
@@ -460,6 +464,25 @@ places a window that needs no special treatment.")
                          (srv:resource-id surface) x y)
         node))))
 
+(defgeneric on-new-layer-surface (compositor surface layer-surface)
+  (:documentation
+   "SURFACE has just mapped as LAYER-SURFACE: give it a node and return it.
+
+The default creates the node at the scene origin.  A compositor with a placement
+policy -- layers, anchors, margins and exclusive zones -- specialises this to put the
+node where the protocol's state says; the framework still owns the node, its record on
+the surface and the pruning when the surface goes away.")
+  (:method ((compositor headless-compositor) surface layer-surface)
+    (let ((node (scene:scene-add-node (compositor-scene compositor)
+                                      (scene:make-buffer-node surface))))
+      (setf (surface-scene-node surface) node)
+      (srv:log-message :debug "client ~D: surface ~D mapped as a layer surface (~A ~S)"
+                       (srv:client-id (srv:resource-client surface))
+                       (srv:resource-id surface)
+                       (srv:layer-surface-layer layer-surface)
+                       (srv:zwlr-layer-surface-v1-namespace layer-surface))
+      node)))
+
 ;;; ---------------------------------------------------------------------------
 ;;; Fullscreen: the window is the screen
 ;;; ---------------------------------------------------------------------------
@@ -512,10 +535,10 @@ places a window that needs no special treatment.")
 (defun popup-parent-geometry (popup)
   "Where POPUP's parent geometry starts, in output space; two values or NIL.
 
-NIL when the parent has no scene node yet: a popup whose toplevel has not mapped has
-nothing to be placed against, and guessing (0, 0) would draw a menu in the corner."
-  (let* ((parent-shell (srv:xdg-popup-parent popup))
-         (parent-surface (and parent-shell (srv:xdg-surface-surface parent-shell)))
+NIL when the parent has no scene node yet: a popup whose parent has not mapped has
+nothing to be placed against, and guessing (0, 0) would draw a menu in the corner.  The
+parent is an xdg_surface or a layer surface; POPUP-PARENT-SURFACE answers either."
+  (let* ((parent-surface (srv:popup-parent-surface popup))
          (parent-node (and parent-surface (surface-scene-node parent-surface))))
     (when parent-node
       (multiple-value-bind (geometry-x geometry-y width height)
@@ -643,11 +666,11 @@ its cursor.  This method sets the flag for good and withdraws the node."
 (defun ensure-scene-node (compositor surface)
   "The node SURFACE is drawn through, creating it on the first mapped commit.
 
-A surface with a shell role is placed by ON-NEW-TOPLEVEL or ON-NEW-POPUP.  A bare
-wl_surface has no role and no compositor policy about where it goes, so its node stays
-at the scene origin and its attach offset -- the client's own statement about its
-content -- puts its pixels where the client asked.  A cursor surface gets no node at
-all (CURSOR-SURFACE-P, SURFACE-POINTER-IMAGE-P)."
+A surface with a shell role is placed by ON-NEW-TOPLEVEL, ON-NEW-POPUP or
+ON-NEW-LAYER-SURFACE.  A bare wl_surface has no role and no compositor policy about
+where it goes, so its node stays at the scene origin and its attach offset -- the
+client's own statement about its content -- puts its pixels where the client asked.  A
+cursor surface gets no node at all (CURSOR-SURFACE-P, SURFACE-POINTER-IMAGE-P)."
   (let ((node (surface-scene-node surface)))
     (unless node
       (unless (or (surface-pointer-image-p surface)
@@ -656,6 +679,11 @@ all (CURSOR-SURFACE-P, SURFACE-POINTER-IMAGE-P)."
                (role-name (and shell (srv:xdg-surface-role-name shell))))
           (setf node
                 (cond
+                  ;; A layer surface is a role of its own, not a window: its place
+                  ;; comes from anchors, margins and exclusive zones rather than
+                  ;; from the cascade.
+                  ((typep shell 'srv:zwlr-layer-surface-v1)
+                   (on-new-layer-surface compositor surface shell))
                   ;; A window is placed by policy; a popup is placed by the
                   ;; protocol's own answer (ON-NEW-POPUP); a bare surface is
                   ;; where its attach offset says.
@@ -743,10 +771,12 @@ follows has nothing to draw.  Returns SURFACE."
       ;; is a fight rather than a policy.
       (let ((first-map (null (surface-scene-node surface))))
         (ensure-scene-node compositor surface)
-        ;; The default policy, and the only one that can exist without a focus
-        ;; stack: a window that *maps* takes the keyboard, so the client learns it
-        ;; is activated and the keys it asked for arrive.  Once per map.
-        (when (and first-map (srv:surface-shell-surface surface))
+        ;; A surface that asks for the keyboard when it maps takes it, so the client
+        ;; learns it is activated and the keys it asked for arrive.  Once per map;
+        ;; what "asks" means is the role's own policy.
+        (when (and first-map
+                   (shell-takes-keyboard-focus
+                    compositor (srv:surface-shell-surface surface)))
           (focus-surface compositor surface))))
     ;; A resize from the top or left edge keeps the *opposite* edge still, and what
     ;; decides where the node goes is the size the client actually came back with, so
@@ -951,6 +981,39 @@ A window is itself; a popup is the window its toplevel belongs to; a roleless su
        (not (srv:resource-destroyed-p surface))
        (srv:surface-mapped-p surface)
        (focus-stack-window surface)))
+
+(defgeneric layer-exclusive-focus-held-p (compositor)
+  (:documentation
+   "Whether COMPOSITOR currently has a layer surface with exclusive keyboard focus.
+
+The layer shell's `exclusive' interactivity means the top-most surface on the top or
+overlay layer that asks for it always has the keyboard; a window must not take it away
+while such a surface exists.  The default answers no, because a compositor without the
+layer shell has no such surface.")
+  (:method (compositor)
+    (declare (ignore compositor))
+    nil))
+
+(defgeneric shell-takes-keyboard-focus (compositor shell)
+  (:documentation
+   "Whether the surface with role object SHELL may take the keyboard from COMPOSITOR.
+
+This is the single question the map and click paths ask, so a role cannot be focused
+on one path and not the other.  SHELL is NIL for a surface with no role.  The default
+answers no; the xdg-shell method allows windows and popups, and the layer shell method
+in LAYER-SHELL.LISP reads the surface's keyboard interactivity.")
+  (:method (compositor shell)
+    (declare (ignore compositor shell))
+    nil)
+  (:method ((compositor headless-compositor) (shell srv:xdg-surface))
+    (let ((role (srv:xdg-surface-role-name shell)))
+      (cond
+        ;; A menu takes the keyboard while it is up, whatever layer it belongs to.
+        ((eq role :popup) t)
+        ;; A window does not take the keyboard from an exclusive layer surface: a
+        ;; lock screen or a password prompt is exactly what that rule is for.
+        ((eq role :toplevel) (not (layer-exclusive-focus-held-p compositor)))
+        (t nil)))))
 
 (defun window-title (surface)
   "SURFACE's window title: the client's title, else its app id, else NIL.
@@ -1334,7 +1397,11 @@ client that never saw a press must not see its release.")
           (when surface
             (unless (eq surface (srv:seat-pointer-focus seat))
               (srv:set-pointer-focus seat surface x y))
-            (unless (eq surface (srv:seat-keyboard-focus seat))
+            ;; A layer surface or a window takes the keyboard only if its role says
+            ;; so: a click on a notification must not steal it from a password prompt.
+            (when (and (not (eq surface (srv:seat-keyboard-focus seat)))
+                       (shell-takes-keyboard-focus
+                        compositor (srv:surface-shell-surface surface)))
               (focus-surface compositor surface)))))
       (srv:send-pointer-button seat code state))))
 

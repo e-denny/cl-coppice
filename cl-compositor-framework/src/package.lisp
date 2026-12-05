@@ -1335,6 +1335,13 @@ SCROLL_* event, so reading both would scroll twice as fast as the finger moved."
                 #:wl-output.done)
   (:import-from #:cf.render
                 #:target-octets-copy)
+  ;; The layer shell's anchor bits, so the placement arithmetic names the protocol's
+  ;; own values rather than four magic numbers.
+  (:import-from #:wlr-layer-shell-unstable-v1
+                #:+zwlr-layer-surface-v1-anchor-top+
+                #:+zwlr-layer-surface-v1-anchor-bottom+
+                #:+zwlr-layer-surface-v1-anchor-left+
+                #:+zwlr-layer-surface-v1-anchor-right+)
   (:documentation
    "The headless backend: an in-memory target of a configured size, an idle-driven
 frame clock, and the readback a golden test needs
@@ -1393,6 +1400,14 @@ the INJECT-* calls stand in for an input device.")
    #:compositor-placement-y
    #:on-new-toplevel
    #:on-new-popup
+   #:on-new-layer-surface
+   #:arrange-layer-surfaces
+   #:layer-surface-placement
+   #:layer-usable-area
+   #:layer-surface-exclusive-edge
+   #:stack-layer-surface
+   #:shell-takes-keyboard-focus
+   #:layer-exclusive-focus-held-p
    #:on-surface-commit
    #:raise-window-with-popups
    #:sync-popup-positions
@@ -1709,6 +1724,14 @@ START-SWITCHER; ADVANCE-SWITCHER lets its own policy move the selection.")
                 #:compositor-placement-y
                 #:on-new-toplevel
                 #:on-new-popup
+                #:on-new-layer-surface
+                #:arrange-layer-surfaces
+                #:layer-surface-placement
+                #:layer-usable-area
+                #:layer-surface-exclusive-edge
+                #:stack-layer-surface
+                #:shell-takes-keyboard-focus
+                #:layer-exclusive-focus-held-p
                 #:on-surface-commit
                 #:raise-window-with-popups
                 #:sync-popup-positions
@@ -1875,6 +1898,14 @@ defines it.")
    #:compositor-placement-y
    #:on-new-toplevel
    #:on-new-popup
+   #:on-new-layer-surface
+   #:arrange-layer-surfaces
+   #:layer-surface-placement
+   #:layer-usable-area
+   #:layer-surface-exclusive-edge
+   #:stack-layer-surface
+   #:shell-takes-keyboard-focus
+   #:layer-exclusive-focus-held-p
    #:on-surface-commit
    #:raise-window-with-popups
    #:sync-popup-positions

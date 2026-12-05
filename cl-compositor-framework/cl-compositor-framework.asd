@@ -28,6 +28,7 @@ scene graph, seat and focus policy, and the shell protocol state machines."
                (:file "src/session")
                (:file "src/vt")
                (:file "src/headless")
+               (:file "src/layer-shell")
                (:file "src/libinput")
                (:file "src/switcher")
                (:file "src/nested")))

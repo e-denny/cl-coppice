@@ -392,6 +392,35 @@ transitions and error replies the protocol requires.")
                 #:+ext-data-control-source-v1-cancelled+
                 #:+ext-data-control-device-v1-error-used-source+
                 #:+ext-data-control-source-v1-error-invalid-offer+)
+  ;; The layer shell.  Its objects are in OBJECTS.LISP and the state machine in
+  ;; LAYER-SHELL.LISP; the placement policy belongs to the compositor.
+  (:import-from #:wlr-layer-shell-unstable-v1
+                #:zwlr-layer-shell-v1.destroy
+                #:zwlr-layer-shell-v1.get-layer-surface
+                #:zwlr-layer-surface-v1.set-size
+                #:zwlr-layer-surface-v1.set-anchor
+                #:zwlr-layer-surface-v1.set-exclusive-zone
+                #:zwlr-layer-surface-v1.set-margin
+                #:zwlr-layer-surface-v1.set-keyboard-interactivity
+                #:zwlr-layer-surface-v1.get-popup
+                #:zwlr-layer-surface-v1.ack-configure
+                #:zwlr-layer-surface-v1.destroy
+                #:zwlr-layer-surface-v1.set-layer
+                #:zwlr-layer-surface-v1.configure
+                #:zwlr-layer-surface-v1.closed
+                #:+zwlr-layer-surface-v1-configure+
+                #:+zwlr-layer-surface-v1-closed+
+                #:+zwlr-layer-shell-v1-error-role+
+                #:+zwlr-layer-shell-v1-error-invalid-layer+
+                #:+zwlr-layer-shell-v1-error-already-constructed+
+                #:+zwlr-layer-surface-v1-error-invalid-surface-state+
+                #:+zwlr-layer-surface-v1-error-invalid-size+
+                #:+zwlr-layer-surface-v1-error-invalid-anchor+
+                #:+zwlr-layer-surface-v1-error-invalid-keyboard-interactivity+
+                #:+zwlr-layer-surface-v1-anchor-top+
+                #:+zwlr-layer-surface-v1-anchor-bottom+
+                #:+zwlr-layer-surface-v1-anchor-left+
+                #:+zwlr-layer-surface-v1-anchor-right+)
   ;; xdg-shell has its own protocol XML, so its requests live in a generated
   ;; package of their own.  This server implements version 1 of it; see
   ;; XDG-SHELL.LISP for the state machine and the objects.
@@ -714,6 +743,8 @@ transitions and error replies the protocol requires.")
    #:xdg-positioner-rule
    #:xdg-popup-shell-surface
    #:xdg-popup-parent
+   #:xdg-popup-layer-parent
+   #:popup-parent-surface
    #:xdg-popup-rule
    #:xdg-popup-geometry
    #:xdg-popup-configure-count
@@ -916,6 +947,54 @@ transitions and error replies the protocol requires.")
    #:selection-source-send
    #:selection-source-cancelled
    #:selection-source-target
+   ;; The layer shell: a surface that is a panel or a wallpaper rather than a
+   ;; window, and the hooks a compositor places it through.
+   #:zwlr-layer-shell-v1
+   #:zwlr-layer-surface-v1
+   #:zwlr-layer-shell-v1-surfaces
+   #:zwlr-layer-surface-v1-manager
+   #:zwlr-layer-surface-v1-surface
+   #:zwlr-layer-surface-v1-output
+   #:zwlr-layer-surface-v1-namespace
+   #:zwlr-layer-surface-v1-state
+   #:zwlr-layer-surface-v1-pending
+   #:zwlr-layer-surface-v1-configured-p
+   #:zwlr-layer-surface-v1-acknowledged-p
+   #:zwlr-layer-surface-v1-configure-serial
+   #:zwlr-layer-surface-v1-pending-serials
+   #:zwlr-layer-surface-v1-last-acked-serial
+   #:zwlr-layer-surface-v1-ack-count
+   #:zwlr-layer-surface-v1-configure-width
+   #:zwlr-layer-surface-v1-configure-height
+   #:zwlr-layer-surface-v1-configure-count
+   #:zwlr-layer-surface-v1-mapped-p
+   #:zwlr-layer-surface-v1-closed-p
+   #:zwlr-layer-surface-v1-live-p
+   #:layer-surface-state
+   #:make-layer-surface-state
+   #:layer-surface-state-layer
+   #:layer-surface-state-width
+   #:layer-surface-state-height
+   #:layer-surface-state-anchor
+   #:layer-surface-state-exclusive-zone
+   #:layer-surface-state-margin-top
+   #:layer-surface-state-margin-right
+   #:layer-surface-state-margin-bottom
+   #:layer-surface-state-margin-left
+   #:layer-surface-state-keyboard-interactivity
+   #:layer-surface-layer
+   #:layer-surface-anchor
+   #:layer-surface-size
+   #:layer-surface-exclusive-zone
+   #:layer-surface-margins
+   #:layer-surface-keyboard-interactivity
+   #:layer-surface-output
+   #:add-layer-shell-global
+   #:configure-layer-surface
+   #:close-layer-surface
+   #:layer-surface-committed
+   #:layer-surface-closed
+   #:+layer-shell-version+
    ;; Globals: what the compositor offers, and the bind that hands it out.
    #:global
    #:global-name

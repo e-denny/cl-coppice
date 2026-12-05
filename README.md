@@ -174,7 +174,11 @@ What exists:
   scale, with the 5x7 bitmap font as the fallback when Pango is not installed (D164).
   Primary selection and `ext_data_control_v1` share the seat's selections through one
   source interface, so a clipboard manager sees both and may set either while a normal
-  client sees what it set (D165).  A
+  client sees what it set (D165).  `wlr-layer-shell` gives panels, wallpapers and
+  notifications their own role: the protocol's double-buffered state and configure
+  handshake, and a placement policy that reserves exclusive zones, spans a zero size
+  between opposite anchors, stacks by layer and lets an exclusive surface hold the
+  keyboard (D166).  A
   session is headless, nested inside another compositor, or on a VT: `coppice:main` nests by default
   when WAYLAND_DISPLAY names a live compositor, and `--headless`/`--nested`/`--drm` choose
   explicitly. A new window joins the focused region's selected group and is tiled
