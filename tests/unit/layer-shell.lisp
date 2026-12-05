@@ -703,6 +703,50 @@ before the compositor has arranged it."
         (ok (< window-index top-index))
         (ok (< top-index overlay-index))))))
 
+(deftest a-window-that-maps-after-a-panel-goes-under-it
+  (with-layer-compositor (compositor)
+    (let* ((panel (fake-layer-surface compositor :layer :top
+                                      :width 1000 :height 30 :zone 30))
+           (panel-node (cf:surface-scene-node
+                        (srv:zwlr-layer-surface-v1-surface panel))))
+      (cf:arrange-layer-surfaces compositor)
+      ;; A window opening after the panel: the node is added on top, which is what a
+      ;; mapping does, and ON-NEW-TOPLEVEL then puts it in the windows' band.
+      (let ((window (fake-window-node compositor)))
+        (cf:raise-window-with-popups compositor window)
+        (ok (< (node-index compositor window) (node-index compositor panel-node))
+            "the new window is below the top layer")))))
+
+(deftest raising-a-window-does-not-lift-it-over-a-panel
+  (with-layer-compositor (compositor)
+    (let* ((window (fake-window-node compositor))
+           (panel (fake-layer-surface compositor :layer :top
+                                      :width 1000 :height 30 :zone 30))
+           (overlay (fake-layer-surface compositor :layer :overlay
+                                        :width 50 :height 50 :zone -1))
+           (panel-node (cf:surface-scene-node
+                        (srv:zwlr-layer-surface-v1-surface panel)))
+           (overlay-node (cf:surface-scene-node
+                          (srv:zwlr-layer-surface-v1-surface overlay))))
+      (cf:arrange-layer-surfaces compositor)
+      (cf:raise-window-with-popups compositor window)
+      (ok (< (node-index compositor window) (node-index compositor panel-node))
+          "a raised window stays below the top layer")
+      (ok (< (node-index compositor panel-node) (node-index compositor overlay-node))
+          "and the overlay layer stays above them both"))))
+
+(deftest a-window-still-rises-to-the-top-with-no-layers-above-it
+  (with-layer-compositor (compositor)
+    (let* ((background (fake-layer-surface compositor :layer :background
+                                           :width 100 :height 100 :zone -1))
+           (background-node (cf:surface-scene-node
+                             (srv:zwlr-layer-surface-v1-surface background)))
+           (window (fake-window-node compositor)))
+      (cf:arrange-layer-surfaces compositor)
+      (cf:raise-window-with-popups compositor window)
+      (ok (> (node-index compositor window) (node-index compositor background-node))
+          "with nothing above the windows, a raise is a raise"))))
+
 (deftest keyboard-interactivity-decides-who-may-take-the-keyboard
   (with-layer-compositor (compositor)
     (let ((exclusive (fake-layer-surface compositor :layer :top

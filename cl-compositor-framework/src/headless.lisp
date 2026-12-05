@@ -747,6 +747,9 @@ places a window that needs no special treatment.")
           (when (and (typep role 'srv:xdg-toplevel)
                      (srv:xdg-toplevel-fullscreen-p role))
             (scene:set-node-position node 0 0)))
+        ;; A window maps after the panels that were already there, so the top of the
+        ;; stack would put it over them.  It joins the windows' band instead.
+        (raise-window-with-popups compositor node)
         (srv:log-message :debug "client ~D: surface ~D placed at (~D, ~D)"
                          (srv:client-id (srv:resource-client surface))
                          (srv:resource-id surface) x y)
@@ -1011,16 +1014,39 @@ is the association that decided where they were drawn.  Returns NIL."
             for popup-node = (and popup-surface (surface-scene-node popup-surface))
             when popup-node collect popup-node))))
 
+(defun layer-above-windows-node (compositor)
+  "The lowest root child in a layer above ordinary windows, or NIL.
+
+The top and overlay layers are drawn above windows by the protocol, so a window and its
+popups belong directly below the first such node.  NIL means there is no layer surface
+above the windows, so the top of the stack is the windows' own."
+  (find-if (lambda (node) (>= (layer-node-rank node) 3))
+           (scene:node-children (scene:scene-root (compositor-scene compositor)))))
+
 (defun raise-window-with-popups (compositor node)
   "Raise NODE and keep its window's popups above it; returns NODE.
 
 A menu is not a window with its own place in the stack: it belongs to the window it
 dropped from.  Raising the window alone would bury its menu; raising the menu alone
-would be true only until the next click raised the window."
-  (scene:node-raised node)
-  (dolist (popup-node (popup-nodes-of compositor node))
-    (scene:node-raised popup-node))
-  node)
+would be true only until the next click raised the window.  The whole run stops below
+the top and overlay layers rather than at the top of the stack: the root's order is
+only a list, so raising a window is what would otherwise put it over a panel, and a
+click is not allowed to do that.  Layers of the same rank keep their order."
+  (let* ((scene (compositor-scene compositor))
+         (boundary (layer-above-windows-node compositor))
+         (run (cons node (popup-nodes-of compositor node))))
+    (if boundary
+        ;; Insert last member first, each directly below the boundary, so the run
+        ;; ends up in order with the window at its bottom.
+        (dolist (member (reverse run))
+          (scene:scene-place-node-below scene member :below boundary
+                                        :x (scene:node-x member)
+                                        :y (scene:node-y member)))
+        (progn
+          (scene:node-raised node)
+          (dolist (popup-node (cdr run))
+            (scene:node-raised popup-node))))
+    node))
 
 (defgeneric on-new-popup (compositor surface popup)
   (:documentation

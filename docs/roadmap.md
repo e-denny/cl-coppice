@@ -644,10 +644,14 @@ Window management
       the destination group (D157)
 - [ ] window rules that name an output or a size, and `:reapply` for windows already on screen
 - [ ] layer rules (a namespace's layer, bar/notification placement): the protocol and a
-      basic policy have landed (D166); a rule that reads a namespace needs a config consumer
+      basic policy have landed (D166), and a window can no longer be raised over a top or
+      overlay layer (D179); a rule that reads a namespace needs a config consumer, and
+      windows are not yet pushed out of an exclusive zone
 - [x] focus policy, the click half: a press focuses the window under the pointer and
       raises it with its popups, and only for windows -- a layer surface is not lifted by
-      a click (D172).  Follow-mouse, click-to-focus as a *choice* and urgent hints remain
+      a click (D172).  A raise stops at the top and overlay layers, so a click cannot put
+      a window over a panel (D179).  Follow-mouse, click-to-focus as a *choice* and urgent
+      hints remain
 - [ ] fullscreen/maximize, close, kill, scratchpad (cheap; add if time allows)
 
 Protocols (PLAN §6 "phase 6" rows)
