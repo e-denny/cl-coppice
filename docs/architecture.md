@@ -200,6 +200,10 @@ created by the generated file, re-exported by the system that implements it.  Ge
 sources are written to the ASDF output cache, never next to the XML. No package ever shadows a protocol name with a framework name:
 framework objects carry their own prefix (`cf-surface`, `cf-output`).
 
+Mermaid diagrams of the core's classes, id namespaces, message path and
+schema/codegen relationships are in
+[`core-object-model.md`](core-object-model.md).
+
 ## 3. Two kinds of object
 
 This is the central design decision (D7), so it is worth being precise.
