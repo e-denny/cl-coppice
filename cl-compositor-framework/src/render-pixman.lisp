@@ -41,6 +41,7 @@
 
 (defconstant +format-a8r8g8b8+ #x20028888)
 (defconstant +format-x8r8g8b8+ #x20020888)
+(defconstant +format-a8+ #x08018000)
 
 (defconstant +op-src+ 1)
 (defconstant +op-over+ 3)
@@ -87,7 +88,8 @@ x bits are undefined and OVER would blend them."
 ;;; ---------------------------------------------------------------------------
 
 (defclass pixman-renderer (renderer)
-  ()
+  ((rounded-masks :initform (make-hash-table :test #'equal)
+                  :accessor renderer-rounded-masks))
   (:documentation
    "The reference renderer: libpixman over whatever memory it is handed.
 
@@ -181,6 +183,139 @@ pixman image."
                                   0 0 0 0 x y width height)
                     t)
                (%image-unref image)))
+        (cffi:foreign-free pixel)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Rounded rectangles
+;;; ---------------------------------------------------------------------------
+;;
+;; A rounded rectangle is drawn through a coverage mask: one byte of alpha per pixel,
+;; computed once per shape and cached on the renderer, then composited with the same
+;; one-pixel solid source a translucent fill uses.  The mask is the expensive part and
+;; depends only on the geometry, so a window that is resized pays for the masks its
+;; sizes need and a frame that merely repaints pays for none.
+
+(defun rounded-coverage (px py width height radius)
+  "Coverage of the point PX, PY inside a rounded rectangle, from 0 to 255.
+
+PX and PY are pixel coordinates with the shape's corner at (0, 0), and the point is
+the centre of a pixel.  The shape is WIDTH x HEIGHT with corners of RADIUS, clamped to
+half the shorter side.  A point well inside is 255, one well outside is 0, and one on
+the boundary is a fraction: coverage is the signed distance to the outline with half a
+pixel of ramp, which is how a shape is drawn without a staircase.  RADIUS 0 is the
+square case, answered exactly."
+  (when (and (plusp width) (plusp height))
+    (let* ((limit (floor (min width height) 2))
+           (radius (max 0 (min radius limit))))
+      (if (zerop radius)
+          (if (and (<= 0 px width) (<= 0 py height)) 255 0)
+          (let* ((centre-x (max radius (min px (- width radius))))
+                 (centre-y (max radius (min py (- height radius))))
+                 (dx (- px centre-x))
+                 (dy (- py centre-y))
+                 (distance-squared (+ (* dx dx) (* dy dy)))
+                 (inner (- radius 0.5))
+                 (outer (+ radius 0.5)))
+            (cond ((<= distance-squared (* inner inner)) 255)
+                  ((>= distance-squared (* outer outer)) 0)
+                  (t (round (* 255
+                               (+ 0.5 (- radius (sqrt distance-squared))))))))))))
+
+(defun rounded-ring-coverage (px py width height radius thickness)
+  "Coverage of the point PX, PY inside a border band of THICKNESS, from 0 to 255.
+
+The band is the area inside the rounded rectangle and outside the same shape inset by
+THICKNESS, so it is the shape's outline with width -- a frame's border.  Arguments are
+in the same coordinates and have the same meaning as ROUNDED-COVERAGE's.  A thickness
+that leaves no hole answers 255 everywhere inside."
+  (let* ((inner-width (- width (* 2 thickness)))
+         (inner-height (- height (* 2 thickness)))
+         (outer (rounded-coverage px py width height radius))
+         (inner (if (and (plusp inner-width) (plusp inner-height))
+                    (rounded-coverage (- px thickness) (- py thickness)
+                                      inner-width inner-height
+                                      (max 0 (- radius thickness)))
+                    0)))
+    (max 0 (- outer inner))))
+
+(defun mask-stride (width)
+  "The bytes per row of a WIDTH-wide alpha mask: WIDTH rounded up to four.
+
+pixman refuses an image whose stride is not a multiple of four, which a mask's own
+width often is not -- 550 fails and 100 does not -- so the rows are padded rather than
+the shape being rejected."
+  (logand (+ width 3) (lognot 3)))
+
+(defun make-rounded-mask (width height radius thickness)
+  "The coverage mask of a WIDTH x HEIGHT shape: a row-major octet vector.
+
+THICKNESS 0 is a filled shape and a positive value is the border band of that width.
+The vector has one byte per pixel plus the padding MASK-STRIDE describes, and is what
+ROUNDED-MASK caches."
+  (let* ((stride (mask-stride width))
+         (octets (make-array (* stride height) :element-type '(unsigned-byte 8)
+                                                 :initial-element 0)))
+    (dotimes (y height)
+      (dotimes (x width)
+        (setf (aref octets (+ (* y stride) x))
+              (if (plusp thickness)
+                  (rounded-ring-coverage (+ x 0.5) (+ y 0.5)
+                                         width height radius thickness)
+                  (rounded-coverage (+ x 0.5) (+ y 0.5) width height radius)))))
+    octets))
+
+(defparameter +rounded-mask-cache-size+ 256
+  "How many rounded masks one renderer keeps.
+
+A mask is a few bytes per pixel, so a bound is a bound in megabytes: 256 entries of a
+1500x900 frame's background would be too many, which is why the table is cleared rather
+than grown.  A frame is drawn at one or two sizes at a time, so a clear costs the next
+frame its masks once and then settles.")
+
+(defun rounded-mask (renderer width height radius thickness)
+  "The cached coverage mask of WIDTH x HEIGHT with RADIUS and THICKNESS in RENDERER.
+
+Creates it on first use and answers the same vector afterwards, so a repaint of a frame
+that has not changed size allocates nothing."
+  (let* ((table (renderer-rounded-masks renderer))
+         (key (list width height radius thickness))
+         (mask (gethash key table)))
+    (unless mask
+      (when (>= (hash-table-count table) +rounded-mask-cache-size+)
+        (clrhash table))
+      (setf mask (make-rounded-mask width height radius thickness)
+            (gethash key table) mask))
+    mask))
+
+(defun composite-mask-colour (target mask width height x y argb)
+  "Composite ARGB through the coverage MASK of WIDTH x HEIGHT at X, Y of TARGET.
+
+MASK is a row-major octet vector as ROUNDED-MASK answers, and ARGB a premultiplied
+colour.  The mask multiplies the colour's alpha, so a translucent border keeps its
+translucency.  The vector is pinned for the call and the pixman image created over it
+is released before the pin ends, because pixman reads it during the composite rather
+than copying it.  Returns true when it drew."
+  (when (and (plusp width) (plusp height))
+    (let ((pixel (cffi:foreign-alloc :uint32 :count 1 :initial-element argb)))
+      (unwind-protect
+           (let ((source (%create-bits +format-a8r8g8b8+ 1 1 pixel 4)))
+             (when (cffi:null-pointer-p source)
+               (return-from composite-mask-colour nil))
+             (unwind-protect
+                  (cffi:with-pointer-to-vector-data (pointer mask)
+                    (let ((mask-image (%create-bits +format-a8+ width height
+                                                   pointer (mask-stride width))))
+                      (when (cffi:null-pointer-p mask-image)
+                        (return-from composite-mask-colour nil))
+                      (unwind-protect
+                           (progn
+                             (%set-repeat source +repeat-normal+)
+                             (%composite32 +op-over+ source mask-image
+                                           (target-image target)
+                                           0 0 0 0 x y width height)
+                             t)
+                        (%image-unref mask-image))))
+               (%image-unref source)))
         (cffi:foreign-free pixel)))))
 
 (defun straight-channel (premultiplied alpha shift)
@@ -559,6 +694,34 @@ Returns the value of FILL-BOXES-WITH: true when pixman reports a fill."
                 (cffi:foreign-slot-value box '(:struct pixman-box32) 'x2) x2
                 (cffi:foreign-slot-value box '(:struct pixman-box32) 'y2) y2)
           (fill-boxes-with target box 1 argb))))))
+
+(defmethod fill-rounded-rect ((target pixman-target) x y width height radius argb)
+  "Fill the X, Y, WIDTH x HEIGHT rectangle of TARGET with corners of RADIUS.
+
+RADIUS 0 is FILL-RECT, the exact square, which is why a frame without rounding keeps
+its pixels.  Otherwise the shape is composited through a cached coverage mask, so a
+repaint of the same frame costs one composite.  Returns true when it drew."
+  (if (<= radius 0)
+      (fill-rect target x y width height argb)
+      (when (and (plusp width) (plusp height))
+        (composite-mask-colour target
+                               (rounded-mask (target-renderer target)
+                                             width height radius 0)
+                               width height x y argb))))
+
+(defmethod stroke-rounded-rect ((target pixman-target) x y width height radius thickness
+                                argb)
+  "Stroke the X, Y, WIDTH x HEIGHT rectangle of TARGET inside a band of THICKNESS.
+
+The band is the rounded rectangle's outline, drawn through a cached mask of the ring
+between the shape and the shape inset by THICKNESS -- a frame's border as one shape,
+which is what rounds its corners.  Returns true when it drew, and NIL for a thickness
+of zero."
+  (when (and (plusp width) (plusp height) (plusp thickness))
+    (composite-mask-colour target
+                           (rounded-mask (target-renderer target)
+                                         width height radius thickness)
+                           width height x y argb)))
 
 (defmethod composite-bitmap ((target pixman-target) octets width height &key (x 0) (y 0)
                                                                          dest-width dest-height)

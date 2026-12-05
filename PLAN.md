@@ -935,9 +935,10 @@ gone; the control surface is exported functions plus a small eval channel.
   a cached renderer primitive; title text is shaped by Pango into a cached image, with the
   5x7 bitmap as the fallback (D163, D164).  *Landed (D163):* the `(decoration ...)`
   section and per-rule overrides, the content inset, and the border, background and
-  title bar drawn by the compositor in the active or inactive colours; the bitmap font
-  draws the title.  Rounded corners, tabs in the bar, `zxdg_decoration_manager_v1` and
-  Pango text are still to come.
+  title bar drawn by the compositor in the active or inactive colours, with the background
+  and border rounded by a cached pixman mask or the GPU renderer's own shader; the bitmap
+  font draws the title.  Tabs in the bar, `zxdg_decoration_manager_v1` and Pango text are
+  still to come.
 - **Rules:** app-id/title matching → workspace, layout, floating, size, output; layer-shell
   rules for bars/notifications.  *Landed (D157):* app-id and title matching → region, group,
   layout and a floating window, first match wins; size, output and `:reapply` are not in the

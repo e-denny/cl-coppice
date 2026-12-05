@@ -83,10 +83,19 @@ there is nothing to see."))
 (defclass rect-node (scene-node)
   ((width :initarg :width :initform 0 :accessor node-width)
    (height :initarg :height :initform 0 :accessor node-height)
-   (color :initarg :color :initform #xFF000000 :accessor rect-node-color))
+   (color :initarg :color :initform #xFF000000 :accessor rect-node-color)
+   ;; A rounded corner radius in layout pixels, and a border band's width.  Zero
+   ;; radius is a square rectangle; a positive thickness strokes the outline instead
+   ;; of filling the shape, which is how a frame's border rounds its corners.
+   (radius :initarg :radius :initform 0 :accessor rect-node-radius)
+   (thickness :initarg :thickness :initform 0 :accessor rect-node-thickness))
   (:documentation
    "A solid rectangle in premultiplied 0xAARRGGBB: backgrounds, borders, and
-letterboxing when an output's aspect ratio and a fullscreen client's differ."))
+letterboxing when an output's aspect ratio and a fullscreen client's differ.
+
+RADIUS rounds the corners and THICKNESS turns the node into that shape's outline
+rather than its fill, so a background is a rounded rectangle and a border is the same
+rectangle stroked: four rectangles cannot round a corner."))
 
 (defclass bitmap-node (scene-node)
   ((octets :initarg :octets :accessor bitmap-node-octets)
@@ -181,12 +190,15 @@ and its buffer scale, so it changes when the client commits a different buffer.
 Returns the node."
   (make-instance 'buffer-node :surface surface))
 
-(defun make-rect-node (width height color)
-  "Return a RECT-NODE: a solid WIDTH x HEIGHT rectangle in COLOR.
+(defun make-rect-node (width height color &key (radius 0) (thickness 0))
+  "Return a RECT-NODE: a WIDTH x HEIGHT shape in COLOR.
 
-WIDTH and HEIGHT are layout pixels, and COLOR is premultiplied 0xAARRGGBB.
-Returns the node."
-  (make-instance 'rect-node :width width :height height :color color))
+WIDTH and HEIGHT are layout pixels, and COLOR is premultiplied 0xAARRGGBB.  RADIUS
+rounds the corners, in layout pixels, and defaults to 0, the square rectangle.
+THICKNESS, when positive, strokes the shape's outline at that width instead of filling
+it, which is a border.  Returns the node."
+  (make-instance 'rect-node :width width :height height :color color
+                            :radius radius :thickness thickness))
 
 (defun make-image-node (octets width height)
   "Return an IMAGE-NODE drawing OCTETS, WIDTH x HEIGHT premultiplied ARGB8888
@@ -641,6 +653,9 @@ treats it as \"no surface takes this input\" rather than as a window."
   ;; The bitmap's own pixel size, when it differs from the drawn size (a
   ;; cursor).
   (source-width 0) (source-height 0)
+  ;; A rectangle's corner radius and border thickness, in device pixels; zero
+  ;; radius is a square fill and a positive thickness strokes it.
+  (radius 0) (thickness 0)
   ;; Device rectangles this item hides completely, for opaque culling.
   opaque
   ;; Device rectangles where this item's content changed since the last frame.
@@ -662,7 +677,9 @@ bitmap, which colour."
         (draw-item-colour item)
         (draw-item-octets item)
         (draw-item-width item)
-        (draw-item-height item)))
+        (draw-item-height item)
+        (draw-item-radius item)
+        (draw-item-thickness item)))
 
 (declaim (inline scale-coordinate))
 (defun scale-coordinate (value scale)
@@ -678,6 +695,14 @@ SCALE is the output scale, device pixels per layout coordinate."
 A visible thing is never zero wide, so a small layout length still covers one
 pixel."
   (max 1 (round (* value scale))))
+
+(defun scale-radius (value scale)
+  "Return VALUE as a device length at SCALE, zero included.
+
+A corner radius and a border thickness are unlike a width: zero is a value with a
+meaning -- a square corner, no border -- so a small one rounds to zero instead of
+being widened to a pixel."
+  (max 0 (round (* value scale))))
 
 (defun surface-local-rect-to-device (rect surface-x surface-y scale
                                      &optional surface-width surface-height)
@@ -979,6 +1004,8 @@ than as the body of it."
              (push (make-buffer-item node surface scale) items))))
         ((rect-node-p node)
          (let* ((colour (rect-node-color node))
+                (radius (scale-radius (rect-node-radius node) scale))
+                (thickness (scale-radius (rect-node-thickness node) scale))
                 (x0 (scale-coordinate x scale))
                 (y0 (scale-coordinate y scale))
                 (w (scale-length (node-width node) scale))
@@ -987,10 +1014,13 @@ than as the body of it."
                   :node node
                   :kind :rect
                   :x x0 :y y0 :width w :height h
-                  :colour colour
+                  :colour colour :radius radius :thickness thickness
                   ;; A rectangle with a translucent colour hides nothing; an
-                  ;; opaque one hides everything under it.
-                  :opaque (when (= 255 (ldb (byte 8 24) colour))
+                  ;; opaque one hides everything under it.  A rounded one and a
+                  ;; stroked one leave their corners and their interior showing, so
+                  ;; they hide only what they actually paint.
+                  :opaque (when (and (= 255 (ldb (byte 8 24) colour))
+                                     (zerop radius) (zerop thickness))
                             (list (list x0 y0 w h)))
                   :cursor-p nil)
                  items)))
@@ -1259,9 +1289,24 @@ whatever the renderer call returns."
                               :height (draw-item-height item)
                               :transform (draw-item-transform item)))
     (:rect
-     (render:fill-rect target (draw-item-x item) (draw-item-y item)
-                       (draw-item-width item) (draw-item-height item)
-                       (draw-item-colour item)))
+     (cond
+       ((plusp (draw-item-thickness item))
+        (render:stroke-rounded-rect target
+                                    (draw-item-x item) (draw-item-y item)
+                                    (draw-item-width item) (draw-item-height item)
+                                    (draw-item-radius item)
+                                    (draw-item-thickness item)
+                                    (draw-item-colour item)))
+       ((plusp (draw-item-radius item))
+        (render:fill-rounded-rect target
+                                  (draw-item-x item) (draw-item-y item)
+                                  (draw-item-width item) (draw-item-height item)
+                                  (draw-item-radius item)
+                                  (draw-item-colour item)))
+       (t
+        (render:fill-rect target (draw-item-x item) (draw-item-y item)
+                          (draw-item-width item) (draw-item-height item)
+                          (draw-item-colour item)))))
     (:image
      (render:composite-bitmap target (draw-item-octets item)
                               (draw-item-source-width item)

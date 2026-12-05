@@ -130,7 +130,38 @@
                (let ((seconds (cf.render:gpu-frame-seconds renderer)))
                  (check (and seconds (plusp seconds))
                         "and a drawn frame has one, measured on the card"
-                        (format nil "~,3F ms" (* 1000.0 (or seconds 0)))))))
+                        (format nil "~,3F ms" (* 1000.0 (or seconds 0))))))
+             ;; Rounded rectangles are the GPU's own shader, not a path shared with
+             ;; pixman, so the pixels are checked here rather than compared: a corner
+             ;; outside the shape, an edge inside it, and a border band with a hole.
+             (let ((target (cf.render:make-target 80 80 :renderer renderer)))
+               (unwind-protect
+                    (progn
+                      (cf.render:fill-target target #xFF000000)
+                      (cf.render:fill-rounded-rect target 8 8 64 64 16 #xFFFF0000)
+                      (cf.render:flush-target target)
+                      (check (= #xFF000000 (cf.render:target-pixel target 8 8))
+                             "a rounded fill's corner is outside the shape"
+                             (format nil "#x~8,'0X" (cf.render:target-pixel target 8 8)))
+                      (check (= #xFFFF0000 (cf.render:target-pixel target 40 8))
+                             "its top edge is painted"
+                             (format nil "#x~8,'0X" (cf.render:target-pixel target 40 8)))
+                      (check (= #xFFFF0000 (cf.render:target-pixel target 40 40))
+                             "and its middle")
+                      (let ((red (ldb (byte 8 16) (cf.render:target-pixel target 12 12))))
+                        (check (and (plusp red) (< red 255))
+                               "a pixel on the arc is partly covered"
+                               (format nil "red ~D" red)))
+                      (cf.render:fill-target target #xFF000000)
+                      (cf.render:stroke-rounded-rect target 8 8 64 64 16 6 #xFF00FF00)
+                      (cf.render:flush-target target)
+                      (check (= #xFF00FF00 (cf.render:target-pixel target 40 8))
+                             "a rounded border's top band is painted")
+                      (check (= #xFF000000 (cf.render:target-pixel target 40 40))
+                             "and its middle is left alone")
+                      (check (= #xFF000000 (cf.render:target-pixel target 8 8))
+                             "as is a corner outside the band"))
+                 (cf.render:destroy-target target))))
         (cf.render.gles2:close-gles2-renderer renderer))
       ;; A compositor restarts; opening twice must work and closing twice must be
       ;; harmless, or the second session starts on a dead driver.

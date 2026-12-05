@@ -10079,9 +10079,8 @@ but no card was programmed.
 
 **Date:** 2026-12-04
 **Status:** accepted and implemented in part: the `(decoration ...)` section with per-rule
-overrides, the content inset, and the border, background and title bar in the active and
-inactive colours; tabs, tab clicks, `zxdg_decoration_manager_v1` and the rounded-rectangle
-primitives remain.
+overrides, the content inset, the rounded border and background in the active and inactive
+colours, and the title bar; tabs, tab clicks and `zxdg_decoration_manager_v1` remain.
 **Slice:** borders, corner radius, title bars and tab strips, all configured by the user
 
 D144 made a frame the unit of arrangement: a stack of clients with one shown, so one

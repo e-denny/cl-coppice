@@ -71,6 +71,8 @@ a difference between two frames of one scene is a renderer's own bug.")
    #:target-pixel
    #:fill-target
    #:fill-rect
+   #:fill-rounded-rect
+   #:stroke-rounded-rect
    #:composite-buffer
    #:composite-bitmap
    #:renderer-begin-pass
@@ -152,6 +154,8 @@ a difference between two frames of one scene is a renderer's own bug.")
                 #:target-pixel
                 #:fill-target
                 #:fill-rect
+                #:fill-rounded-rect
+                #:stroke-rounded-rect
                 #:composite-buffer
                 #:composite-bitmap
                 #:buffer-pixel-width
@@ -224,6 +228,8 @@ picture is shown at.")
                 #:target-pixel
                 #:fill-target
                 #:fill-rect
+                #:fill-rounded-rect
+                #:stroke-rounded-rect
                 #:composite-buffer
                 #:composite-bitmap
                 #:renderer-begin-pass
@@ -594,6 +600,8 @@ Policy stays outside: this package knows nothing about seats, toplevels or focus
    #:draw-item-y
    #:draw-item-width
    #:draw-item-height
+   #:draw-item-radius
+   #:draw-item-thickness
    #:draw-item-buffer
    #:draw-item-cursor-p
    ;; The content damage a client reported for this frame's item, in device pixels
@@ -618,6 +626,8 @@ Policy stays outside: this package knows nothing about seats, toplevels or focus
    #:rect-node
    #:make-rect-node
    #:rect-node-color
+   #:rect-node-radius
+   #:rect-node-thickness
    #:image-node
    #:make-image-node
    #:image-node-octets
@@ -1736,6 +1746,8 @@ START-SWITCHER; ADVANCE-SWITCHER lets its own policy move the selection.")
                 #:target-clear-clip
                 #:fill-target
                 #:fill-rect
+                #:fill-rounded-rect
+                #:stroke-rounded-rect
                 #:composite-buffer
                 #:composite-bitmap
                 #:renderer-begin-pass
@@ -1923,6 +1935,8 @@ defines it.")
    #:destroy-target
    #:fill-target
    #:fill-rect
+   #:fill-rounded-rect
+   #:stroke-rounded-rect
    #:composite-buffer
    #:composite-bitmap
    #:pixman-format-for-shm

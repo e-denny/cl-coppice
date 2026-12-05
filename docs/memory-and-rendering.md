@@ -174,6 +174,8 @@ rather than a frame, so that is what landed:
 ;; drawing, generic on the target
 (defgeneric fill-target (target argb))
 (defgeneric fill-rect (target x y width height argb))
+(defgeneric fill-rounded-rect (target x y width height radius argb))
+(defgeneric stroke-rounded-rect (target x y width height radius thickness argb))
 (defgeneric composite-buffer (target buffer &key x y width height transform filter))
 (defgeneric composite-bitmap (target octets width height &key x y dest-width dest-height))
 (defgeneric target-set-clip (target region))
@@ -197,6 +199,14 @@ rather than a frame, so that is what landed:
 ```
 
 Semantics:
+
+`fill-rounded-rect` and `stroke-rounded-rect` are a corner radius and a border band: the
+first fills the shape, the second paints the band between it and the same shape inset by
+the thickness, which is a frame's border with round corners. A radius of zero is
+`fill-rect` exactly, on both renderers, so chrome that asks for no rounding keeps the
+pixels it had. The reference renderer caches a coverage mask per (width, height, radius,
+thickness) on the renderer -- a repaint composites a cached mask, a resize pays for one
+mask -- and the GPU renderer computes the same shape's signed distance per fragment.
 
 - **A target is one drawable surface**, not a frame: an in-memory image (headless), a
   mapping somebody else owns (a nested session's parent buffer, a DRM dumb buffer), and

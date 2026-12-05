@@ -2315,6 +2315,22 @@ which is the link WL_COMPOSITOR.CREATE_SURFACE makes in a real session."
     (ok (= #xFF0000FF (cf:frame-pixel compositor 550 0))
         "and colours the frame it left inactive")))
 
+(deftest a-configured-radius-rounds-the-frame-corners
+  (with-coppice (compositor :width 400 :height 300 :workspace-count 1)
+    (apply-rule-config compositor
+                       "(decoration :border-width 2 :radius 12 :bar :never
+  :border-active \"#ff0000\" :border-inactive \"#ff0000\"
+  :background-active \"#101010\" :background-inactive \"#101010\")")
+    (coppice:apply-layout compositor)
+    (cf:inject-pointer-motion compositor 350 250)
+    (cf:render-frame compositor)
+    (ok (= #xFF000000 (cf:frame-pixel compositor 0 0))
+        "the corner is outside the rounded frame")
+    (ok (= #xFFFF0000 (cf:frame-pixel compositor 200 0))
+        "the middle of the top border is still drawn")
+    (ok (= #xFF101010 (cf:frame-pixel compositor 200 100))
+        "and the frame's background is inside")))
+
 (deftest a-hidden-group-takes-its-chrome-with-it
   (with-coppice (compositor :width 400 :height 300 :workspace-count 2)
     (apply-rule-config compositor

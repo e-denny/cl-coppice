@@ -276,6 +276,12 @@ written here or the driver's own log."))
 (cffi:defcfun ("glUniform4f" %gl-uniform-4f) :void
   (location :int) (x :float) (y :float) (z :float) (w :float))
 
+(cffi:defcfun ("glUniform1f" %gl-uniform-1f) :void
+  (location :int) (value :float))
+
+(cffi:defcfun ("glUniform2f" %gl-uniform-2f) :void
+  (location :int) (x :float) (y :float))
+
 (cffi:defcfun ("glEnableVertexAttribArray" %gl-enable-vertex-attrib-array) :void
   (index :unsigned-int))
 
@@ -604,13 +610,47 @@ void main() {
 }
 ")
 
+(defparameter *rounded-fragment-shader* "
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+varying vec2 v_texcoord;
+uniform vec4 colour;
+uniform vec2 size;
+uniform float radius;
+uniform float thickness;
+// The signed distance to a rounded rectangle, negative inside.  v_texcoord is the
+// fragment's position in device pixels from the rectangle's top-left corner.
+float rounded_distance(vec2 p, vec2 half_size, float r) {
+    vec2 q = abs(p - half_size) - (half_size - vec2(r));
+    return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+void main() {
+    float r = min(max(radius, 0.0), min(size.x, size.y) * 0.5);
+    float distance_inside = -rounded_distance(v_texcoord, size * 0.5, r);
+    // Half a pixel of ramp either side of a boundary, and a band of THICKNESS for a
+    // border: the same coverage the reference renderer's mask carries.
+    float coverage = thickness > 0.0
+        ? clamp(0.5 + min(distance_inside, thickness - distance_inside), 0.0, 1.0)
+        : clamp(0.5 + distance_inside, 0.0, 1.0);
+    gl_FragColor = colour * coverage;
+}
+")
+
 (defstruct (program (:constructor %make-program))
   (id 0 :type (unsigned-byte 32))
   (position -1 :type fixnum)
   (texcoord -1 :type fixnum)
   (texture-sampler -1 :type fixnum)
   (opaque-source -1 :type fixnum)
-  (colour -1 :type fixnum))
+  (colour -1 :type fixnum)
+  ;; The rounded program's geometry: the shape's size in device pixels, its corner
+  ;; radius, and the border band's thickness (0 for a filled shape).
+  (size -1 :type fixnum)
+  (radius -1 :type fixnum)
+  (thickness -1 :type fixnum))
 
 (defun compile-shader (type source what)
   "Compile one shader; signal GLES2-ERROR with the driver's own log if it fails.
@@ -650,15 +690,17 @@ broken source leaks nothing."
         (%gl-get-program-info-log program size (cffi:null-pointer) buffer)
         (cffi:foreign-string-to-lisp buffer)))))
 
-(defun make-program (fragment-source what &key textured)
+(defun make-program (fragment-source what &key textured rounded)
   "Link the vertex shader with FRAGMENT-SOURCE and look up its variables.
 
 FRAGMENT-SOURCE is GLSL text and WHAT names the program in an error message.  TEXTURED
-chooses which variables are looked up: true for the textured program, whose uniforms
-are TEXTURE_SAMPLER and OPAQUE_SOURCE and whose second attribute is TEXCOORD, and NIL
-for the solid program, whose uniform is COLOUR.  An unset location stays -1, which the
-draw code reads as a variable the driver dropped.  The value is a PROGRAM struct; a
-shader that does not compile or a program that does not link signals GLES2-ERROR."
+chooses the textured program, whose uniforms are TEXTURE_SAMPLER and OPAQUE_SOURCE and
+whose second attribute is TEXCOORD; ROUNDED chooses the rounded-shape program, whose
+second attribute is TEXCOORD (the fragment's position in device pixels) and whose
+uniforms are COLOUR, SIZE, RADIUS and THICKNESS; neither is the solid program, whose
+only uniform is COLOUR.  An unset location stays -1, which the draw code reads as a
+variable the driver dropped.  The value is a PROGRAM struct; a shader that does not
+compile or a program that does not link signals GLES2-ERROR."
   (let ((vertex (compile-shader +gl-vertex-shader+ *vertex-shader* what))
         (fragment (compile-shader +gl-fragment-shader+ fragment-source what))
         (program (%gl-create-program)))
@@ -675,13 +717,23 @@ shader that does not compile or a program that does not link signals GLES2-ERROR
                                       (program-info-log program)))))
            (let ((result (%make-program :id program
                                         :position (%gl-get-attrib-location program "position"))))
-             (if textured
-                 (setf (program-texcoord result) (%gl-get-attrib-location program "texcoord")
-                       (program-texture-sampler result)
-                       (%gl-get-uniform-location program "texture_sampler")
-                       (program-opaque-source result)
-                       (%gl-get-uniform-location program "opaque_source"))
-                 (setf (program-colour result) (%gl-get-uniform-location program "colour")))
+             (cond
+               (textured
+                (setf (program-texcoord result) (%gl-get-attrib-location program "texcoord")
+                      (program-texture-sampler result)
+                      (%gl-get-uniform-location program "texture_sampler")
+                      (program-opaque-source result)
+                      (%gl-get-uniform-location program "opaque_source")))
+               (rounded
+                (setf (program-texcoord result) (%gl-get-attrib-location program "texcoord")
+                      (program-colour result) (%gl-get-uniform-location program "colour")
+                      (program-size result) (%gl-get-uniform-location program "size")
+                      (program-radius result) (%gl-get-uniform-location program "radius")
+                      (program-thickness result)
+                      (%gl-get-uniform-location program "thickness")))
+               (t
+                (setf (program-colour result)
+                      (%gl-get-uniform-location program "colour"))))
              result))
       (%gl-delete-shader vertex)
       (%gl-delete-shader fragment))))
@@ -717,6 +769,7 @@ before the machine is.")
    (dmabuf-formats :initarg :dmabuf-formats :reader gles2-renderer-dmabuf-formats)
    (solid-program :initarg :solid-program :reader renderer-solid-program)
    (texture-program :initarg :texture-program :reader renderer-texture-program)
+   (rounded-program :initarg :rounded-program :reader renderer-rounded-program)
    (scratch-texture :initform 0 :accessor renderer-scratch-texture)
    ;; (BUFFER . SHM-TEXTURE) for every client shared-memory buffer this context
    ;; has uploaded, so that closing the context can free what is still alive and a
@@ -1277,6 +1330,38 @@ and gives it back off."
                     nil)
       (%gl-disable +gl-blend+))))
 
+(defun draw-rounded-rect (renderer target x y width height radius thickness argb)
+  "A premultiplied rounded rectangle or its border band, blended OVER what is beneath.
+
+X, Y, WIDTH and HEIGHT are device pixels, RADIUS the corner radius, THICKNESS 0 for a
+filled shape or the band's width for a border, and ARGB a premultiplied colour.  The
+shape's signed distance is computed per fragment in device pixels, which is what makes
+the edge antialiased at any size and radius; the caller owns the clip, and GL's scissor
+brings a rectangle that hangs off the target back inside it."
+  (let ((program (renderer-rounded-program renderer)))
+    (%gl-use-program (program-id program))
+    (multiple-value-bind (red green blue alpha) (premultiplied-components argb)
+      (%gl-uniform-4f (program-colour program) red green blue alpha))
+    (%gl-uniform-2f (program-size program) (coerce width 'single-float)
+                    (coerce height 'single-float))
+    (%gl-uniform-1f (program-radius program) (coerce radius 'single-float))
+    (%gl-uniform-1f (program-thickness program) (coerce thickness 'single-float))
+    (%gl-enable +gl-blend+)
+    (%gl-blend-func +gl-one+ +gl-one-minus-src-alpha+)
+    (unwind-protect
+         (draw-quad program
+                    (quad-positions x y width height
+                                    (target-width target) (target-height target)
+                                    :flip-y (target-flip-y target))
+                    ;; Position within the shape, in device pixels: the fragment shader
+                    ;; needs it to know how far it is from the outline.
+                    (vector 0.0 0.0
+                            (coerce width 'single-float) 0.0
+                            0.0 (coerce height 'single-float)
+                            (coerce width 'single-float)
+                            (coerce height 'single-float)))
+      (%gl-disable +gl-blend+))))
+
 (defun draw-texture (renderer target texture x y width height
                      buffer-width buffer-height transform filter opaque)
   "Draw TEXTURE into a device rectangle through the seam's transform matrix.
@@ -1823,6 +1908,37 @@ the contract is the seam's and two renderers must answer it the same way."
                                     x1 y1 (- x2 x1) (- y2 y1) argb)))))
   target)
 
+(defmethod fill-rounded-rect ((target gles2-target) x y width height radius argb)
+  "Fill the X, Y, WIDTH x HEIGHT rectangle of TARGET with corners of RADIUS.
+
+RADIUS 0 takes FILL-RECT's path, so a frame without rounding is the same pixels it
+always was.  Otherwise the shape is drawn by the rounded shader, whose SDF is
+antialiased per fragment, and GL's scissor keeps a rectangle that hangs off the target
+inside it.  Returns TARGET."
+  (if (<= radius 0)
+      (fill-rect target x y width height argb)
+      (when (and (plusp width) (plusp height))
+        (bind-target target)
+        (call-with-clip target
+                        (lambda ()
+                          (draw-rounded-rect (target-renderer target) target
+                                             x y width height radius 0 argb)))))
+  target)
+
+(defmethod stroke-rounded-rect ((target gles2-target) x y width height radius thickness
+                                argb)
+  "Stroke the X, Y, WIDTH x HEIGHT rectangle of TARGET inside a band of THICKNESS.
+
+The band follows the rounded outline and lies inside it -- a frame's border as one
+shape, so its corners are round.  A thickness of zero draws nothing.  Returns TARGET."
+  (when (and (plusp width) (plusp height) (plusp thickness))
+    (bind-target target)
+    (call-with-clip target
+                    (lambda ()
+                      (draw-rounded-rect (target-renderer target) target
+                                         x y width height radius thickness argb))))
+  target)
+
 (defmethod composite-buffer ((target gles2-target) buffer
                              &key (x 0) (y 0) width height (transform 0) (filter :nearest))
   "Draw a client's wl_shm buffer from its own texture, in the rectangle the scene asks for.
@@ -2039,7 +2155,9 @@ take a client's byte order is refused here rather than drawing wrong colours lat
                                   :solid-program (make-program *solid-fragment-shader*
                                                                "solid" :textured nil)
                                   :texture-program (make-program *texture-fragment-shader*
-                                                                 "texture" :textured t)))
+                                                                 "texture" :textured t)
+                                  :rounded-program (make-program *rounded-fragment-shader*
+                                                                 "rounded" :rounded t)))
              (unless (renderer-bgra-p renderer)
                (error 'gles2-error
                       :detail "this driver has neither GL_EXT_texture_format_BGRA8888 nor GLES3, so a client's pixels cannot be uploaded in their own byte order"))
@@ -2080,7 +2198,8 @@ and a second call is a no-op, which is the promise a compositor restart needs."
       (%egl-make-current display (cffi:null-pointer) (cffi:null-pointer)
                          (cffi:null-pointer))
       (dolist (program (remove nil (list (renderer-solid-program renderer)
-                                         (renderer-texture-program renderer))))
+                                         (renderer-texture-program renderer)
+                                         (renderer-rounded-program renderer))))
         (%gl-delete-program (program-id program)))
       (let ((scratch (renderer-scratch-texture renderer)))
         (unless (zerop scratch)

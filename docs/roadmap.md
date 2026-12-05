@@ -649,7 +649,7 @@ Decorations and text
       with the bitmap font until `cf.text` lands.
 - [ ] tabs in the bar, a press that selects one, and `zxdg_decoration_manager_v1` for
       `:bar :auto` (D163)
-- [ ] rounded rectangle primitives in pixman and GLES2, antialiased and cached per size and
+- [x] rounded rectangle primitives in pixman and GLES2, antialiased and cached per size and
       radius, with radius 0 on the existing rectangle path (D163)
 - [ ] `cf.text`: Pango/PangoCairo shaped text as a cached image, at the output's scale, with
       fontconfig/FreeType/HarfBuzz underneath and the 5x7 bitmap as the no-Pango fallback

@@ -637,6 +637,78 @@ tests can read."
       (render:destroy-target target))))
 
 ;;; ---------------------------------------------------------------------------
+;;; Rounded rectangles
+;;; ---------------------------------------------------------------------------
+;;
+;; A radius of zero is the contract with every frame drawn before there was a radius:
+;; the same pixels, through the same rectangle path.  A positive radius is a shape, and
+;; the only honest test of a shape is where its pixels are.
+
+(deftest a-radius-of-zero-is-the-square-rectangle
+  (let ((rounded (render:make-target 20 20))
+        (square (render:make-target 20 20)))
+    (unwind-protect
+         (progn
+           (render:fill-target rounded #xFF101820)
+           (render:fill-target square #xFF101820)
+           (render:fill-rounded-rect rounded 2 3 12 9 0 #xFF00FF00)
+           (render:fill-rect square 2 3 12 9 #xFF00FF00)
+           (ok (loop for y below 20
+                     always (loop for x below 20
+                                  always (= (pix::target-pixel rounded x y)
+                                            (pix::target-pixel square x y))))
+               "radius 0 takes the rectangle path, pixel for pixel"))
+      (render:destroy-target rounded)
+      (render:destroy-target square))))
+
+(deftest a-rounded-rectangle-rounds-its-corners
+  (let ((target (render:make-target 40 40)))
+    (unwind-protect
+         (progn
+           (render:fill-target target #xFF000000)
+           (render:fill-rounded-rect target 4 4 32 32 8 #xFFFF0000)
+           (ok (= #xFF000000 (pix::target-pixel target 4 4))
+               "the corner itself is outside the shape")
+           (ok (= #xFFFF0000 (pix::target-pixel target 20 4))
+               "the middle of the top edge is inside it")
+           (ok (= #xFFFF0000 (pix::target-pixel target 20 20))
+               "and so is the centre")
+           ;; The destination is opaque, so coverage shows in the colour rather than
+           ;; the alpha: partial red blended over black is a red value between the two.
+           (let ((red (ldb (byte 8 16) (pix::target-pixel target 6 6))))
+             (ok (and (plusp red) (< red 255))
+                 (format nil "a pixel on the arc is partly covered, got red ~D" red))))
+      (render:destroy-target target))))
+
+(deftest a-stroked-rounded-rectangle-paints-a-band-and-not-the-middle
+  (let ((target (render:make-target 40 40)))
+    (unwind-protect
+         (progn
+           (render:fill-target target #xFF000000)
+           (render:stroke-rounded-rect target 4 4 32 32 8 4 #xFF00FF00)
+           (ok (= #xFF00FF00 (pix::target-pixel target 20 4)) "the top band is painted")
+           (ok (= #xFF00FF00 (pix::target-pixel target 4 20)) "and the left one")
+           (ok (= #xFF000000 (pix::target-pixel target 20 20))
+               "while the middle keeps what was under it")
+           (ok (= #xFF000000 (pix::target-pixel target 4 4))
+               "and a rounded corner is outside the band"))
+      (render:destroy-target target))))
+
+(deftest a-rounded-mask-is-built-once-per-shape
+  (let* ((renderer (pix:make-pixman-renderer))
+         (target (render:make-target 40 40 :renderer renderer)))
+    (unwind-protect
+         (progn
+           (render:fill-rounded-rect target 0 0 32 32 6 #xFFFFFFFF)
+           (render:fill-rounded-rect target 0 0 32 32 6 #xFFFFFFFF)
+           (ok (= 1 (hash-table-count (pix::renderer-rounded-masks renderer)))
+               "two draws of one shape share one mask")
+           (render:stroke-rounded-rect target 0 0 32 32 6 3 #xFFFFFFFF)
+           (ok (= 2 (hash-table-count (pix::renderer-rounded-masks renderer)))
+               "a border of the same size is a second shape"))
+      (render:destroy-target target))))
+
+;;; ---------------------------------------------------------------------------
 ;;; The seam
 ;;; ---------------------------------------------------------------------------
 ;;

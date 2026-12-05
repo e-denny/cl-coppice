@@ -435,7 +435,9 @@ scene
 ```
 
 Node types: `tree` (a group; the root and the overlay are two), `buffer` (a mapped surface, sized
-by its buffer), `rect` (solid premultiplied colour), `bitmap` (pixels we own: `image`, today the
+by its buffer), `rect` (solid premultiplied colour, with a corner radius and an optional stroked
+outline so a background is a rounded shape and a border is that shape's band), `bitmap`
+(pixels we own: `image`, today the
 cursor, and `snapshot`, a window's picture taken once, D52), and `text` (a string in the 5x7 font,
 D51), with `offscreen` arriving with phase 7's effects. Every node has a position in its parent's
 space, a visibility flag and a parent.

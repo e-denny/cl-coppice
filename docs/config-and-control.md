@@ -724,11 +724,10 @@ scrolling column is consumed or expelled.
 ### 5.8 Decorations: borders, titles and tabs (D163, D164)
 
 **Status:** design accepted and implemented in part.  The `(decoration ...)` section and its
-per-rule overrides are checked like every other section; the content inset, the border in
-the active or inactive colour, the background and the title bar are drawn.  Corner rounding
-is checked and stored, but corners are square until the rounded-rectangle renderer
-primitives land; tabs in the bar, tab clicks, `zxdg_decoration_manager_v1` and Pango-shaped
-text are still to come, and the bitmap font draws the title meanwhile.
+per-rule overrides are checked like every other section; the content inset, the rounded
+border in the active or inactive colour, the rounded background and the title bar are
+drawn.  Tabs in the bar, tab clicks, `zxdg_decoration_manager_v1` and Pango-shaped text are
+still to come, and the bitmap font draws the title meanwhile.
 
 A frame is the unit of decoration, because it is the unit of arrangement: one client is a
 window, several are tabs, and empty is a slot.  Its outer rectangle comes from the layout;
@@ -765,10 +764,11 @@ same helper, so the border is part of where a window is.
   independent: a client-side decoration still gets the frame's border unless its width is 0.
 - **Per-rule overrides.**  Every key above is also a `(rule ...)` key, and the first matching
   rule wins (D157).  A rule with `:border-width 0` and `:radius 0` is a borderless window.
-- **Rounded corners** apply to the frame's background and border.  The client's pixels stay
-  rectangular inside the inset content in v1; clipping a client to a rounded mask is a later
-  effect with its own damage rules.  A radius is accepted and stored now; the primitives that
-  draw it are the next renderer item, so a configured radius currently draws square corners.
+- **Rounded corners** apply to the frame's background and border: the background is a rounded
+  rectangle and the border is the same shape stroked, so the corner is an arc rather than two
+  rectangles meeting.  The client's pixels stay rectangular inside the inset content in v1;
+  clipping a client to a rounded mask is a later effect with its own damage rules.  A radius of
+  zero takes the rectangle path, so little or no rounding costs no more than before.
 - **Server-side decoration** is negotiated with `zxdg_decoration_manager_v1`; a client that
   never binds it is treated as "no preference" and gets the bar in `:auto`.
 - **Text** is laid out by Pango and drawn from a cached image (`cf.text`, D164), at the

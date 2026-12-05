@@ -777,6 +777,47 @@ A rectangle hanging off the edge is drawn as much as fits, and a degenerate one 
 nothing.  Both are the seam's contract rather than one renderer's detail: a window
 dragged past the edge goes through exactly this call."))
 
+(defgeneric fill-rounded-rect (target x y width height radius argb)
+  (:documentation
+   "Fill the WIDTH x HEIGHT rectangle at X, Y of TARGET with rounded corners of RADIUS.
+
+RADIUS is in device pixels and is clamped to half the rectangle's shorter side, so a
+radius larger than the shape is a capsule rather than an error.  A radius of zero is the
+square rectangle FILL-RECT draws, and both renderers take that path, so a frame with no
+corner rounding is pixel-for-pixel what it was before rounding existed.  A rectangle
+hanging off the edge is drawn as much as fits.
+
+The default method draws the square: a renderer that has no rounded primitive answers
+the seam's contract as closely as it can rather than refusing to draw.")
+  (:method (target x y width height radius argb)
+    (declare (ignore radius))
+    (fill-rect target x y width height argb)))
+
+(defgeneric stroke-rounded-rect (target x y width height radius thickness argb)
+  (:documentation
+   "Stroke the WIDTH x HEIGHT rectangle at X, Y of TARGET inside a band of THICKNESS.
+
+The band follows the rounded rectangle's outline, RADIUS device pixels, and lies inside
+it: the outer boundary is the rounded rectangle itself and the inner boundary is the same
+shape inset by THICKNESS.  A thickness of zero draws nothing and one at least half the
+shorter side fills the shape.  This is the border of a frame, drawn as one shape rather
+than four rectangles, because four rectangles cannot round a corner.
+
+The default method draws four rectangles, which is the same border with square corners;
+a renderer without a rounded primitive keeps a visible border rather than none.")
+  (:method (target x y width height radius thickness argb)
+    (when (plusp thickness)
+      (let ((limit (floor (min width height) 2)))
+        (if (>= thickness limit)
+            (fill-rect target x y width height argb)
+            (progn
+              (fill-rect target x y width thickness argb)
+              (fill-rect target x (- (+ y height) thickness) width thickness argb)
+              (fill-rect target x (+ y thickness) thickness
+                         (- height (* 2 thickness)) argb)
+              (fill-rect target (- (+ x width) thickness) (+ y thickness) thickness
+                         (- height (* 2 thickness)) argb)))))))
+
 (defgeneric composite-buffer (target buffer &key x y width height transform filter)
   (:documentation
    "Draw a client's wl_shm BUFFER into the WIDTH x HEIGHT rectangle at X, Y.

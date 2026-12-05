@@ -16,11 +16,12 @@
 ;;;; override per window.  A frame resolves its decoration from the client it is showing,
 ;;;; so a tab group wears the decoration of its shown tab, and drawing reads the frame.
 ;;;;
-;;;; The scene nodes are the frame's too.  A frame owns one background rectangle, four
-;;;; border rectangles and one text node for the bar, created when the frame is first
-;;;; drawn and reused afterwards.  They sit directly beneath the frame's shown client in
-;;;; the scene's stacking order, so a window covers its own bar's remainder and never the
-;;;; neighbour's border.
+;;;; The scene nodes are the frame's too.  A frame owns one background shape, one border
+;;;; shape and one text node for the bar, created when the frame is first drawn and reused
+;;;; afterwards.  The background is a rounded rectangle and the border is that rectangle
+;;;; stroked, so a corner is round rather than four rectangles meeting.  They sit directly
+;;;; beneath the frame's shown client in the scene's stacking order, so a window covers
+;;;; its own bar's remainder and never the neighbour's border.
 
 (in-package #:cl-user)
 
@@ -218,15 +219,15 @@ string, which is a bar with no text rather than a bar with nothing to say."
 (defstruct (frame-decoration-nodes (:constructor %make-frame-decoration-nodes))
   "The scene nodes one frame draws its decoration with.
 
-BACKGROUND is the rectangle behind the frame's contents; BORDERS are the four
-rectangles of the border, in the order top, bottom, left, right; TITLE is the text
-node in the bar.  ANCHOR is the client node the block is placed beneath, so the block
-follows the tab the frame shows.  RECT, ACTIVE, VISIBLE and DECORATION are the values
-the last drawing used, which is what lets a commit redraw a bar without being told the
-frame's geometry again.  SCENE is the scene the nodes belong to."
+BACKGROUND is the rounded rectangle behind the frame's contents; BORDER is the same
+rectangle stroked, the frame's visible edge; TITLE is the text node in the bar.  ANCHOR
+is the client node the block is placed beneath, so the block follows the tab the frame
+shows.  RECT, ACTIVE, VISIBLE and DECORATION are the values the last drawing used, which
+is what lets a commit redraw a bar without being told the frame's geometry again.  SCENE
+is the scene the nodes belong to."
   (scene nil)
   (background nil)
-  (borders nil)
+  (border nil)
   (title nil)
   (anchor nil)
   (rect nil)
@@ -237,12 +238,12 @@ frame's geometry again.  SCENE is the scene the nodes belong to."
 (defun make-frame-decoration-nodes (scene)
   "The nodes a frame draws with in SCENE, created but not yet placed.
 
-One background rectangle, four border rectangles and one text node for the bar, all
-one pixel square until the first drawing sizes them.  Returns the node record."
+One background shape, one border shape and one text node for the bar, all one pixel
+square until the first drawing sizes them.  Returns the node record."
   (%make-frame-decoration-nodes
    :scene scene
    :background (scene:make-rect-node 1 1 0)
-   :borders (loop repeat 4 collect (scene:make-rect-node 1 1 0))
+   :border (scene:make-rect-node 1 1 0 :thickness 1)
    :title (scene:make-text-node "")))
 
 (defun decoration-nodes (frame scene)
@@ -259,10 +260,9 @@ client is what makes a border belong to the window it surrounds: a client raised
 click takes its decoration with it only as far as the block's own place in the stack
 allows, and a tab that is not shown has no decoration of its own.  Returns NODES."
   (let* ((scene (frame-decoration-nodes-scene nodes))
-         (background (frame-decoration-nodes-background nodes))
-         (borders (frame-decoration-nodes-borders nodes))
-         (title (frame-decoration-nodes-title nodes))
-         (ordered (list* background (append borders (list title)))))
+         (ordered (list (frame-decoration-nodes-background nodes)
+                        (frame-decoration-nodes-border nodes)
+                        (frame-decoration-nodes-title nodes))))
     ;; Beneath a node is inserted immediately before it, so the order of insertion is
     ;; the order of drawing; with no anchor each insertion goes to the bottom, which
     ;; means the block is placed in reverse.
@@ -271,15 +271,18 @@ allows, and a tab that is not shown has no decoration of its own.  Returns NODES
     (setf (frame-decoration-nodes-anchor nodes) anchor))
   nodes)
 
-(defun set-decoration-rect (node x y width height colour visible)
-  "Draw NODE as a filled rectangle at X, Y, WIDTH, HEIGHT in COLOUR, or hide it.
+(defun set-decoration-rect (node x y width height colour visible &key (radius 0)
+                                                                      (thickness 0))
+  "Draw NODE as a shape at X, Y, WIDTH, HEIGHT in COLOUR, or hide it.
 
-WIDTH and HEIGHT are at least one pixel, because a rectangle node with no size has
-nothing to draw and a zero-size node in the scene is a draw item that paints nothing.
-Returns NODE."
+RADIUS rounds the corners and THICKNESS strokes the outline rather than filling it, so
+the same function draws a frame's background and its border.  WIDTH and HEIGHT are at
+least one pixel, because a node with no size has nothing to draw.  Returns NODE."
   (scene:set-node-position node x y)
   (scene:set-node-size node (max 1 width) (max 1 height))
   (setf (scene:rect-node-color node) colour
+        (scene:rect-node-radius node) radius
+        (scene:rect-node-thickness node) thickness
         (scene:node-visible-p node) (and visible t))
   node)
 
@@ -297,7 +300,7 @@ then moved, resized, recoloured or hidden, so the nodes outlive a layout change 
 scene's own diff repaints only what changed.  Returns FRAME."
   (let* ((nodes (decoration-nodes frame scene))
          (background (frame-decoration-nodes-background nodes))
-         (borders (frame-decoration-nodes-borders nodes))
+         (border-node (frame-decoration-nodes-border nodes))
          (title (frame-decoration-nodes-title nodes))
          (anchor (let ((client (frame-shown-client frame)))
                    (and client (cf:surface-scene-node client))))
@@ -308,6 +311,7 @@ scene's own diff repaints only what changed.  Returns FRAME."
          (background-colour (if active
                                 (decoration-background-active decoration)
                                 (decoration-background-inactive decoration)))
+         (radius (max 0 (decoration-radius decoration)))
          (bar (frame-bar-rect decoration x y width height)))
     (setf (frame-decoration-nodes-scene nodes) scene
           (frame-decoration-nodes-decoration nodes) decoration
@@ -317,18 +321,11 @@ scene's own diff repaints only what changed.  Returns FRAME."
     (unless (and (eq anchor (frame-decoration-nodes-anchor nodes))
                  (scene:node-parent background))
       (place-decoration-nodes nodes anchor))
-    (set-decoration-rect background x y width height background-colour visible)
-    (destructuring-bind (top bottom left right) borders
-      (let ((side-height (max 0 (- height (* 2 border)))))
-        (set-decoration-rect top x y width border border-colour
-                             (and visible (plusp border)))
-        (set-decoration-rect bottom x (- (+ y height) border) width border
-                             border-colour (and visible (plusp border)))
-        (set-decoration-rect left x (+ y border) border side-height border-colour
-                             (and visible (plusp border) (plusp side-height)))
-        (set-decoration-rect right (- (+ x width) border) (+ y border) border
-                             side-height border-colour
-                             (and visible (plusp border) (plusp side-height)))))
+    (set-decoration-rect background x y width height background-colour visible
+                         :radius radius)
+    (set-decoration-rect border-node x y width height border-colour
+                         (and visible (plusp border))
+                         :radius radius :thickness border)
     (if (and visible bar)
         (let* ((padding +bar-text-padding+)
                (room (max 0 (- (third bar) (* 2 padding))))
@@ -367,9 +364,9 @@ Hiding is a frame that a hidden group owns: the nodes keep their place and size 
 showing the group again draws them where they were.  Returns FRAME."
   (let ((nodes (frame-decoration-nodes frame)))
     (when nodes
-      (dolist (node (list* (frame-decoration-nodes-background nodes)
-                           (append (frame-decoration-nodes-borders nodes)
-                                   (list (frame-decoration-nodes-title nodes)))))
+      (dolist (node (list (frame-decoration-nodes-background nodes)
+                          (frame-decoration-nodes-border nodes)
+                          (frame-decoration-nodes-title nodes)))
         (when node
           (setf (scene:node-visible-p node) nil))))
     frame))
@@ -382,9 +379,9 @@ picture and not for the scene: an invisible node stays in the draw list, so a se
 that closes and reopens windows would collect them.  Idempotent.  Returns FRAME."
   (let ((nodes (frame-decoration-nodes frame)))
     (when nodes
-      (dolist (node (list* (frame-decoration-nodes-background nodes)
-                           (append (frame-decoration-nodes-borders nodes)
-                                   (list (frame-decoration-nodes-title nodes)))))
+      (dolist (node (list (frame-decoration-nodes-background nodes)
+                          (frame-decoration-nodes-border nodes)
+                          (frame-decoration-nodes-title nodes)))
         (when node (scene:scene-remove-node node)))
       (setf (frame-decoration-nodes frame) nil)))
   frame)

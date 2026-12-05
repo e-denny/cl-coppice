@@ -167,8 +167,8 @@ What exists:
   compositor draws a frame's chrome: a border in the active or inactive colour, a
   background, and one bar that is the shown client's title, configured by a
   `(decoration ...)` section with per-rule overrides and inset into the client's
-  rectangle (D163).  Corner rounding, tabs in the bar and title text shaped by Pango are
-  the rest of that design (D163, D164).  A session is
+  rectangle, with rounded corners drawn as a cached mask or a GPU shader (D163).  Tabs in
+  the bar and title text shaped by Pango are the rest of that design (D163, D164).  A session is
   headless, nested inside another compositor, or on a VT: `coppice:main` nests by default
   when WAYLAND_DISPLAY names a live compositor, and `--headless`/`--nested`/`--drm` choose
   explicitly. A new window joins the focused region's selected group and is tiled
