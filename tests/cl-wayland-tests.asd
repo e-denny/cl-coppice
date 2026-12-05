@@ -68,6 +68,7 @@
                              (:file "data-device")
                              (:file "layer-shell")
                              (:file "idle-inhibit")
+                             (:file "idle")
                              (:file "presentation-time")
                              (:file "cursor-shape")
                              (:file "output-protocols")

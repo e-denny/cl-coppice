@@ -41,6 +41,21 @@
          (srv:ext-session-lock-v1-locked-p lock)
          t)))
 
+(defun lock-pointer-surface (compositor)
+  "The mapped lock surface of the lock in force, or NIL.
+
+This is who the pointer belongs to while the session is locked.  It is looked up rather
+than remembered because a lock client may commit its surface, replace it or lose it, and
+the answer should follow the scene instead of a copy of it."
+  (let ((lock (compositor-session-lock compositor)))
+    (when lock
+      (loop for surface in (compositor-surfaces compositor)
+            for shell = (srv:surface-shell-surface surface)
+            when (and (typep shell 'srv:ext-session-lock-surface-v1)
+                      (eq (srv:ext-session-lock-surface-v1-lock shell) lock)
+                      (srv:surface-mapped-p surface))
+              return surface))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; Hiding and restoring the session
 ;;; ---------------------------------------------------------------------------
@@ -105,13 +120,32 @@ sends it as soon as this returns true, so the frame is drawn here and the answer
 true only once the pixels are in the target.  Hiding is a visibility change rather
 than a removal, which is what makes unlocking cheap and exact.
 
+Three things belong to the flow rather than to the protocol and are done here because
+this is the one moment that knows the session is becoming locked: the window with the
+keyboard is remembered for the unlock, a drag in flight is cancelled, and the screen is
+woken if it had been blanked -- a lock whose pixels never leave the compositor because a
+blank frame won the race is a session that still looks unlocked.  The pointer is hidden
+for the same reason it is hidden on a blank: a locked screen with an arrow on it shows a
+stranger where a person's mouse is.
+
 One output is rendered, so one frame is the whole answer.  Returns true."
   (setf (compositor-session-lock compositor) lock
-        (compositor-locked-p compositor) t)
+        (compositor-locked-p compositor) t
+        (compositor-lock-restore-focus compositor)
+        (srv:seat-keyboard-focus (compositor-seat compositor))
+        ;; The idle clock starts again from the lock, so that the rest of a long lock is
+        ;; not an idle period that fires a second client the moment it ends.
+        (compositor-idle-since compositor) (ffi:monotonic-seconds))
+  (when (srv:data-drag-active-p (compositor-seat compositor))
+    (srv:cancel-data-drag (compositor-seat compositor)))
+  (unblank-outputs compositor)
+  (hide-cursor compositor :lock)
   (hide-session-for-lock compositor)
-  ;; No window keeps the keyboard while the session is locked.  The lock client
-  ;; takes it when its surface maps, through SHELL-TAKES-KEYBOARD-FOCUS.
+  ;; No window keeps the keyboard while the session is locked.  The lock client takes
+  ;; it when its surface maps, through SHELL-TAKES-KEYBOARD-FOCUS, and the pointer goes
+  ;; to the same surface so that a click cannot reach a hidden window.
   (focus-surface compositor nil)
+  (update-pointer compositor)
   (invalidate-output compositor)
   (render-frame compositor)
   (srv:log-message :info "session locked by client ~D"
@@ -122,17 +156,34 @@ One output is rendered, so one frame is the whole answer.  Returns true."
   "The session is unlocked: give the window stack back and draw it.
 
 The client asked for this, so it is a restoration rather than a policy: what was
-hidden is shown again, the lock surfaces' pictures are taken out of the scene, and
-the keyboard goes nowhere -- choosing who should have it next is the lock flow's
-decision, not the protocol's.  Returns NIL."
+hidden is shown again, the lock surfaces' pictures are taken out of the scene, and the
+keyboard goes back to the window that had it when the lock was taken, if that window is
+still mapped.  A window that closed while the session was locked leaves the keyboard
+unowned, which is the same answer a closed window gets at any other time.  The idle clock
+starts again from the unlock, so a lock that lasted an hour does not immediately blank or
+lock the session it has just given back.
+
+Returns NIL."
   (declare (ignore lock))
   (setf (compositor-locked-p compositor) nil
         (compositor-session-lock compositor) nil)
+  (srv:log-message :info "session unlocked")
+  (show-cursor compositor :lock)
   ;; The keyboard is given up before the lock surfaces go, so removing them cannot
-  ;; hand it to a window: who should have it next is the lock flow's decision.
+  ;; hand it to a window: the window that had it gets it back explicitly, below.
   (focus-surface compositor nil)
   (forget-lock-surfaces compositor)
   (show-session-after-unlock compositor)
+  (setf (compositor-idle-since compositor) (ffi:monotonic-seconds)
+        (compositor-idle-lock-requested-p compositor) nil)
+  (let ((restore (prog1 (compositor-lock-restore-focus compositor)
+                   (setf (compositor-lock-restore-focus compositor) nil))))
+    (when (and restore
+               (not (srv:resource-destroyed-p restore))
+               (srv:surface-mapped-p restore)
+               (shell-takes-keyboard-focus compositor (srv:surface-shell-surface restore)))
+      (focus-surface compositor restore)))
+  (update-pointer compositor)
   (invalidate-output compositor)
   (request-frame compositor)
   nil)
@@ -166,7 +217,10 @@ displayed while the lock succeeded.  Returns NIL."
           (progn
             (scene:set-node-position node 0 0)
             (scene:node-raised node)
-            (setf (scene:node-visible-p node) t))
+            (setf (scene:node-visible-p node) t)
+            ;; This surface owns the pointer now, at the position it already has; it is
+            ;; what gives a lock client pointer enter and motion.
+            (update-pointer compositor))
           (setf (scene:node-visible-p node) nil)))
     nil))
 

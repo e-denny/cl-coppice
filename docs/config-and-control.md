@@ -209,6 +209,9 @@ Reading and evaluation are separate steps, and that is what keeps the checker ho
 (layout :default :master :master-count 1 :master-ratio 0.6 :gaps 8)
 (workspace-layout "3" :scrolling)
 
+(idle :timeout 300 :blank 600 :lock-command ("swaylock" "-f"))
+(bind "Super+l" (lock))
+
 (bind "Super+Return"  :spawn "kitty")
 (bind "Super+j"       (focus-window :direction :next))
 (bind "Super+s"       (split-region :direction :row :ratio 1/2))
@@ -784,6 +787,46 @@ same helper, so the border is part of where a window is.
 
 What is not in the slice: window buttons and their hit regions, side or bottom bars, dragging
 a tab out of a frame, and rich text in a title.
+
+### 5.9 Idle: blanking and the session lock (D174)
+
+```lisp
+(idle :timeout 300            ; five minutes: ask for a lock
+      :blank 600              ; ten minutes: screen black
+      :lock-command ("coppice-lock" "-f"))
+```
+
+- **Both delays are absolute**, measured from the last input, so `:blank` smaller than
+  `:timeout` is "black first, lock later".  Either may be omitted, and a file with no
+  `(idle ...)` section never starts the timer: a session that did not ask to lock must not.
+  The values are seconds, and a blank or lock timeout of zero is refused rather than read as
+  "immediately".
+- **`:lock-command` is a program and its arguments**, one string per word, because the
+  compositor cannot lock itself: under `ext-session-lock` the lock is a client's.  In this
+  tree the runnable one is `scripts/lock-demo.sh` (see below); a real lock screen is a
+  separate product.  It is
+  started through `env` with this session's `WAYLAND_DISPLAY` and `XDG_RUNTIME_DIR` and the
+  rest of the environment untouched, so a nested session's lock client locks the inner
+  compositor.  The program is started once per idle period, its output goes where the
+  compositor's does, and its exit is logged: after unlocking, at info; without locking, as a
+  warning; while the session is still locked, as an error, because the session then stays
+  locked (D173).
+- **A blank** paints the screen the blank's own opaque colour (black), hides the pointer and
+  gives every mapped client its buffer and frame callback back, so nothing stalls.  Input
+  wakes it with one full frame.  It is black pixels, not a monitor turned off: DPMS belongs
+  to a backend that does not offer it yet.
+- **An idle inhibitor** — a client such as a video player that asked the output not to blank
+  or lock — keeps the session awake and wakes a blanked screen; the countdown restarts from
+  the moment the last inhibitor went away.
+- **`(lock)`** is a command a key may be bound to: `(bind "Super+l" (lock))` locks now, as
+  the timeout would.  While the session is locked no binding, grab or switcher runs, keys and
+  clicks go to the lock client, and the pointer is hidden; unlocking returns the keyboard to
+  the window that had it when the lock was accepted.
+
+`scripts/lock-demo.sh` is a demonstration lock client that drives the whole flow end to end
+(`--unlock-after` for a session with no input, `--colour` for the fill).  It authenticates
+nobody and is not a product lock screen; a real one asks PAM for a password, which is a
+product decision of its own.
 
 ## 6. Testing
 

@@ -30,6 +30,7 @@ scene graph, seat and focus policy, and the shell protocol state machines."
                (:file "src/vt")
                (:file "src/headless")
                (:file "src/layer-shell")
+               (:file "src/idle")
                (:file "src/session-lock")
                (:file "src/idle-inhibit")
                (:file "src/presentation-time")

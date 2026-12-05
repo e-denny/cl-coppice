@@ -679,9 +679,10 @@ Protocols (PLAN §6 "phase 6" rows)
       size and the protocol's four surface errors; compositor hooks for the decision,
       the size, the committed surface and the unlock; and a framework policy that
       hides the session, draws the lock surface in the overlay above everything, gives
-      the lock client the keyboard and restores the windows on unlock.  The lock *flow*
-      (idle trigger, blanking delay, logind, who holds the keyboard after unlocking)
-      is the Session item below
+      the lock client the keyboard and restores the windows on unlock (D173).  The
+      *flow* -- idle trigger, blanking, the lock request and its child, the unlock
+      restore and the input policy while locked -- landed with D174; logind's sleep
+      and lid are the Session item below
 - [ ] `wl_touch` if a touch device is available
 
 Decorations and text
@@ -706,8 +707,15 @@ Decorations and text
 
 Session
 - [ ] lock screen flow; idle timeouts; logind sleep/lid; child process supervision.
-      `idle-inhibit` state and the `cf:idle-inhibited-p` query are in place (D167); the
-      timer, blanking and lock flow that consume them are this item
+      *Landed (D174):* the idle clock and its two delays, the blank (a frame with no
+      items, the pointer hidden, buffers still released), the lock request hook and
+      coppice's `(idle ...)` section, `(lock)` command and lock-client launcher with
+      this session's environment, the supervision that notices an exit, the unlock
+      focus restore, and the locked-session input policy (no switcher, grabs or
+      bindings; presses and keys to the lock surface; the pointer hidden; a drag
+      cancelled).  `scripts/lock-demo.sh` is the consumer that drives the whole flow
+      end to end.  *Remaining:* logind's `PrepareForSleep` and the session's `Lock`
+      signal for suspend and lid, which need a D-Bus client the tree does not have
 - [x] screenshot tool: `scripts/screenshot.lisp` on `wayland.client`, run by
       `scripts/screenshot.sh`, writing a PNG of the first output or a region, with
       `scripts/screenshot-gate.sh` driving it as a separate process and checking the pixels

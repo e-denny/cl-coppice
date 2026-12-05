@@ -175,6 +175,32 @@ rather than showing the first output's contents."))
    (session-lock-background :initarg :session-lock-background
                             :initform #xFF000000
                             :reader compositor-session-lock-background)
+   ;; What a blanked screen is cleared to.  Its own slot rather than the lock's, because
+   ;; a blank and a lock are different states and a compositor may want them to look
+   ;; different; opaque black is the default for both.
+   (blank-background :initarg :blank-background
+                     :initform #xFF000000
+                     :reader compositor-blank-background)
+   ;; The window that had the keyboard when the session was locked, so that unlocking
+   ;; can give it back.  A slot rather than a second focus stack: one lock is in force
+   ;; at a time, and the answer is a single surface.
+   (lock-restore-focus :initform nil :accessor compositor-lock-restore-focus)
+   ;; The idle clock (IDLE.LISP): how long the session has been untouched, and what
+   ;; has already happened because of it.  IDLE-SINCE is a monotonic timestamp, or NIL
+   ;; before the policy starts; the two timeouts are seconds from the last input, and
+   ;; NIL means "never".  A compositor with neither never starts the timer.
+   (idle-timeout :initarg :idle-timeout :initform nil :accessor compositor-idle-timeout)
+   (idle-blank-timeout :initarg :idle-blank-timeout :initform nil
+                       :accessor compositor-idle-blank-timeout)
+   (idle-since :initform nil :accessor compositor-idle-since)
+   (idle-blanked-p :initform nil :accessor compositor-idle-blanked-p)
+   (idle-lock-requested-p :initform nil :accessor compositor-idle-lock-requested-p)
+   (idle-timer :initform nil :accessor compositor-idle-timer)
+   ;; Why the pointer is hidden without the backend having asked for that: a keyword per
+   ;; reason, so a blank and a lock can overlap and the pointer comes back when the last
+   ;; of them ends.  The value to restore is saved once, when the first reason arrives.
+   (cursor-hidden-by :initform nil :accessor compositor-cursor-hidden-by)
+   (cursor-restore-visible-p :initform t :accessor compositor-cursor-restore-visible-p)
    ;; In commit order, which is also draw order: back to front.
    (surfaces :initform nil :accessor compositor-surfaces)
    ;; The xdg_wm_base globals this compositor created, one per client that bound it,
@@ -1150,26 +1176,42 @@ Pointer focus follows the *pointer*, not the keyboard: moving across a window se
 it enter and motion without moving the keys, because a hover must not steal focus and
 a click must not require one.  The compositor's policy hears the motion first
 (ON-POINTER-MOTION), so a pointer whose picture depends on what is under it is decided
-before the client is told anything."
+before the client is told anything.
+
+While the session is locked the answer is the lock surface and nobody else.  A hidden
+window is still in the scene's tree, so a hit test would name it and a locked session
+would send pointer enter, motion and clicks to windows the lock was hiding."
   (on-pointer-motion compositor)
   (let ((seat (compositor-seat compositor)))
-    (multiple-value-bind (surface x y) (surface-under-cursor compositor)
-      (cond
-        ;; A drag owns the pointer while it is in flight: no client hears wl_pointer,
-        ;; and the surface under the pointer hears wl_data_device instead -- enter,
-        ;; motion and drop, which is how a drop target learns what is being dragged
-        ;; over it.
-        ((srv:data-drag-active-p seat)
-         (when (srv:seat-pointer-focus seat)
-           (srv:set-pointer-focus seat nil 0 0))
-         (srv:update-data-drag seat surface x y))
-        ((null surface)
-         (when (srv:seat-pointer-focus seat)
-           (srv:set-pointer-focus seat nil 0 0)))
-        ((eq surface (srv:seat-pointer-focus seat))
-         (srv:send-pointer-motion seat x y))
-        (t
-         (srv:set-pointer-focus seat surface x y))))))
+    (if (compositor-locked-p compositor)
+        (let ((lock-surface (lock-pointer-surface compositor))
+              (x (compositor-cursor-x compositor))
+              (y (compositor-cursor-y compositor)))
+          ;; The lock surface covers the output from its origin, so output coordinates
+          ;; and its own coordinates are the same numbers.
+          (cond ((null lock-surface)
+                 (when (srv:seat-pointer-focus seat)
+                   (srv:set-pointer-focus seat nil 0 0)))
+                ((eq lock-surface (srv:seat-pointer-focus seat))
+                 (srv:send-pointer-motion seat x y))
+                (t (srv:set-pointer-focus seat lock-surface x y))))
+        (multiple-value-bind (surface x y) (surface-under-cursor compositor)
+          (cond
+            ;; A drag owns the pointer while it is in flight: no client hears wl_pointer,
+            ;; and the surface under the pointer hears wl_data_device instead -- enter,
+            ;; motion and drop, which is how a drop target learns what is being dragged
+            ;; over it.
+            ((srv:data-drag-active-p seat)
+             (when (srv:seat-pointer-focus seat)
+               (srv:set-pointer-focus seat nil 0 0))
+             (srv:update-data-drag seat surface x y))
+            ((null surface)
+             (when (srv:seat-pointer-focus seat)
+               (srv:set-pointer-focus seat nil 0 0)))
+            ((eq surface (srv:seat-pointer-focus seat))
+             (srv:send-pointer-motion seat x y))
+            (t
+             (srv:set-pointer-focus seat surface x y)))))))
 
 (defun seat-pointer-cursor-image (seat)
   "The cursor image of the pointer whose client has pointer focus.
@@ -1588,13 +1630,24 @@ NAME is a key name as CF.INPUT spells it and STATE is :pressed or :released.  Th
 modifier mask is updated from the keymap's own table first, so a binding sees the mask
 this press produced; after that the order is a switcher, a grab, a binding, and finally
 the focused client.  Returns true when the key was consumed, in which case nothing is
-sent to a client; otherwise returns the result of sending the key event."
+sent to a client; otherwise returns the result of sending the key event.
+
+A locked session short-circuits that order: the key goes to the lock client and nowhere
+else.  A switcher, a grab or a binding that ran behind a lock would let a lock be ended,
+a window moved or the compositor quit by whoever is at the keyboard, which is the one
+thing the lock exists to prevent."
   (let* ((seat (compositor-seat compositor))
          (modifiers (compositor-modifiers compositor))
          (pressed-p (eq state :pressed))
          (grab (compositor-grab compositor)))
     (input:update-modifiers modifiers name pressed-p)
     (cond
+      ((compositor-locked-p compositor)
+       (srv:send-key-event seat (input:keycode name) state
+                           :mods-depressed (input:modifiers-depressed modifiers)
+                           :mods-latched (input:modifiers-latched modifiers)
+                           :mods-locked (input:modifiers-locked modifiers)
+                           :group (input:modifiers-group modifiers)))
       ;; Escape abandons a drag, before a grab or a binding can claim it: a drag that
       ;; cannot be cancelled by the key everybody expects ends up dropped somewhere
       ;; nobody meant.
@@ -1636,6 +1689,7 @@ sent to a client; otherwise returns the result of sending the key event."
 
 (defun inject-key (compositor name state)
   "Inject a key press or release: NAME in STATE, the same path a real device takes."
+  (note-input-activity compositor)
   (handle-key compositor name state))
 
 (defun clamp-pointer (compositor x y)
@@ -1659,6 +1713,7 @@ a drag whose pointer is past one edge keeps tracking the other.  What ends a gra
 the backend saying the pointer is gone -- INJECT-POINTER-LEAVE, which is what a nested
 session learns when its parent takes the pointer away, and the one case where nothing
 can continue."
+  (note-input-activity compositor)
   (scene:set-node-position (scene:scene-cursor (compositor-scene compositor)) x y)
   (let ((grab (compositor-grab compositor)))
     (if (null grab)
@@ -1865,15 +1920,28 @@ active: the grab decides, and the event is not also delivered as a click to the 
 under it.  With no grab, the compositor's own policy decides (`on-pointer-button`),
 which by default means a press focuses the window under the pointer -- the click that
 makes clicking another window work at all -- and the client then hears it.  A press on
-the bare output changes nothing, since there is no click-to-dismiss policy."
-  (when (eq state :pressed)
-    (switcher-pointer-press compositor))
-  (let ((grab (compositor-grab compositor)))
-    (if grab
-        (grab:grab-button grab (or (cdr (assoc button +pointer-buttons+)) button) state)
-        (on-pointer-button compositor button state))))
+the bare output changes nothing, since there is no click-to-dismiss policy.
+
+A locked session has none of those rules: the press is the lock client's, delivered to
+the surface the pointer is over, which UPDATE-POINTER made the lock surface.  The
+compositor's own policy is not consulted, because a policy that focused or raised a
+window would be acting on pixels the lock is hiding."
+  (note-input-activity compositor)
+  (if (compositor-locked-p compositor)
+      (srv:send-pointer-button (compositor-seat compositor)
+                               (or (cdr (assoc button +pointer-buttons+)) button)
+                               state)
+      (progn
+        (when (eq state :pressed)
+          (switcher-pointer-press compositor))
+        (let ((grab (compositor-grab compositor)))
+          (if grab
+              (grab:grab-button grab (or (cdr (assoc button +pointer-buttons+)) button)
+                                state)
+              (on-pointer-button compositor button state))))))
 
 (defun inject-pointer-axis (compositor axis value)
+  (note-input-activity compositor)
   (srv:send-pointer-axis (compositor-seat compositor) axis value))
 
 (defun client-output (compositor client)
@@ -2125,7 +2193,15 @@ those are answers to clients rather than to pixels."
       (sync-popup-positions compositor)
       ;; The tree is final now, so this is the one list both the damage and the draw
       ;; read: they cannot disagree about what the frame contains.
-      (let* ((items (scene:scene-draw-list scene))
+      (let* ((scene-items (scene:scene-draw-list scene))
+             ;; A blanked screen holds no items.  The diff against the last frame then
+             ;; removes every item once, the background is painted over the whole of
+             ;; that, and a client that keeps committing while the screen is blank costs
+             ;; a buffer release and a callback rather than a repaint.  The items are
+             ;; still the list the release walk uses, so no client stalls waiting for a
+             ;; buffer back.
+             (blanked (compositor-idle-blanked-p compositor))
+             (items (unless blanked scene-items))
              ;; FRAME-DAMAGE asks the repairer itself, because the question it answers
              ;; -- what of the debt the paint will not cover -- needs the change as well
              ;; as the debt.  A backend without one gets its debt merged, as before.
@@ -2153,17 +2229,22 @@ those are answers to clients rather than to pixels."
               (unless (render:region-empty-p background)
                 (render:target-set-clip target background)
                 (render:fill-target target
-                                    (if (compositor-locked-p compositor)
-                                        (compositor-session-lock-background compositor)
-                                        (compositor-background compositor)))
+                                    (cond ((compositor-locked-p compositor)
+                                           (compositor-session-lock-background compositor))
+                                          (blanked
+                                           (compositor-blank-background compositor))
+                                          (t
+                                           (compositor-background compositor))))
                 (render:target-clear-clip target))))
           ;; Even an empty frame walks the items: no pixel is touched, but every mapped
           ;; surface comes back in DRAWN, so its buffer is released and its frame callback
           ;; fires.  A client that asks for a frame without damaging anything is waiting
           ;; for exactly that, and a nested backend needs it to give back the parent buffer
-          ;; it was holding.
-          (setf drawn (scene:scene-render-items scene target :items items
-                                                      :damage (unless full damage)))
+          ;; it was holding.  A blanked frame walks them the same way and draws none of
+          ;; them.
+          (setf drawn (scene:scene-render-items scene target :items scene-items
+                                                      :damage (unless full damage)
+                                                      :blank blanked))
           (when renderer (render:end-gpu-timing renderer))
           (setf (compositor-draw-ms compositor)
                 (* 1000 (- (ffi:monotonic-seconds) draw-start))))

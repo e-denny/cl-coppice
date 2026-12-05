@@ -1000,8 +1000,10 @@ gone; the control surface is exported functions plus a small eval channel.
   decision (true only after the locked frame has been presented), the size, the committed
   surface and the unlock; the framework hides the session, draws the lock surface above
   everything in the overlay, gives the lock client the keyboard and restores the windows on
-  unlock.  The lock flow -- idle trigger, blanking delay, logind, unlock restore -- is the
-  session item below.
+  unlock.  *Landed (D174):* the flow -- idle clock and blanking, the lock request and the
+  supervised child that holds the lock, the unlock focus restore, and the locked-session
+  input policy; `scripts/lock-demo.sh` drives it end to end.  logind's sleep and lid are
+  the session item below.
 - **Data device:** clipboard, primary selection, drag and drop with serial validation.
   *Landed early (D64):* `wl_data_device_manager` v3 -- the selection, offers and DnD -- because
   GDK refuses to bind a seat without it, which cost every GTK client its keyboard.

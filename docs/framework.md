@@ -45,7 +45,7 @@ decomposition is the part worth copying.
 | `cf.types.data-device` | `wlr_data_device_manager` | 6 | the v3 protocol (selection + DnD) lives in `cl-wayland-server/src/data-device.lisp` and is published by the compositor (D64); primary selection and data-control are beside it in `primary-selection.lisp` and `data-control.lisp` (D165), sharing one source interface; a drawn drag icon is still phase 6 |
 | `cf.types.decoration` | `wlr_xdg_decoration` | 6 | server-side decoration negotiation |
 | `cf.types.screencopy` | `wlr_screencopy` | 6 | capture, portals |
-| `cf.types.session-lock` | `wlr_session_lock` | 6 | lock screens; the state machine is `cl-wayland-server/src/session-lock.lisp`, the policy `cf.backend.headless`'s `src/session-lock.lisp` (D173); the idle trigger and the rest of the flow are still to come |
+| `cf.types.session-lock` | `wlr_session_lock` | 6 | lock screens; the state machine is `cl-wayland-server/src/session-lock.lisp`, the policy `cf.backend.headless`'s `src/session-lock.lisp` (D173), and the flow -- idle clock, blank, lock request, child supervision, unlock restore -- is `src/idle.lisp` and coppice's `src/lock.lisp` (D174); logind's sleep and lid remain the roadmap's |
 | `cf.types.activation`, `.foreign-toplevel`, `.output-management`, `.idle-inhibit`, `.shortcuts-inhibit` | same | 6 | desktop integration |
 | `cf.types.pointer-constraints`, `.relative-pointer`, `.tablet`, `.gestures`, `.ime`, `.syncobj`, `.color` | same | 7 | |
 | `cf.util` | `wlr_util` | 2 | box, region, matrix, edges, time, log, xcursor |
@@ -792,8 +792,9 @@ unmapped or hidden is not honoured, but the client's object stays alive and dest
 `surface-destroyed` is how the surface tells it to let go.  The compositor-facing answer is
 `cf:idle-inhibited-p`: true when a mapped surface of the compositor holds a live inhibitor.
 Occlusion is not modelled, since the framework has one output and no occluded-surface
-state.  There is no idle timeout or lock flow yet, so nothing consults the answer outside
-the tests; the timer that will is the session roadmap item.
+state.  The idle clock in `src/idle.lisp` asks it on every tick (D174): an inhibitor keeps
+the session awake, restarts the countdown from the moment it goes away, and wakes a
+blanked screen.
 
 **presentation-time**: a client asks for a `wp_presentation_feedback`, the next commit is
 the submission it times, and the frame that paints that commit answers with `presented` --
@@ -894,15 +895,29 @@ then sends `locked`.  The framework's policy is `cl-compositor-framework/src/ses
   maps, through `shell-takes-keyboard-focus`; no window and no layer surface takes it while
   the session is locked;
 - `unlock_and_destroy` shows the windows again, takes the lock surfaces' pictures out of the
-  scene, and clears the keyboard.  Choosing who should have it next is the session flow's
-  decision, not the protocol's.
+  scene, and gives the keyboard back to the window that had it when the lock was accepted,
+  if that window is still mapped; a window that closed while locked leaves it unowned.
 
 A second client's lock request is answered `finished` while a lock is in force, and a lock
 client that dies while locked leaves the session locked: the display keeps naming the dead
 lock and refuses every later request, which the protocol permits and which is the only safe
-default.  The lock *flow* -- an idle timeout that asks for a lock, a blanking delay, logind
-sleep and lid, and the unlock restore -- is the session roadmap item; this slice leaves the
-hooks and takes no part in the session's lifecycle.
+default.
+
+**The lock flow** (D174) is `src/idle.lisp` plus the policy above.  Two absolute delays are
+measured from the last input: `:BLANK` turns the screen black and `:TIMEOUT` asks for a
+lock.  `idle-tick` is a function of the timestamp it is given, so a test advances it without
+sleeping, and the reactor timer only calls it once a second.  Blanking empties the frame's
+item list: the background is painted the blank's own opaque colour, the pointer is hidden,
+and a frame that follows while blank draws nothing but still releases every mapped
+surface's buffer and fires its callback.  The timeout calls `request-session-lock`, whose
+default explains in the log that no lock client is configured; a compositor names the
+program that will hold the session.  While the session is locked the key path skips the
+switcher, grabs and bindings, a press is delivered to the lock surface, the pointer is
+hidden, and a drag in flight is cancelled.  An idle inhibitor keeps the session awake and
+wakes a blanked screen; a locked session does not blank or ask again, and the unlock
+restarts the clock.  Reading the power key, the lid and logind's `PrepareForSleep` needs a
+D-Bus connection the tree does not have, so suspend and lid handling remain the session
+roadmap item.
 
 ## 7. Declaring globals
 

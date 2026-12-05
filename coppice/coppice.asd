@@ -31,5 +31,6 @@ and a control surface that is just the running Lisp image."
                (:file "src/drag")
                (:file "src/overview")
                (:file "src/config")
+               (:file "src/lock")
                (:file "src/session")
                (:file "src/main")))

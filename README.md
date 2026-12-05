@@ -203,7 +203,13 @@ What exists:
   privileged client take the session over: the compositor hides every window, clears the
   output and draws the client's lock surfaces above everything until the client unlocks,
   and a lock client that dies while locked leaves the session locked rather than open
-  (D173).  A session is
+  (D173).  The flow around it landed with D174: an `(idle ...)` section gives a lock
+  timeout, a blanking delay and the program that holds the session, the timeout starts
+  that program with this session's socket, blanking paints the screen black and gives
+  every client its buffer back, while locked only the lock client hears keys and
+  clicks, and unlocking returns the keyboard to the window that had it;
+  `scripts/lock-demo.sh` is the demonstration client that drives it
+  (suspend and lid, through logind, are still open).  A session is
   headless, nested inside another compositor,
   or on a VT:
   `coppice:main` nests by default when WAYLAND_DISPLAY names a live compositor, and

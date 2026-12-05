@@ -1475,7 +1475,7 @@ whatever the renderer call returns."
                               :dest-width (draw-item-width item)
                               :dest-height (draw-item-height item)))))
 
-(defun scene-render-items (scene target &key items damage)
+(defun scene-render-items (scene target &key items damage blank)
   "Draw ITEMS onto TARGET; return the surfaces to release and present.
 
 ITEMS defaults to SCENE's draw list.  DAMAGE is a region in device pixels, or
@@ -1484,11 +1484,17 @@ occlusion is not drawn at all, but its surface is still returned, because a
 client whose window is hidden behind another still has to get its buffer back
 and its frame callback.
 
+BLANK is the compositor's statement that the screen is blank: every clip is empty, so
+nothing is painted, and the surfaces come back exactly as an empty clip gives them
+back.  What a blank frame is for is the buffer release and the callback, not pixels.
+
 The cursor is drawn last and is not returned: the compositor holds a cursor
 image until the client replaces it rather than releasing it per frame, which is
 what cursor images expect."
   (let* ((items (or items (scene-draw-list scene)))
-         (clips (scene-clip-regions scene items damage))
+         (clips (if blank
+                    (make-list (length items) :initial-element :empty)
+                    (scene-clip-regions scene items damage)))
          (drawn '()))
     ;; The draw is about to start, so the renderer is told: this is where a
     ;; renderer that keeps textures between frames ages them, before anything

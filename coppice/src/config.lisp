@@ -249,6 +249,19 @@ that overrides a frame's chrome says the same keys a section does.  A colour is 
 in CSS order (#RRGGBB or #RRGGBBAA) and checked into the premultiplied value the
 renderer stores, so a user never derives an integer or reorders the channels.")
 
+(defparameter *idle-keys*
+  '((:timeout . duration)
+    (:blank . duration)
+    (:lock-command . command-line))
+  "The options an (idle ...) section accepts, and the type each value must have.
+
+:TIMEOUT is how long the session may go untouched before a lock is asked for, and
+:BLANK how long before the screen goes black; both are seconds, and both are absolute
+from the last input.  :LOCK-COMMAND is the program that holds the session, as a list of
+words and arguments, because the compositor cannot lock itself: under ext-session-lock
+the lock is a client's.  A section with no :TIMEOUT never locks and one with no :BLANK
+never blanks, so the built-in default -- no section -- leaves the session awake.")
+
 (defparameter *schema*
   `((:layout
      :positional ((:name . layout-name) (:type . layout-type))
@@ -280,6 +293,9 @@ renderer stores, so a user never derives an integer or reorders the channels.")
     (:decoration
      :positional ()
      :keys ,*decoration-keys*)
+    (:idle
+     :positional ()
+     :keys ,*idle-keys*)
     (:rule
      :positional ()
      :keys ((:app-id . app-id)
@@ -356,7 +372,8 @@ does not matter; the last name in a key specification is the key itself.")
     ("RESIZE-FLOATING" :function coppice:resize-floating
      :arguments (move-direction)
      :keys ((:step . pixels) (:snap . boolean)))
-    ("OVERVIEW-TOGGLE" :function coppice:overview-toggle :arguments () :keys ()))
+    ("OVERVIEW-TOGGLE" :function coppice:overview-toggle :arguments () :keys ())
+    ("LOCK" :function coppice:lock-now :arguments () :keys ()))
   "The commands a binding action may call.
 
 An action is `(COMMAND ARGUMENT... :KEY VALUE ...)`: the positional arguments are what
@@ -577,6 +594,25 @@ was found, and FILE and LINE locate it for the report."
                         :expected "one of :TOP, :BOTTOM" :got value
                         :hint (enumeration-hint value '(":TOP" ":BOTTOM"))))
          keyword))
+      (duration
+       (unless (and (realp value) (plusp value))
+         (config-fail (format nil "~A ~A must be a number of seconds greater than zero, not ~S"
+                              key section value)
+                      :file file :line line
+                      :expected "a positive number of seconds" :got value
+                      :hint "seconds from the last input, such as 300 or 5.5"))
+       (coerce value 'double-float))
+      (command-line
+       (unless (and (config:proper-list-p value) value
+                    (every (lambda (word) (and (stringp word) (plusp (length word))))
+                           value))
+         (config-fail (format nil "~A ~A must be a program and its arguments, such as (\"swaylock\" \"-f\"), not ~S"
+                              key section value)
+                      :file file :line line
+                      :expected "a non-empty list of words"
+                      :got value
+                      :hint "one string per word, starting with the program"))
+       (copy-list value))
       (font-description
        (unless (and (stringp value)
                     (plusp (length (string-trim " " value)))
@@ -1000,6 +1036,8 @@ for anything the schema does not allow."
           (:decoration
            (list :kind :decoration :line line
                  :decoration (decoration-options options)))
+          (:idle
+           (list :kind :idle :line line :idle options))
           (:rule
            (let ((app-id (getf options :app-id))
                  (title (getf options :title))
@@ -1211,6 +1249,7 @@ named a layout."
    (group-layouts :initarg :group-layouts :initform nil :reader config-group-layouts)
    (rules :initarg :rules :initform nil :reader config-rules)
    (decoration :initarg :decoration :initform nil :reader config-decoration)
+   (idle :initarg :idle :initform nil :reader config-idle)
    (bindings :initarg :bindings :initform nil :reader config-bindings)
    (section-count :initarg :section-count :initform 0 :reader config-section-count))
   (:documentation
@@ -1336,6 +1375,8 @@ exactly once."
            (rules '())
            (decoration nil)
            (decoration-seen nil)
+           (idle nil)
+           (idle-seen nil)
            (region-references '())
            (bindings '())
            (count 0))
@@ -1373,6 +1414,12 @@ exactly once."
                                    :file file :line line :form form))
                     (setf decoration-seen t
                           decoration (getf section :decoration)))
+                   (:idle
+                    (when idle-seen
+                      (config-fail "the idle policy is configured more than once"
+                                   :file file :line line :form form))
+                    (setf idle-seen t
+                          idle (getf section :idle)))
                    (:rule
                     (when (getf section :region)
                       (push (cons (getf section :region) line) region-references))
@@ -1464,6 +1511,7 @@ exactly once."
                            :group-layouts group-layouts
                            :rules rules
                            :decoration decoration
+                           :idle idle
                            :bindings (nreverse bindings)
                            :section-count count)))))))
 
@@ -1736,6 +1784,14 @@ them."
         (compositor-rules compositor) (and config (config-rules config))
         (compositor-decoration compositor)
         (make-decoration-from-config (and config (config-decoration config))))
+  ;; The idle policy is the one section whose effect is a timer rather than a value:
+  ;; installing it restarts the idle clock, and a configuration without an (idle ...)
+  ;; section stops the timer, because a session that did not ask to lock must not.
+  (let ((idle (and config (config-idle config))))
+    (cf:set-idle-policy compositor
+                        :timeout (getf idle :timeout)
+                        :blank (getf idle :blank))
+    (setf (compositor-lock-command compositor) (getf idle :lock-command)))
   (apply-layout compositor)
   compositor)
 

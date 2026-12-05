@@ -95,7 +95,20 @@ follows the clients.  WORKSPACE-COUNT must be positive.  Returns the output."
    ;; The rendered overview while it is up, or NIL: the tiles, their scene nodes and the
    ;; selection.  It exists only between OVERVIEW-SHOW and OVERVIEW-HIDE, and the keyboard
    ;; and pointer are its while it does (OVERVIEW.lisp).
-   (overview :initform nil :accessor compositor-overview))
+   (overview :initform nil :accessor compositor-overview)
+   ;; The program that locks the session, as a list of words, or NIL for a compositor that
+   ;; never locks (LOCK.lisp).  The launcher is the seam a test replaces with a recorder:
+   ;; the real one starts a child, which a unit-test image must not do.
+   (lock-command :initform nil :accessor compositor-lock-command)
+   (lock-launcher :initform nil :accessor compositor-lock-launcher)
+   ;; The running lock client, or NIL.  Kept so that a second request while the first is
+   ;; starting is refused, and so that an exit is noticed exactly once.
+   (lock-process :initform nil :accessor compositor-lock-process)
+   ;; Whether the running client ever got the lock.  A client that locks and then unlocks
+   ;; has done its job, and saying it "exited without locking" when it does would be a
+   ;; lie in the log; this is the difference between that and a client that failed.
+   (lock-process-locked-p :initform nil
+                          :accessor compositor-lock-process-locked-p))
   (:documentation
    "A headless compositor whose placement policy is regions, groups and frames.
 

@@ -1421,6 +1421,20 @@ the INJECT-* calls stand in for an input device.")
    #:compositor-session-lock
    #:compositor-locked-p
    #:compositor-session-lock-background
+   #:compositor-blank-background
+   #:compositor-idle-timeout
+   #:compositor-idle-blank-timeout
+   #:compositor-idle-since
+   #:compositor-idle-blanked-p
+   #:compositor-idle-lock-requested-p
+   #:compositor-lock-restore-focus
+   #:set-idle-policy
+   #:idle-tick
+   #:lock-session
+   #:note-input-activity
+   #:request-session-lock
+   #:blank-outputs
+   #:unblank-outputs
    #:arrange-layer-surfaces
    #:layer-surface-placement
    #:layer-usable-area
@@ -1761,6 +1775,20 @@ START-SWITCHER; ADVANCE-SWITCHER lets its own policy move the selection.")
                 #:compositor-session-lock
                 #:compositor-locked-p
                 #:compositor-session-lock-background
+                #:compositor-blank-background
+                #:compositor-idle-timeout
+                #:compositor-idle-blank-timeout
+                #:compositor-idle-since
+                #:compositor-idle-blanked-p
+                #:compositor-idle-lock-requested-p
+                #:compositor-lock-restore-focus
+                #:set-idle-policy
+                #:idle-tick
+                #:lock-session
+                #:note-input-activity
+                #:request-session-lock
+                #:blank-outputs
+                #:unblank-outputs
                 #:arrange-layer-surfaces
                 #:layer-surface-placement
                 #:layer-usable-area
@@ -1951,6 +1979,20 @@ defines it.")
                 #:compositor-session-lock
                 #:compositor-locked-p
                 #:compositor-session-lock-background
+                #:compositor-blank-background
+                #:compositor-idle-timeout
+                #:compositor-idle-blank-timeout
+                #:compositor-idle-since
+                #:compositor-idle-blanked-p
+                #:compositor-idle-lock-requested-p
+                #:compositor-lock-restore-focus
+                #:set-idle-policy
+                #:idle-tick
+                #:lock-session
+                #:note-input-activity
+                #:request-session-lock
+                #:blank-outputs
+                #:unblank-outputs
    #:arrange-layer-surfaces
    #:layer-surface-placement
    #:layer-usable-area

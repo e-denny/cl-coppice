@@ -86,10 +86,12 @@ on a VT -- and START/STOP own the lifetime of both.")
    #:config-group-layouts
    #:config-rules
    #:config-decoration
+   #:config-idle
    #:make-decoration-from-config
    #:config-bindings
    #:config-binding
    #:config-binding-key
+   #:config-binding-function
    #:config-binding-modifiers
    #:config-binding-description
    #:config-section-count
@@ -158,6 +160,17 @@ on a VT -- and START/STOP own the lifetime of both.")
    #:overview-previous-tile
    #:overview-choose
    #:compositor-overview
+   ;; the lock client: the program that holds the session, and starting it
+   #:lock-now
+   #:supervise-lock-client
+   #:launch-lock-client
+   #:lock-client-environment
+   #:lock-client-alive-p
+   #:lock-client-exit-code
+   #:compositor-lock-command
+   #:compositor-lock-launcher
+   #:compositor-lock-process
+   #:compositor-lock-process-locked-p
    #:overview-view
    #:overview-view-layout
    #:overview-view-index

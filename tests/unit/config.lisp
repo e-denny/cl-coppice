@@ -19,6 +19,7 @@
                     (#:scene #:cf.scene)
                     (#:kb #:cf.keybindings)
                     (#:input #:cf.input)
+                    (#:cf #:cf)
                     (#:reactor #:wayland.reactor)
                     (#:cfg #:coppice.config))
   (:documentation "Tests for coppice's configuration reader, schema and application."))
@@ -879,3 +880,71 @@ When HINT is given, the condition's hint must contain it."
         (ok (zerop (coppice:decoration-border-width
                     (coppice:compositor-decoration compositor)))
             "applying no configuration goes back to no chrome")))))
+
+;;; ---------------------------------------------------------------------------
+;;; The idle section
+;;; ---------------------------------------------------------------------------
+
+(deftest an-idle-section-is-checked-and-kept
+  (let* ((config (parse-text "(idle :timeout 300 :blank 600
+                                   :lock-command (\"swaylock\" \"-f\" \"-c\" \"000000\"))"))
+         (plist (coppice:config-idle config)))
+    (ok (= 300d0 (getf plist :timeout)) "the lock timeout is kept in seconds")
+    (ok (= 600d0 (getf plist :blank)) "and the blank delay")
+    (ok (equal '("swaylock" "-f" "-c" "000000") (getf plist :lock-command))
+        "the lock program is kept as the words it was written with")
+    (ok (= 1 (coppice:config-section-count config)) "the section is counted")))
+
+(deftest an-idle-value-must-have-its-type
+  (check-fails "(idle :timeout 0)" :hint "seconds from the last input")
+  (check-fails "(idle :blank -5)")
+  (check-fails "(idle :timeout \"soon\")")
+  (check-fails "(idle :lock-command ())" :hint "one string per word")
+  (check-fails "(idle :lock-command \"swaylock -f\")" :hint "one string per word")
+  (check-fails "(idle :lock-command (\"swaylock\" 42))" :hint "one string per word")
+  (check-fails "(idle :lock-comand (\"swaylock\"))" :hint ":LOCK-COMMAND"))
+
+(deftest the-idle-section-appears-once
+  (check-fails "(idle :timeout 10)
+(idle :timeout 20)"))
+
+(deftest the-lock-command-is-a-configuration-command
+  (with-compositor (compositor)
+    (with-directory (directory)
+      (let* ((path (write-config directory
+                                 "(idle :lock-command (\"swaylock\"))
+(bind \"l\" (lock))"))
+             (config (coppice:parse-config path :known-workspaces '("1" "2" "3")))
+             (launched '()))
+        (coppice:apply-config compositor config)
+        (ok (string-equal "l" (coppice:config-binding-key
+                               (first (coppice:config-bindings config))))
+            "a key may lock the session")
+        (setf (coppice:compositor-lock-launcher compositor)
+              (lambda (compositor command)
+                (declare (ignore compositor))
+                (push command launched)
+                :fake-process))
+        (cf:inject-key compositor "l" :pressed)
+        (ok (equal '(("swaylock")) launched)
+            "pressing it starts the configured lock command")))))
+
+(deftest applying-an-idle-section-installs-the-policy
+  (with-compositor (compositor)
+    (with-directory (directory)
+      (let* ((path (write-config directory
+                                 "(idle :timeout 30 :blank 60 :lock-command (\"swaylock\"))"))
+             (config (coppice:parse-config path :known-workspaces '("1" "2" "3"))))
+        (ok (null (cf:compositor-idle-timeout compositor))
+            "a session with no configuration has no idle policy")
+        (coppice:apply-config compositor config)
+        (ok (= 30d0 (cf:compositor-idle-timeout compositor))
+            "the timeout becomes the compositor's")
+        (ok (= 60d0 (cf:compositor-idle-blank-timeout compositor))
+            "and the blank delay")
+        (ok (equal '("swaylock") (coppice:compositor-lock-command compositor))
+            "and the program that will lock it")
+        (coppice:apply-config compositor nil)
+        (ok (null (cf:compositor-idle-timeout compositor))
+            "applying no configuration turns the idle policy off")
+        (ok (null (coppice:compositor-lock-command compositor)))))))

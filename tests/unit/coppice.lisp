@@ -15,6 +15,7 @@
 (defpackage #:wayland.test.coppice
   (:use #:cl #:rove)
   (:local-nicknames (#:srv #:wayland.server)
+                    (#:cf #:cf)
                     (#:scene #:cf.scene)
                     (#:text #:cf.text)
                     (#:xdg #:xdg-shell)
@@ -2569,3 +2570,120 @@ which is the link WL_COMPOSITOR.CREATE_SURFACE makes in a real session."
                 (coppice:frame-decoration
                  (coppice:window-frame surface compositor))))
           "a window no rule names keeps the section's decoration"))))
+
+;;; ---------------------------------------------------------------------------
+;;; The lock client
+;;; ---------------------------------------------------------------------------
+
+(defclass fake-lock-process ()
+  ((alive :initarg :alive :initform t :accessor fake-lock-alive)
+   (code :initarg :code :initform 0 :accessor fake-lock-code))
+  (:documentation
+   "A started lock client that never forked, so a test can say when it died.
+
+The supervisor asks two questions of a child, and this answers them without an image
+in the process table."))
+
+(defmethod coppice:lock-client-alive-p ((process fake-lock-process))
+  (fake-lock-alive process))
+
+(defmethod coppice:lock-client-exit-code ((process fake-lock-process))
+  (fake-lock-code process))
+
+(deftest the-lock-client-gets-this-sessions-environment
+  (with-coppice (compositor)
+    (let* ((display (cf:compositor-display compositor))
+           (environment (coppice:lock-client-environment compositor))
+           (socket (srv:display-socket-path display)))
+      (ok (member (format nil "WAYLAND_DISPLAY=~A" (srv:display-name display))
+                  environment :test #'string=)
+          "the client is pointed at this compositor's socket")
+      (ok (find-if (lambda (word)
+                     (and (uiop:string-prefix-p "XDG_RUNTIME_DIR=" word)
+                          (search (string-right-trim
+                                   "/" (namestring
+                                        (uiop:pathname-directory-pathname socket)))
+                                  word)))
+                   environment)
+          "and at the directory that socket lives in"))))
+
+(deftest a-lock-request-starts-the-command-once
+  (with-coppice (compositor)
+    (let ((launched '()))
+      (setf (coppice:compositor-lock-command compositor) '("swaylock" "-f")
+            (coppice:compositor-lock-launcher compositor)
+            (lambda (compositor command)
+              (declare (ignore compositor))
+              (push command launched)
+              (make-instance 'fake-lock-process)))
+      (ok (cf:lock-session compositor) "the first request starts a client")
+      (ok (equal '(("swaylock" "-f")) launched) "with the configured words")
+      (ok (null (cf:lock-session compositor))
+          "a second request while it is starting does nothing")
+      (ok (= 1 (length launched)) "and no second client is started"))))
+
+(deftest a-lock-request-with-no-command-does-nothing
+  (with-coppice (compositor)
+    (let ((called nil))
+      (setf (coppice:compositor-lock-launcher compositor)
+            (lambda (&rest arguments)
+              (declare (ignore arguments))
+              (setf called t)))
+      (ok (null (cf:lock-session compositor))
+          "a session with no lock command stays unlocked")
+      (ok (not called) "and starts nothing"))))
+
+(deftest a-lock-client-that-cannot-start-is-forgotten
+  (with-coppice (compositor)
+    (setf (coppice:compositor-lock-command compositor) '("no-such-lock-client")
+          (coppice:compositor-lock-launcher compositor)
+          (lambda (&rest arguments)
+            (declare (ignore arguments))
+            (error "no such program")))
+    (ok (null (cf:lock-session compositor)) "a program that will not start is refused")
+    (ok (null (coppice:compositor-lock-process compositor))
+        "and nothing is left running")))
+
+(deftest a-lock-client-that-died-is-noticed-once
+  (with-coppice (compositor)
+    (let ((process (make-instance 'fake-lock-process :alive nil :code 3)))
+      (setf (coppice:compositor-lock-command compositor) '("swaylock")
+            (coppice:compositor-lock-launcher compositor)
+            (lambda (&rest arguments)
+              (declare (ignore arguments))
+              process))
+      (cf:lock-session compositor)
+      (ok (eq process (coppice:compositor-lock-process compositor)))
+      (ok (coppice:supervise-lock-client compositor) "the exit is noticed")
+      (ok (null (coppice:compositor-lock-process compositor)) "and the slot is freed")
+      (ok (not (coppice:supervise-lock-client compositor))
+          "a second cycle has nothing left to notice")
+      (ok (not (cf:compositor-locked-p compositor))
+          "an attempt that never locked leaves the session unlocked"))))
+
+(deftest a-lock-client-that-died-while-locked-keeps-the-session-locked
+  (with-coppice (compositor)
+    (let ((process (make-instance 'fake-lock-process :alive nil :code 1)))
+      (setf (coppice:compositor-lock-command compositor) '("swaylock")
+            (coppice:compositor-lock-launcher compositor)
+            (lambda (&rest arguments)
+              (declare (ignore arguments))
+              process))
+      (cf:lock-session compositor)
+      ;; The lock protocol is tested elsewhere; this is the supervisor's reading of it.
+      (setf (cf:compositor-locked-p compositor) t)
+      (ok (coppice:supervise-lock-client compositor) "the exit is noticed")
+      (ok (cf:compositor-locked-p compositor)
+          "and the session stays locked, which is the protocol's safe default"))))
+
+(deftest a-locked-session-starts-nothing
+  (with-coppice (compositor)
+    (let ((launched nil))
+      (setf (cf:compositor-locked-p compositor) t
+            (coppice:compositor-lock-command compositor) '("swaylock")
+            (coppice:compositor-lock-launcher compositor)
+            (lambda (&rest arguments)
+              (declare (ignore arguments))
+              (setf launched t)))
+      (ok (null (cf:lock-session compositor)) "a locked session is not locked again")
+      (ok (not launched)))))
