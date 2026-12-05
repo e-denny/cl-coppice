@@ -54,6 +54,8 @@
     wayland.test.idle-inhibit
     wayland.test.presentation-time
     wayland.test.cursor-shape
+    wayland.test.output-protocols
+    wayland.test.viewporter
     wayland.test.tinywl
     wayland.test.coppice
     wayland.test.windows

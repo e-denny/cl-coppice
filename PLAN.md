@@ -979,6 +979,10 @@ gone; the control surface is exported functions plus a small eval channel.
   *Landed (D169):* `cursor-shape-v1` at version 2 -- a per-pointer device, the latest-enter
   and focus gates, version-gated CSS shape names, and framework-drawn pictures for them;
   the tablet-tool half is refused because no tablet protocol exists.
+  *Landed (D170):* `xdg-output` v3, `fractional-scale` v1 and `viewporter` v1 -- logical
+  output rectangles with resize updates, preferred scale in 120ths, and double-buffered
+  crop/scale with its commit-time errors; output globals can be announced and withdrawn,
+  though the framework still renders one scene.
 - **Data device:** clipboard, primary selection, drag and drop with serial validation.
   *Landed early (D64):* `wl_data_device_manager` v3 -- the selection, offers and DnD -- because
   GDK refuses to bind a seat without it, which cost every GTK client its keyboard.

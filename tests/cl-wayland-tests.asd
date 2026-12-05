@@ -70,6 +70,8 @@
                              (:file "idle-inhibit")
                              (:file "presentation-time")
                              (:file "cursor-shape")
+                             (:file "output-protocols")
+                             (:file "viewporter")
                              (:file "tinywl")
                              (:file "coppice")
                              (:file "windows")

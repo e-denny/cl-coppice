@@ -187,7 +187,12 @@ What exists:
   surface was shown on (D168).  `cursor-shape-v1` lets a client name an I-beam, a resize
   arrow or one of the other CSS cursors, gated by the latest pointer enter and the client's
   own surface, and the framework draws the picture while a coppice gesture can still
-  override it (D169).  A session is headless, nested inside another compositor, or on a VT:
+  override it (D169).  `xdg-output` gives an output its logical rectangle, name and
+  description and updates them on a resize; `fractional-scale` tells a surface its
+  preferred density in 120ths; and `viewporter` crops and scales a buffer into a
+  destination size with the protocol's commit-time errors, while output globals can be
+  announced and withdrawn (D170).  A session is headless, nested inside another compositor,
+  or on a VT:
   `coppice:main` nests by default when WAYLAND_DISPLAY names a live compositor, and
   `--headless`/`--nested`/`--drm` choose explicitly. A new window joins the focused
   region's selected group and is tiled

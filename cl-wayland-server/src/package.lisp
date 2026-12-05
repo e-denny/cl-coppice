@@ -449,6 +449,41 @@ transitions and error replies the protocol requires.")
                 #:wp-cursor-shape-device-v1.destroy
                 #:wp-cursor-shape-device-v1.set-shape
                 #:+wp-cursor-shape-device-v1-error-invalid-shape+)
+  ;; xdg-output: logical output rectangles for the output that already exists.
+  (:import-from #:xdg-output-unstable-v1
+                #:zxdg-output-manager-v1.destroy
+                #:zxdg-output-manager-v1.get-xdg-output
+                #:zxdg-output-v1.destroy
+                #:zxdg-output-v1.logical-position
+                #:zxdg-output-v1.logical-size
+                #:zxdg-output-v1.done
+                #:zxdg-output-v1.name
+                #:zxdg-output-v1.description
+                #:+zxdg-output-v1-logical-position+
+                #:+zxdg-output-v1-logical-size+
+                #:+zxdg-output-v1-done+
+                #:+zxdg-output-v1-name+
+                #:+zxdg-output-v1-description+)
+  ;; Fractional scale: one preferred_scale event per surface.
+  (:import-from #:fractional-scale-v1
+                #:wp-fractional-scale-manager-v1.destroy
+                #:wp-fractional-scale-manager-v1.get-fractional-scale
+                #:wp-fractional-scale-v1.destroy
+                #:wp-fractional-scale-v1.preferred-scale
+                #:+wp-fractional-scale-manager-v1-error-fractional-scale-exists+
+                #:+wp-fractional-scale-v1-preferred-scale+)
+  ;; Crop and scale: source rectangle and destination size on a surface.
+  (:import-from #:viewporter
+                #:wp-viewporter.destroy
+                #:wp-viewporter.get-viewport
+                #:wp-viewport.destroy
+                #:wp-viewport.set-source
+                #:wp-viewport.set-destination
+                #:+wp-viewporter-error-viewport-exists+
+                #:+wp-viewport-error-bad-value+
+                #:+wp-viewport-error-bad-size+
+                #:+wp-viewport-error-out-of-buffer+
+                #:+wp-viewport-error-no-surface+)
   ;; xdg-shell has its own protocol XML, so its requests live in a generated
   ;; package of their own.  This server implements version 1 of it; see
   ;; XDG-SHELL.LISP for the state machine and the objects.
@@ -635,6 +670,13 @@ transitions and error replies the protocol requires.")
    #:compositor
    #:compositor-surface-class
    #:output
+   #:output-name
+   #:output-description
+   #:output-logical-x
+   #:output-logical-y
+   #:output-logical-width
+   #:output-logical-height
+   #:output-xdg-outputs
    #:surface
    #:surface-pending-buffer
    #:surface-current-buffer
@@ -671,6 +713,16 @@ transitions and error replies the protocol requires.")
    #:surface-submitted-presentation-feedbacks
    #:surface-commit-noted
    #:surface-presented-noted
+   #:surface-viewport
+   #:surface-viewport-source
+   #:surface-viewport-destination
+   #:surface-viewport-pending-source
+   #:surface-viewport-pending-destination
+   #:surface-viewport-pending-p
+   #:surface-viewport-pending-clear-p
+   #:surface-viewport-size
+   #:surface-fractional-scale
+   #:buffer-pixel-size
    #:surface-committed
    #:surface-damage-since-frame
    #:surface-presented
@@ -792,6 +844,32 @@ transitions and error replies the protocol requires.")
    #:wp-cursor-shape-device-v1-pointer
    #:add-cursor-shape-manager-global
    #:+cursor-shape-version+
+   ;; Logical outputs, fractional scale and crop-and-scale viewports.
+   #:zxdg-output-manager-v1
+   #:zxdg-output-v1
+   #:zxdg-output-manager-v1-outputs
+   #:zxdg-output-v1-manager
+   #:zxdg-output-v1-output
+   #:add-xdg-output-manager-global
+   #:notify-xdg-output-changed
+   #:+xdg-output-version+
+   #:wp-fractional-scale-manager-v1
+   #:wp-fractional-scale-v1
+   #:wp-fractional-scale-manager-v1-objects
+   #:wp-fractional-scale-v1-manager
+   #:wp-fractional-scale-v1-surface
+   #:add-fractional-scale-manager-global
+   #:notify-fractional-scale-changed
+   #:surface-preferred-scale
+   #:+fractional-scale-version+
+   #:wp-viewporter
+   #:wp-viewport
+   #:wp-viewporter-viewports
+   #:wp-viewport-manager
+   #:wp-viewport-surface
+   #:add-viewporter-global
+   #:surface-viewport-commit
+   #:+viewporter-version+
    #:+presentation-version+
    #:+presentation-clock-id+
    ;; Popups and positioners: where a popup goes, and when it is dismissed.

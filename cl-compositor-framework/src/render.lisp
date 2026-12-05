@@ -428,6 +428,10 @@ reused."))
 (defmethod buffer-pixel-height ((buffer dmabuf-buffer))
   (dmabuf-buffer-height buffer))
 
+(defmethod wayland.server:buffer-pixel-size ((buffer dmabuf-buffer))
+  "A dma-buf's dimensions, for protocol code that checks a viewport source."
+  (values (dmabuf-buffer-width buffer) (dmabuf-buffer-height buffer)))
+
 (defmethod buffer-opaque-p ((buffer dmabuf-buffer))
   (dmabuf-buffer-opaque-p buffer))
 

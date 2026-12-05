@@ -808,6 +808,20 @@ target has no vertical retrace to report; a DRM backend can answer `presentation
 and later claim hardware timing.  Occlusion is not modelled, so a mapped surface that is
 drawn is answered even if another window covers it.
 
+**xdg-output, fractional-scale and viewporter**: one geometry slice.  `xdg-output`
+describes an output's logical rectangle and name; the state is kept on the `wl_output`
+resource and a resize updates it, with v3 ending in `wl_output.done` and v1/v2 in their
+own done.  `fractional-scale` answers each surface's preferred density in 120ths through
+`surface-preferred-scale`, sent once at creation and again on a change.  `viewporter`
+double-buffers a source rectangle and a destination size on the surface; a fractional
+source without a destination is `bad_size`, a source outside the buffer is
+`out_of_buffer`, and the scene applies the result as a destination size.  A cropped item
+is drawn by stretching the whole buffer into an expanded rectangle and clipping it to the
+destination, so the existing renderer scale path does the work.  The compositor can
+announce and withdraw extra `wl_output` globals (`add-output-global`/`remove-output-global`),
+but it still renders one scene: a second output is described, not hosted.  Multi-output
+rendering remains the roadmap item.
+
 **cursor-shape-v1**: a manager hands a client a device for one `wl_pointer`;
 `set_shape` names one of the CSS cursors, and the compositor draws its own picture instead
 of accepting a cursor surface.  The state is on the pointer, beside the surface
@@ -851,6 +865,9 @@ ranges, initial events and the protocol set to compile:
    (idle-inhibit      :version 1)
    (presentation-time :version 3)
    (cursor-shape      :version 2)
+   (xdg-output        :version 3)
+   (fractional-scale  :version 1)
+   (viewporter        :version 1)
    (xdg-decoration    :version 1)
    …))
 ```

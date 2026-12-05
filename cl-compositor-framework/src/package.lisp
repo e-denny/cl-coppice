@@ -1390,6 +1390,9 @@ the INJECT-* calls stand in for an input device.")
    #:frame-pixel-device
    #:frame-octets
    #:resize-compositor
+   #:add-output-global
+   #:remove-output-global
+   #:update-output-events
    #:compositor-surfaces
    #:compositor-shells
    #:compositor-seat
@@ -1716,6 +1719,9 @@ START-SWITCHER; ADVANCE-SWITCHER lets its own policy move the selection.")
                 #:frame-pixel-device
                 #:frame-octets
                 #:resize-compositor
+                #:add-output-global
+                #:remove-output-global
+                #:update-output-events
                 #:compositor-surfaces
                 #:compositor-shells
                 #:compositor-seat
@@ -1892,6 +1898,9 @@ defines it.")
    #:frame-pixel-device
    #:frame-octets
    #:resize-compositor
+   #:add-output-global
+   #:remove-output-global
+   #:update-output-events
    #:compositor-surfaces
    #:compositor-shells
    #:compositor-seat

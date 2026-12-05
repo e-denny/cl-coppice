@@ -24,13 +24,17 @@ system is written by hand."
          (:module "linux-dmabuf"
           :components ((:wayland-protocol "linux-dmabuf-v1")))
          (:module "presentation-time"
-          :components ((:wayland-protocol "presentation-time")))))
+          :components ((:wayland-protocol "presentation-time")))
+         (:module "viewporter"
+          :components ((:wayland-protocol "viewporter")))))
        (:module "staging"
         :components
         ((:module "ext-data-control"
           :components ((:wayland-protocol "ext-data-control-v1")))
          (:module "cursor-shape"
-          :components ((:wayland-protocol "cursor-shape-v1")))))
+          :components ((:wayland-protocol "cursor-shape-v1")))
+         (:module "fractional-scale"
+          :components ((:wayland-protocol "fractional-scale-v1")))))
        (:module "unstable"
         :components
         ((:module "xdg-decoration"
@@ -38,7 +42,9 @@ system is written by hand."
          (:module "primary-selection"
           :components ((:wayland-protocol "primary-selection-unstable-v1")))
          (:module "idle-inhibit"
-          :components ((:wayland-protocol "idle-inhibit-unstable-v1")))))))
+          :components ((:wayland-protocol "idle-inhibit-unstable-v1")))
+         (:module "xdg-output"
+          :components ((:wayland-protocol "xdg-output-unstable-v1")))))))
      (:module "wlr-protocols"
       :components
       ((:module "unstable"

@@ -25,4 +25,6 @@ presentation feedback is answered discarded, because the commit it named can nev
 be presented.  Returns NIL."
   (forget-surface-idle-inhibitors surface)
   (forget-surface-presentation-feedbacks surface)
+  (forget-surface-fractional-scale surface)
+  (forget-surface-viewport surface)
   nil)

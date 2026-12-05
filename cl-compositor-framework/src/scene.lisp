@@ -320,16 +320,20 @@ axes swapped for the quarter-turn transforms, and are both zero when SURFACE is
 NIL or has no current buffer.  Sizes are rounded up: a client whose buffer is
 not a whole multiple of its scale is malformed, and covering one pixel too many
 is the failure a person does not see."
-  (let ((buffer (and surface (surface-current-buffer surface))))
-    (if buffer
-        (let ((scale (max 1 (or (and surface (surface-buffer-scale surface)) 1))))
-          (multiple-value-bind (width height)
-              (render:buffer-display-size (render:buffer-pixel-width buffer)
-                                          (render:buffer-pixel-height buffer)
-                                          (or (surface-buffer-transform surface) 0))
-            (values (max 1 (ceiling width scale))
-                    (max 1 (ceiling height scale)))))
-        (values 0 0))))
+  (multiple-value-bind (viewport-width viewport-height)
+      (and surface (srv:surface-viewport-size surface))
+    (if viewport-width
+        (values (max 1 viewport-width) (max 1 viewport-height))
+        (let ((buffer (and surface (surface-current-buffer surface))))
+          (if buffer
+              (let ((scale (max 1 (or (and surface (surface-buffer-scale surface)) 1))))
+                (multiple-value-bind (width height)
+                    (render:buffer-display-size (render:buffer-pixel-width buffer)
+                                                (render:buffer-pixel-height buffer)
+                                                (or (surface-buffer-transform surface) 0))
+                  (values (max 1 (ceiling width scale))
+                          (max 1 (ceiling height scale)))))
+              (values 0 0))))))
 
 (defmethod node-width ((node buffer-node))
   (let ((surface (buffer-node-surface node)))
@@ -764,7 +768,11 @@ treats it as \"no surface takes this input\" rather than as a window."
   damage
   (cursor-p nil)
   ;; The region this item is drawn through; NIL means unclipped.
-  clip)
+  clip
+  ;; A viewport-cropped item draws its whole buffer into an expanded rectangle
+  ;; and is clipped to its destination; this is that destination in device
+  ;; pixels, or NIL when no crop is in force.
+  viewport-clip)
 
 (defun draw-item-signature (item)
   "What has to stay equal for two frames to draw the same pixels for ITEM.
@@ -780,6 +788,7 @@ bitmap, which colour."
         (draw-item-octets item)
         (draw-item-width item)
         (draw-item-height item)
+        (draw-item-viewport-clip item)
         (draw-item-radius item)
         (draw-item-thickness item)))
 
@@ -905,43 +914,67 @@ does."
 (defun make-buffer-item (node surface scale)
   "Return a draw item for SURFACE drawn at NODE's position, in device pixels.
 
-The item's size is what the client's pixels occupy now: its own buffer scale
-divided out and the output's scale, SCALE, multiplied in.  Damage and opaque
-rectangles are carried in device pixels too."
+The item's destination is the surface's layout size, which a viewport may have
+changed, and its source is the whole buffer unless the client set a viewport source
+rectangle.  A source rectangle is drawn without asking the renderer to crop: the
+whole buffer is stretched into an expanded rectangle and the item is clipped to its
+destination, which is the same linear map seen from the other end.  Damage and
+opaque rectangles stay in the destination's coordinates."
   (let* ((buffer (surface-current-buffer surface))
          (buffer-scale (max 1 (or (surface-buffer-scale surface) 1)))
-         (node-x (scale-coordinate (node-x node) scale))
-         (node-y (scale-coordinate (node-y node) scale))
-         (x (scale-coordinate (+ (node-x node) (surface-current-x surface)) scale))
-         (y (scale-coordinate (+ (node-y node) (surface-current-y surface)) scale))
+         (node-x (node-x node))
+         (node-y (node-y node))
+         (origin-x (scale-coordinate (+ node-x (surface-current-x surface)) scale))
+         (origin-y (scale-coordinate (+ node-y (surface-current-y surface)) scale))
          (transform (or (surface-buffer-transform surface) 0)))
-    ;; A rotated buffer occupies the swapped rectangle: the client's bytes are
-    ;; width x height, the space they fill is the other way round.
     (multiple-value-bind (display-width display-height)
         (render:buffer-display-size (render:buffer-pixel-width buffer)
                                     (render:buffer-pixel-height buffer)
                                     transform)
-      (%make-draw-item
-       :node node
-       :kind :buffer
-       :surface surface
-       :buffer buffer
-       :transform transform
-       ;; The destination size is what the client's pixels occupy *now*: its own
-       ;; buffer scale divided out, the output's scale multiplied in.
-       :x x :y y
-       :width (max 1 (round (/ (* display-width scale) buffer-scale)))
-       :height (max 1 (round (/ (* display-height scale) buffer-scale)))
-       :surface-x node-x
-       :surface-y node-y
-       :opaque (opaque-rects-from-surface surface node-x node-y scale)
-       :damage (multiple-value-bind (layout-width layout-height)
-                   (surface-layout-size surface)
-                 (loop for rect in (surface-damage-since-frame surface)
-                       collect (surface-local-rect-to-device
-                                rect node-x node-y scale
-                                layout-width layout-height)))
-       :cursor-p nil))))
+      (multiple-value-bind (layout-width layout-height) (surface-layout-size surface)
+        (let* ((full-width (/ display-width buffer-scale))
+               (full-height (/ display-height buffer-scale))
+               (source (srv:surface-viewport-source surface))
+               (draw-x origin-x)
+               (draw-y origin-y)
+               (draw-width (scale-length layout-width scale))
+               (draw-height (scale-length layout-height scale))
+               (viewport-clip nil))
+          (when source
+            (destructuring-bind (source-x source-y source-width source-height) source
+              (let ((x-scale (/ layout-width source-width))
+                    (y-scale (/ layout-height source-height)))
+                (setf draw-x (scale-coordinate
+                              (- (+ node-x (surface-current-x surface))
+                                 (* source-x x-scale))
+                              scale)
+                      draw-y (scale-coordinate
+                              (- (+ node-y (surface-current-y surface))
+                                 (* source-y y-scale))
+                              scale)
+                      draw-width (max 1 (round (* full-width x-scale scale)))
+                      draw-height (max 1 (round (* full-height y-scale scale)))
+                      viewport-clip (list origin-x origin-y
+                                          (scale-length layout-width scale)
+                                          (scale-length layout-height scale))))))
+          (%make-draw-item
+           :node node
+           :kind :buffer
+           :surface surface
+           :buffer buffer
+           :transform transform
+           :x draw-x :y draw-y
+           :width draw-width
+           :height draw-height
+           :surface-x origin-x
+           :surface-y origin-y
+           :viewport-clip viewport-clip
+           :opaque (opaque-rects-from-surface surface origin-x origin-y scale)
+           :damage (loop for rect in (surface-damage-since-frame surface)
+                         collect (surface-local-rect-to-device
+                                  rect origin-x origin-y scale
+                                  layout-width layout-height))
+           :cursor-p nil))))))
 
 (defun client-cursor-usable-p (surface)
   "Return true when SURFACE is a pointer image that can be drawn right now.
@@ -1377,11 +1410,18 @@ output is being repainted; :EMPTY means the item is not drawn at all."
                   (draw-item-x item) (draw-item-y item)
                   (draw-item-width item) (draw-item-height item)))
              (render:region-subtract visible visible covered)
+             (when (draw-item-viewport-clip item)
+               (destructuring-bind (x y width height)
+                   (draw-item-viewport-clip item)
+                 (render:region-intersect-rect visible visible x y width height)))
              (setf (nth index clips)
                    (cond
                      ;; :empty is "not drawn at all"; NIL is "drawn unclipped".
                      ((render:region-empty-p visible) :empty)
-                     ((and (null damage) (render:region-empty-p covered)) nil)
+                     ((and (null damage)
+                           (null (draw-item-viewport-clip item))
+                           (render:region-empty-p covered))
+                      nil)
                      (t (let ((clip (scene-region scene pool-index)))
                           (incf pool-index)
                           (render:region-copy clip visible)))))

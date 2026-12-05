@@ -230,20 +230,93 @@ ON-POINTER-BUTTON for what a press means, and the keybinding table for what a ke
 does.  The frame loop, the scene wiring, the focus stack and the grab belong to the
 framework."))
 
-(defun send-output-events (output width height &key (scale 1))
-  "Send the initial events of the headless output, ending with wl_output.done.
+(defun send-output-events (output width height &key (scale 1) (x 0) (y 0)
+                                                (name "HEADLESS-1")
+                                                (description
+                                                 "cl-compositor-framework headless output"))
+  "Send the output events for a WIDTH x HEIGHT output, ending with wl_output.done.
 
 WIDTH and HEIGHT are layout coordinates and SCALE is device pixels per layout
 coordinate, so the advertised mode is the hardware size, WIDTH x SCALE by HEIGHT x
-SCALE.  A client uses wl_output.scale to choose its buffer scale, which is what makes
-a scale-2 output crisp instead of upscaled.  The order is the protocol's: a client
-applies nothing about the output until wl_output.done."
+SCALE.  X and Y are the output's logical position and NAME and DESCRIPTION are what
+xdg-output sends.  A client uses wl_output.scale to choose its buffer scale, which is
+what makes a scale-2 output crisp instead of upscaled.  The order is the protocol's:
+a client applies nothing about the output until wl_output.done.
+
+The same state is recorded on the resource, because xdg-output reads it and an output
+can change while a client is bound."
+  (setf (srv:output-name output) name
+        (srv:output-description output) description
+        (srv:output-logical-x output) x
+        (srv:output-logical-y output) y
+        (srv:output-logical-width output) width
+        (srv:output-logical-height output) height)
   (wl-output.geometry output 0 0 0 0 0 "coppice" "headless" 0)
   (wl-output.mode output 1 (* width scale) (* height scale) 60000)
   (wl-output.scale output scale)
-  (wl-output.name output "HEADLESS-1")
-  (wl-output.description output "cl-compositor-framework headless output")
+  (wl-output.name output name)
+  (wl-output.description output description)
   (wl-output.done output))
+
+(defun add-output-global (compositor &key (name "HEADLESS-2")
+                                          (description "cl-compositor-framework headless output")
+                                          (x 0) (y 0) width height (scale 1))
+  "Advertise an extra wl_output on COMPOSITOR and return its GLOBAL.
+
+WIDTH and HEIGHT default to the compositor's layout size and SCALE to its scale.
+The output is a protocol object with its own logical rectangle; this compositor
+still renders into one scene, so it is an output clients can describe rather than
+one windows are placed on.  Removing it with REMOVE-OUTPUT-GLOBAL is the other half
+of a hotplug announcement.  Returns the GLOBAL."
+  (let ((width (or width (compositor-width compositor)))
+        (height (or height (compositor-height compositor))))
+    (srv:add-global (compositor-display compositor)
+                    :interface "wl_output"
+                    :version 4
+                    :resource-class 'srv:output
+                    :bind (lambda (resource)
+                            (send-output-events resource width height
+                                                :scale scale :x x :y y
+                                                :name name
+                                                :description description)))))
+
+(defun remove-output-global (compositor global)
+  "Withdraw a wl_output GLOBAL from COMPOSITOR's display.
+
+Clients receive wl_registry.global_remove, as a hotplug removal does; clients that
+already bound it keep their resource until they release it.  This compositor does not
+move windows off a withdrawn output, because it renders one scene.  Returns GLOBAL."
+  (srv:remove-global (compositor-display compositor) global))
+
+(defun update-output-events (compositor)
+  "Tell every bound primary output, and every fractional-scale surface, what changed.
+
+Called after a resize: the wl_output events go out with a new mode and done, the
+xdg-output handles follow with their logical size, and each fractional-scale object
+is told the preferred scale again (the scale itself may not have changed, but the
+message is idempotent and the size has).  Returns COMPOSITOR."
+  (let ((width (compositor-width compositor))
+        (height (compositor-height compositor))
+        (scale (compositor-scale compositor)))
+    (loop for output being the hash-values of (compositor-outputs compositor)
+          do (unless (srv:resource-destroyed-p output)
+               (send-output-events output width height :scale scale)
+               (srv:notify-xdg-output-changed output)))
+    (dolist (surface (compositor-surfaces compositor))
+      (srv:notify-fractional-scale-changed surface)))
+  compositor)
+
+(defmethod srv:surface-preferred-scale ((surface cf-surface))
+  "The output's scale in 120ths, because this framework has one output.
+
+A surface whose owner is not a framework compositor, or one that has not been
+committed yet, answers the identity scale so a client is never told zero."
+  (let* ((owner (srv:surface-owner surface))
+         (compositor (and (typep owner 'cf-compositor)
+                          (cf-compositor-headless owner))))
+    (if compositor
+        (round (* 120 (compositor-scale compositor)))
+        120)))
 
 (defun make-headless-compositor (&key (width 256) (height 256) (scale 1)
                                       (display-name (uiop:getenv "WAYLAND_DISPLAY"))
@@ -386,6 +459,12 @@ global stays at version 3 rather than naming a device that does not exist."
     ;; own picture for it.  The state machine is the server's; the art is
     ;; CURSOR-SHAPE.LISP.
     (srv:add-cursor-shape-manager-global display)
+    ;; Logical output geometry, fractional scale and crop-and-scale viewports.
+    ;; All three describe the same surface/output geometry the renderer already
+    ;; knows; their state machines are the server's.
+    (srv:add-xdg-output-manager-global display)
+    (srv:add-fractional-scale-manager-global display)
+    (srv:add-viewporter-global display)
     ;; The seat is advertised at version 4: capabilities and name, keymap and
     ;; repeat_info, pointer and keyboard events.  The keymap is generated from the
     ;; framework's own table, so nothing here links libxkbcommon.
@@ -1955,7 +2034,8 @@ repaint, because the new target holds nothing that can be trusted."
     ;; holds can be trusted: this is a full repaint.
     (setf (compositor-last-items compositor) nil
           (compositor-frame-history-p compositor) nil)
-    (setf (compositor-dirty-p compositor) t))
+    (setf (compositor-dirty-p compositor) t)
+    (update-output-events compositor))
   compositor)
 
 (defun write-frame-png (compositor path)

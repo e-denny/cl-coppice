@@ -43,6 +43,18 @@ presentation feedback -- is bound to this one.  The default returns NIL.")
     (declare (ignore surface))
     nil))
 
+(defgeneric surface-viewport-commit (surface)
+  (:documentation
+   "Apply SURFACE's pending wp_viewport crop-and-scale state, if any.
+
+Called from wl_surface.commit after the new buffer is current and before
+SURFACE-COMMITTED, because the validation needs the buffer the commit just
+installed and the compositor needs the geometry the commit just changed.  It may
+signal a protocol error on the viewport.  The default returns NIL.")
+  (:method (surface)
+    (declare (ignore surface))
+    nil))
+
 (defgeneric surface-committed (surface damage)
   (:documentation
    "Called when SURFACE's pending state has become current.
@@ -483,6 +495,7 @@ surface-local coordinates.  Returns SURFACE."
     ;; before the render that might satisfy it.
     (when shell
       (surface-shell-committed shell surface damage))
+    (surface-viewport-commit surface)
     (surface-commit-noted surface)
     (surface-committed surface damage)
     surface))

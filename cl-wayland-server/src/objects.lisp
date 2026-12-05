@@ -203,11 +203,24 @@ its own class.  Nothing global is redefined to do that: the choice travels with
 the bound resource."))
 
 (defclass output (resource)
-  ()
+  ((name :initform "" :accessor output-name)
+   (description :initform "" :accessor output-description)
+   ;; The logical rectangle: where this output sits in the compositor's space and
+   ;; how large it is in layout coordinates.  wl_output has no such events until
+   ;; xdg-output, so these are what xdg-output sends and what a hotplug or a
+   ;; resize updates.
+   (logical-x :initform 0 :accessor output-logical-x)
+   (logical-y :initform 0 :accessor output-logical-y)
+   (logical-width :initform 0 :accessor output-logical-width)
+   (logical-height :initform 0 :accessor output-logical-height)
+   ;; The zxdg_output_v1 objects made for this wl_output, so a change can be told
+   ;; to every one of them.
+   (xdg-outputs :initform nil :accessor output-xdg-outputs))
   (:documentation "wl_output: a global whose content is its events.
 
-The demo sends geometry and mode on bind, so wayland-info has something true to
-print."))
+The compositor sends geometry and mode on bind.  NAME, DESCRIPTION and the logical
+rectangle are kept on the resource because xdg-output sends them and because an
+output can change while a client is bound to it."))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Surfaces
@@ -266,7 +279,23 @@ print."))
    (pending-presentation-feedbacks
     :initform nil :accessor surface-pending-presentation-feedbacks)
    (submitted-presentation-feedbacks
-    :initform nil :accessor surface-submitted-presentation-feedbacks))
+    :initform nil :accessor surface-submitted-presentation-feedbacks)
+   ;; The wp_viewport associated with this surface, or NIL.  One surface has at
+   ;; most one, and the object is the client's handle; the crop and scale state
+   ;; is double-buffered here and applied by SURFACE-VIEWPORT-COMMIT.
+   (viewport :initform nil :accessor surface-viewport)
+   (viewport-source :initform nil :accessor surface-viewport-source)
+   (viewport-destination :initform nil :accessor surface-viewport-destination)
+   (viewport-pending-source :initform nil :accessor surface-viewport-pending-source)
+   (viewport-pending-destination :initform nil
+                                 :accessor surface-viewport-pending-destination)
+   ;; PENDING-P says a request wrote pending state; CLEAR-P says the viewport was
+   ;; destroyed and the committed state must go away at the next commit.
+   (viewport-pending-p :initform nil :accessor surface-viewport-pending-p)
+   (viewport-pending-clear-p :initform nil
+                             :accessor surface-viewport-pending-clear-p)
+   ;; The wp_fractional_scale_v1 associated with this surface, or NIL.
+   (fractional-scale :initform nil :accessor surface-fractional-scale))
   (:documentation
    "wl_surface: the pending/current double buffer of everything a client draws.
 
@@ -1069,6 +1098,71 @@ do."))
 The device becomes inert when its wl_pointer is destroyed; set_shape on an inert
 device is ignored rather than refused.  Destroying the device leaves the cursor
 shape in force, as the protocol says."))
+
+;;; ---------------------------------------------------------------------------
+;;; Logical outputs, fractional scale, and crop-and-scale viewports
+;;;
+;;; Three protocol objects that describe or change a surface's geometry.  The
+;;; output manager objects live on a wl_output so a change can be sent to every
+;;; client that asked; the fractional-scale and viewport objects live on a
+;;; surface because that is the object whose geometry they change.
+;;; ---------------------------------------------------------------------------
+
+(defclass zxdg-output-manager-v1 (resource)
+  ((outputs :initform nil :accessor zxdg-output-manager-v1-outputs))
+  (:documentation
+   "zxdg_output_manager_v1: the global that turns a wl_output into logical geometry.
+
+The manager remembers the objects it made so destroying it can unlink them, as
+every manager here does; the objects survive."))
+
+(defclass zxdg-output-v1 (resource)
+  ((manager :initarg :manager :initform nil
+            :accessor zxdg-output-v1-manager)
+   (output :initarg :output :initform nil
+           :accessor zxdg-output-v1-output))
+  (:documentation
+   "zxdg_output_v1: one client's view of a wl_output's logical rectangle.
+
+The state lives on the wl_output; this object is the handle that receives the
+logical_position, logical_size, name and description events."))
+
+(defclass wp-fractional-scale-manager-v1 (resource)
+  ((objects :initform nil :accessor wp-fractional-scale-manager-v1-objects))
+  (:documentation
+   "wp_fractional_scale_manager_v1: the global that offers fractional scales."))
+
+(defclass wp-fractional-scale-v1 (resource)
+  ((manager :initarg :manager :initform nil
+            :accessor wp-fractional-scale-v1-manager)
+   (surface :initarg :surface :initform nil
+            :accessor wp-fractional-scale-v1-surface))
+  (:documentation
+   "wp_fractional_scale_v1: one surface's preferred scale, in 120ths.
+
+The object has no state of its own beyond its surface: the value is the
+compositor's answer, read from SURFACE-PREFERRED-SCALE when the object is made
+and whenever the compositor says it changed."))
+
+(defclass wp-viewporter (resource)
+  ((viewports :initform nil :accessor wp-viewporter-viewports))
+  (:documentation
+   "wp_viewporter: the global that lets a surface crop and scale its buffer.
+
+The manager remembers its viewports for unlinking only; the state lives on the
+surface and is applied at commit."))
+
+(defclass wp-viewport (resource)
+  ((manager :initarg :manager :initform nil
+            :accessor wp-viewport-manager)
+   (surface :initarg :surface :initform nil
+            :accessor wp-viewport-surface))
+  (:documentation
+   "wp_viewport: one surface's source rectangle and destination size.
+
+Both are double-buffered by the protocol: SET-SOURCE and SET-DESTINATION write
+pending state, and the next wl_surface.commit validates and applies it.  The
+object becomes inert, not destroyed, when its surface dies."))
 
 ;;; A role object that is not an xdg_surface has no xdg role.  The framework asks
 ;;; every surface's role object whether it is a window, and a layer surface is a

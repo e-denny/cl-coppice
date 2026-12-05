@@ -590,7 +590,9 @@ Layouts
       named after the connector a VT session programmed; an output the file does not name
       keeps a one-region screen, and a rule may name an output (D162)
 - [ ] an output name a binding can use, and hotplug: a second output added to a running
-      session gets a tree when the configuration is applied again, not when it appears
+      session gets a tree when the configuration is applied again, not when it appears.
+      The protocol announcement/withdrawal is done (D170); the second output is not yet a
+      place windows are rendered, so this remains open
 - [ ] hotplug restore of group→output mapping, and a region tree in the state file
 - [x] config sections for a split screen and for a tag set: `(region ...)`, `(split ...)` and
       `(group ...)`, checked together as one tree (D149)
@@ -641,7 +643,10 @@ Protocols (PLAN §6 "phase 6" rows)
       margins, exclusive zones, the four layers and keyboard interactivity
 - [ ] `wl_compositor` v4 (`damage_buffer`): waybar and swaybg bind version 4 and refuse
       version 3, so a real bar needs this before layer rules can be exercised with one
-- [ ] `xdg-output`, `fractional-scale`, `viewporter`
+- [x] `xdg-output` v3, `fractional-scale` v1 and `viewporter` v1 (D170): logical output
+      rectangles and their resize updates, preferred scale in 120ths, and double-buffered
+      crop/scale with the commit-time errors; the framework also announces and withdraws
+      an extra output, though it still renders one scene
 - [x] `cursor-shape-v1` (D169): the manager and per-pointer device, the enter-serial
       and focus gates, version-gated shapes, and a table of framework-drawn pictures
       with the scene's gesture override still winning; the tablet half is refused

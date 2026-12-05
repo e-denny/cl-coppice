@@ -398,3 +398,31 @@ reaching the wire."
 
 (defmethod wp-presentation-feedback.discarded ((feedback wp-presentation-feedback))
   (send-event feedback +wp-presentation-feedback-discarded+))
+
+
+;;; ---------------------------------------------------------------------------
+;;; xdg-output and fractional-scale
+;;;
+;;; xdg-output's logical properties and the one event a fractional-scale object
+;;; ever sends.  Both are sent at creation, and again when the compositor says
+;;; the output or its scale changed.
+;;; ---------------------------------------------------------------------------
+
+(defmethod zxdg-output-v1.logical-position ((xdg-output zxdg-output-v1) x y)
+  (send-event xdg-output +zxdg-output-v1-logical-position+ x y))
+
+(defmethod zxdg-output-v1.logical-size ((xdg-output zxdg-output-v1) width height)
+  (send-event xdg-output +zxdg-output-v1-logical-size+ width height))
+
+(defmethod zxdg-output-v1.done ((xdg-output zxdg-output-v1))
+  (send-event xdg-output +zxdg-output-v1-done+))
+
+(defmethod zxdg-output-v1.name ((xdg-output zxdg-output-v1) name)
+  (send-event xdg-output +zxdg-output-v1-name+ name))
+
+(defmethod zxdg-output-v1.description ((xdg-output zxdg-output-v1) description)
+  (send-event xdg-output +zxdg-output-v1-description+ description))
+
+(defmethod wp-fractional-scale-v1.preferred-scale ((object wp-fractional-scale-v1)
+                                                   scale)
+  (send-event object +wp-fractional-scale-v1-preferred-scale+ scale))
