@@ -541,13 +541,14 @@ The renderer and the input path are the two places where a GC pause is visible. 
   until there is a frame-budget test to hold it to (§10's first rung).
 - **A text node's raster is cached, not rebuilt.** The one thing that would allocate a bitmap per
   frame is text: `text-node-raster` keeps the octets and regenerates them only when the text, the
-  colour or the scale changes, so a switcher redrawing its titles every frame allocates nothing
-  for them (D51). Rasterising is at the *output's* scale, one font cell per scale-by-scale block,
-  so the picture is never resampled either — the difference between 10x14 device pixels per glyph
-  and a 5x7 glyph stretched. `cf.text` follows the same rule for shaped text (D164): a Pango
-  layout rendered through cairo into an ARGB image, cached on (text, font, colour, scale,
-  maximum width), freed with the compositor and invalidated when the font changes. Titles change
-  when a title changes, not when a frame is drawn.
+  colour, the font, the maximum width or the scale changes, so a switcher redrawing its titles
+  every frame allocates nothing for them (D51). Rasterising is at the *output's* scale, one font
+  cell per scale-by-scale block, so the picture is never resampled either — the difference
+  between 10x14 device pixels per glyph and a 5x7 glyph stretched. `cf.text` does the same for
+  shaped text (D164): a Pango layout rendered through cairo into an ARGB image, cached on (text,
+  font, colour, scale, maximum width), with a bounded memo per process that `clear-cache` empties
+  when the configuration's font may have changed and when the session stops. Titles change when a
+  title changes, not when a frame is drawn.
 - **A row's picture is a snapshot, and the snapshot is the cheap option.** A live thumbnail would
   mean resampling a client's buffer into a small rectangle every frame it draws, plus a draw item
   whose signature changes whenever the client does — the panel repainting with the window. A

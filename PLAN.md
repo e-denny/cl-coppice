@@ -936,10 +936,13 @@ gone; the control surface is exported functions plus a small eval channel.
   5x7 bitmap as the fallback (D163, D164).  *Landed (D163):* the `(decoration ...)`
   section and per-rule overrides, the content inset, and the border, background and
   title bar drawn by the compositor in the active or inactive colours, with the background
-  and border rounded by a cached pixman mask or the GPU renderer's own shader; the bitmap
-  font draws the title; a frame with several clients draws those clients' tabs, a press
-  selects one, and `zxdg_decoration_manager_v1` lets a client ask for the compositor's
-  frames or draw its own, which `:bar :auto` obeys.  Pango text is still to come.
+  and border rounded by a cached pixman mask or the GPU renderer's own shader; a frame
+  with several clients draws those clients' tabs, a press selects one, and
+  `zxdg_decoration_manager_v1` lets a client ask for the compositor's frames or draw its
+  own, which `:bar :auto` obeys; title and tab text is shaped by Pango into a cached
+  image and drawn at the output's scale, with an ellipsis at the space a tab or title has,
+  and the 5x7 bitmap font is the fallback when Pango is absent.  `cf.text` completes
+  that design.
 - **Rules:** app-id/title matching → workspace, layout, floating, size, output; layer-shell
   rules for bars/notifications.  *Landed (D157):* app-id and title matching → region, group,
   layout and a floating window, first match wins; size, output and `:reapply` are not in the

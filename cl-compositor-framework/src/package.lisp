@@ -503,11 +503,12 @@ updates per key.  XKB keycodes are evdev plus 8 and are computed, never stored."
   (:documentation
    "A 5x7 bitmap font and its rasteriser (docs/framework.md §4).
 
-The only text the framework draws, and the smallest thing that can draw it: 95
-glyphs, one size, printable ASCII, no library.  One font cell is one layout pixel and
-a raster is made at the output's scale in premultiplied ARGB8888, so a glyph is
-SCALE x SCALE device pixels per cell and text is crisp at scale 2 by being drawn
-bigger rather than by upscaling a small picture.")
+The smallest thing that can draw text: 95 glyphs, one size, printable ASCII, no
+library.  One font cell is one layout pixel and a raster is made at the output's
+scale in premultiplied ARGB8888, so a glyph is SCALE x SCALE device pixels per cell
+and text is crisp at scale 2 by being drawn bigger rather than by upscaling a small
+picture.  CF.TEXT shapes window titles when Pango is present; this font is the
+fallback when it is not, and the reference the headless tests compare against.")
   (:export
    #:+glyph-width+
    #:+glyph-height+
@@ -523,10 +524,39 @@ bigger rather than by upscaling a small picture.")
    #:truncate-text
    #:rasterize-text))
 
+(defpackage #:cf.text
+  (:use #:cl)
+  (:local-nicknames (#:srv #:wayland.server))
+  (:documentation
+   "Shaped single-line text behind a cached image (docs/framework.md §4).
+
+Pango lays out and shapes the string and PangoCairo rasterises it into an ARGB32
+cairo image surface, which is copied out as premultiplied ARGB8888 -- the same
+byte layout the renderer's images use -- and cached on (text, font, colour, scale,
+maximum width) per process.  Fontconfig chooses the font, HarfBuzz shapes it and
+FreeType rasterises the glyphs underneath; none of that is this module's code and
+none of it needs to be.
+
+Plain text only: a window title is a client's string, so it is laid out as text
+and never as Pango markup.  A maximum width is an ellipsis at the end, not a
+wrap, because a bar line is one line.  The 5x7 bitmap font in CF.FONT remains the
+fallback: AVAILABLE-P is false when Pango cannot be loaded, and every function
+here answers NIL so its caller can draw the bitmap instead.  Headless tests bind
+*PANGO-ENABLED* to NIL for the same reason -- their pixels must not depend on
+the host's fonts.")
+  (:export
+   #:*pango-enabled*
+   #:available-p
+   #:measure-text
+   #:render-text
+   #:clear-cache
+   #:cache-size))
+
 (defpackage #:cf.scene
   (:use #:cl)
   (:local-nicknames (#:render #:cf.render)
                     (#:font #:cf.font)
+                    (#:text #:cf.text)
                     ;; SRV names the server's buffer objects: the scene keeps a copy of
                     ;; the damage a renderer reports, on the shm buffer itself
                     ;; (NOTE-BUFFER-DAMAGE), which the imported accessors do not reach.
@@ -643,6 +673,8 @@ Policy stays outside: this package knows nothing about seats, toplevels or focus
    #:make-text-node
    #:text-node-text
    #:text-node-colour
+   #:text-node-font
+   #:text-node-max-width
    #:text-node-raster
    ;; The built-in cursor
    #:+cursor-width+

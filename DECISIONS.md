@@ -10166,7 +10166,7 @@ the model above, not a redesign.
 ## D164 -- Text is shaped by Pango and cached as an image; the bitmap font stays as the fallback
 
 **Date:** 2026-12-04
-**Status:** accepted (design); implementation is the phase 6 text item.
+**Status:** implemented (phase 6).
 **Slice:** the font stack behind title bars, tab strips and any later drawn text
 
 The user asked whether FreeType, HarfBuzz and Pango are the right choice.  They are the
@@ -10228,3 +10228,19 @@ draws them anyway, which is better than a compositor that will not start over a 
 **Not in this slice.**  Rich text or markup, multi-line layout, text input, colour emoji
 beyond what Pango and the font provide, and a font chooser UI.  The first three are phase 7
 or later; the last is a configuration file.
+
+**Landed.**  `cl-compositor-framework/src/text.lisp` is `CF.TEXT`: CFFI bindings for Pango,
+PangoCairo, cairo and GObject, loaded on first use so a machine without them simply answers
+`NIL`; the layout is shaped at `96 * scale` dpi, measured from its logical pixel extents,
+and drawn into an ARGB32 image whose rows are copied out tightly packed.  A maximum width
+is `PANGO_ELLIPSIZE_END` in single-paragraph mode, so a title is one line cut with an
+ellipsis rather than wrapped.  Two bounded caches memoise measurements and images, keyed
+by text, font, colour, scale and maximum width; `CLEAR-CACHE` is called when a
+configuration is applied and when a session stops.  The scene's `text-node` gained `font`
+and `max-width` slots: a node with a font is shaped when `CF.TEXT` is available and falls
+back to the bitmap font (truncated with `CF.FONT`'s own ellipsis) when it is not, and
+`node-width`/`node-height` follow the path actually taken.  The frame bar's title and tabs
+pass their font and the room inside the tab, which is what makes a narrow tab ellipsise.
+`CF.TEXT:*PANGO-ENABLED*` is the switch the headless tests bind to `NIL`; the shaped path
+has its own tests, guarded by `AVAILABLE-P`, and the bitmap path is still the pixel
+reference.

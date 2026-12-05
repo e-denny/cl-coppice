@@ -145,20 +145,32 @@ a single answer -- it shows the window as it looked when the picture was taken
 (defclass text-node (scene-node)
   ((text :initarg :text :initform "" :accessor text-node-text)
    (colour :initarg :colour :initform #xFFFFFFFF :accessor text-node-colour)
-   ;; One raster, kept until the text, the colour or the scale changes.  A
-   ;; switcher draws the same titles for as long as it is open, and a raster per
-   ;; frame per row would be a bitmap allocation per frame per row
+   ;; A Pango font description such as "Inter 10", or NIL for the built-in 5x7
+   ;; font.  A font is a value, not a switch: the same node draws either way,
+   ;; and a session whose Pango is missing still has a node, drawn from the
+   ;; bitmap font.
+   (font :initarg :font :initform nil :accessor text-node-font)
+   ;; The widest the text may be, in layout pixels, or NIL for no limit.  The
+   ;; shaped path ellipsises at this width; the bitmap path truncates at it.
+   (max-width :initarg :max-width :initform nil :accessor text-node-max-width)
+   ;; One raster, kept until the text, the colour, the font, the maximum width,
+   ;; the scale or the shaping path changes.  A switcher or a tab strip draws
+   ;; the same titles for as long as it is up, and a raster per frame per row
+   ;; would be a bitmap allocation per frame per row
    ;; (docs/memory-and-rendering.md §11).
    (cache-key :initform nil :accessor text-node-cache-key)
    (cache :initform nil :accessor text-node-cache))
   (:documentation
-   "A string in the built-in 5x7 font, measured in layout pixels and drawn at
-the output's scale.
+   "A string, measured in layout pixels and drawn at the output's scale.
 
-Measured, not sized by the caller: NODE-WIDTH is the font's own answer, so a
-layout that places a title places it where its pixels end.  The colour is
-premultiplied 0xAARRGGBB like a rectangle's.  An empty string has no size and
-draws no item, which is what lets a row with no title still have a row."))
+Measured, not sized by the caller: NODE-WIDTH is the text's own answer, so a
+layout that places a title places it where its pixels end.  TEXT-NODE-FONT names
+a Pango font description; when it is present and CF.TEXT says Pango is available
+the string is shaped and drawn from a cached image, and otherwise the built-in
+5x7 font draws it.  TEXT-NODE-MAX-WIDTH bounds the line in layout pixels, with
+an ellipsis when the text does not fit.  The colour is premultiplied 0xAARRGGBB
+like a rectangle's.  An empty string has no size and draws no item, which is what
+lets a row with no title still have a row."))
 
 ;;; ---------------------------------------------------------------------------
 ;;; DEFCLASS defines no type predicates (DEFSTRUCT does), and the tree walk
@@ -222,28 +234,68 @@ rather than a resample.  Returns the node."
                                 :source-width pixel-width :source-height pixel-height
                                 :width width :height height))
 
-(defun make-text-node (text &key (colour #xFFFFFFFF))
-  "Return a TEXT-NODE drawing TEXT in the built-in 5x7 font.
+(defun make-text-node (text &key (colour #xFFFFFFFF) font max-width)
+  "Return a TEXT-NODE drawing TEXT, in the built-in 5x7 font or in FONT.
 
 TEXT is the string and COLOUR its premultiplied 0xAARRGGBB colour, defaulting
-to opaque white.  The node is measured in layout pixels by the font itself.
-Returns the node."
-  (make-instance 'text-node :text text :colour colour))
+to opaque white.  FONT, when given, is a Pango font description such as
+\"Inter 10\"; the node is shaped by CF.TEXT when Pango is available and falls back
+to the bitmap font when it is not.  MAX-WIDTH bounds the line in layout pixels
+and ellipsises it; NIL means no bound.  Returns the node."
+  (make-instance 'text-node :text text :colour colour
+                            :font font :max-width max-width))
+
+(defun text-node-fitted-text (node)
+  "The string the bitmap font draws for NODE.
+
+The shaped path ellipsises inside Pango, so it is given the full title.  The
+bitmap font has no shaping and no ellipsis, so the node truncates for it here --
+which is also the reference a headless test compares against, and the fallback
+when a shaped raster cannot be made.  Returns a string."
+  (let ((text (text-node-text node))
+        (max-width (text-node-max-width node)))
+    (if max-width
+        (font:truncate-text text max-width)
+        text)))
+
+(defun text-node-shaped-p (node)
+  "Does NODE ask CF.TEXT to shape its string?
+
+True when it names a font and Pango is loaded.  It says which path is tried, not
+which one produced the last raster: a font Pango cannot shape answers NIL from
+measurement and rendering, and the node then draws the bitmap font instead.
+Returns a boolean."
+  (and (text-node-font node) (text:available-p)))
 
 (defun text-node-raster (node &optional (scale 1))
   "Return NODE's text as premultiplied ARGB8888 at SCALE; three values.
 
 SCALE is the output's scale, defaulting to 1, and is rounded to an integer of at
-least 1.  The raster is cached on the text, the colour and the scale, so a frame
-that draws the same title twice allocates nothing for it.
+least 1.  The raster is cached on the text, the colour, the font, the maximum
+width, the scale and the path taken, so a frame that draws the same title twice
+allocates nothing for it.  A shaped raster that Pango cannot produce falls back
+to the bitmap font rather than leaving the bar empty.
 
 Returns (values OCTETS WIDTH HEIGHT), with WIDTH and HEIGHT in device pixels;
 WIDTH is zero for empty text."
   (let* ((scale (max 1 (round scale)))
-         (key (list (text-node-text node) (text-node-colour node) scale)))
+         (shaped (text-node-shaped-p node))
+         (key (list (text-node-text node) (text-node-colour node)
+                    (text-node-font node) (text-node-max-width node) scale
+                    shaped)))
     (unless (equal key (text-node-cache-key node))
       (multiple-value-bind (octets width height)
-          (font:rasterize-text (text-node-text node) (text-node-colour node) scale)
+          (if shaped
+              (text:render-text (text-node-text node)
+                                :font (text-node-font node)
+                                :colour (text-node-colour node)
+                                :scale scale
+                                :maximum-width (text-node-max-width node))
+              (values nil 0 0))
+        (when (null octets)
+          (multiple-value-setq (octets width height)
+            (font:rasterize-text (text-node-fitted-text node)
+                                 (text-node-colour node) scale)))
         (setf (text-node-cache node) (list octets width height)
               (text-node-cache-key node) key)))
     (values (first (text-node-cache node))
@@ -303,12 +355,34 @@ override this method."
   0)
 
 ;; A text node is laid out in layout pixels whatever scale it is drawn at, so a
-;; switcher's arithmetic is the same at scale 1 and scale 2.
+;; switcher's arithmetic is the same at scale 1 and scale 2.  A shaped node asks
+;; Pango, which is where a proportional font's widths come from; the bitmap node
+;; asks the font table.  Pango answering NIL means the text could not be shaped,
+;; and the bitmap measurement is then the honest one.
 (defmethod node-width ((node text-node))
-  (font:text-width (text-node-text node)))
+  (if (text-node-shaped-p node)
+      (multiple-value-bind (width) (text:measure-text
+                                    (text-node-text node)
+                                    :font (text-node-font node)
+                                    :maximum-width (text-node-max-width node))
+        (or width (font:text-width (text-node-fitted-text node))))
+      (font:text-width (text-node-fitted-text node))))
 
 (defmethod node-height ((node text-node))
-  (if (plusp (font:text-width (text-node-text node))) (font:text-height) 0))
+  (if (text-node-shaped-p node)
+      (multiple-value-bind (width height) (text:measure-text
+                                           (text-node-text node)
+                                           :font (text-node-font node)
+                                           :maximum-width (text-node-max-width node))
+        (cond ((null width)
+               (if (plusp (font:text-width (text-node-fitted-text node)))
+                   (font:text-height)
+                   0))
+              ((plusp width) height)
+              (t 0)))
+      (if (plusp (font:text-width (text-node-fitted-text node)))
+          (font:text-height)
+          0)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; The scene

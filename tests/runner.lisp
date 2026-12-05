@@ -48,6 +48,7 @@
     wayland.test.session
     wayland.test.libinput
     wayland.test.switcher
+    wayland.test.text
     wayland.test.data-device
     wayland.test.tinywl
     wayland.test.coppice

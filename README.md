@@ -170,8 +170,9 @@ What exists:
   rectangle, with rounded corners drawn as a cached mask or a GPU shader; a frame with
   several clients shows a tab strip and a press chooses the tab it lands on, and
   `zxdg_decoration_manager_v1` lets a client ask for the compositor's frames or draw its
-  own (D163).  Title text shaped by Pango is the rest of that design (D164).  A session is
-  headless, nested inside another compositor, or on a VT: `coppice:main` nests by default
+  own (D163).  Title and tab text is shaped by Pango into a cached image at the output's
+  scale, with the 5x7 bitmap font as the fallback when Pango is not installed (D164).  A
+  session is headless, nested inside another compositor, or on a VT: `coppice:main` nests by default
   when WAYLAND_DISPLAY names a live compositor, and `--headless`/`--nested`/`--drm` choose
   explicitly. A new window joins the focused region's selected group and is tiled
   unless a `(rule ...)` sends it elsewhere -- a rule matches the client's application id or

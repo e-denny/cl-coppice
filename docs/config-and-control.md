@@ -723,13 +723,13 @@ scrolling column is consumed or expelled.
 
 ### 5.8 Decorations: borders, titles and tabs (D163, D164)
 
-**Status:** design accepted and implemented in part.  The `(decoration ...)` section and its
+**Status:** design accepted and implemented.  The `(decoration ...)` section and its
 per-rule overrides are checked like every other section; the content inset, the rounded
 border in the active or inactive colour, the rounded background and the title bar are
 drawn; a frame with several clients draws a tab strip whose tabs are clicked to select
 the client they name; and `zxdg_decoration_manager_v1` is negotiated, so `:bar :auto`
-follows the client's answer.  Pango-shaped text is the remaining item, and the bitmap
-font draws titles meanwhile.
+follows the client's answer.  Title and tab text is shaped by Pango and drawn from a
+cached image, at the space each is given, with the bitmap font as the no-Pango fallback.
 
 A frame is the unit of decoration, because it is the unit of arrangement: one client is a
 window, several are tabs, and empty is a slot.  Its outer rectangle comes from the layout;
@@ -777,9 +777,10 @@ same helper, so the border is part of where a window is.
 - **Server-side decoration** is negotiated with `zxdg_decoration_manager_v1`; a client that
   never binds it is treated as "no preference" and gets the bar in `:auto`.
 - **Text** is laid out by Pango and drawn from a cached image (`cf.text`, D164), at the
-  output's scale; the 5x7 bitmap font remains the fallback when Pango is absent.  A client
-  with no title shows its application id, and a frame with no client draws an empty bar, so
-  an empty slot is visible before it is filled.
+  output's scale, with an ellipsis at the space the bar or tab gives it; the 5x7 bitmap
+  font remains the fallback when Pango is absent.  A client with no title shows its
+  application id, and a frame with no client draws an empty bar, so an empty slot is
+  visible before it is filled.
 
 What is not in the slice: window buttons and their hit regions, side or bottom bars, dragging
 a tab out of a frame, and rich text in a title.

@@ -250,15 +250,24 @@ with a bar and no text."
   (let ((stack (frame-stack frame)))
     (and (> (length stack) 1) (copy-list stack))))
 
+(defun decoration-text-font (decoration)
+  "The Pango font description DECORATION's bar text is shaped with, or NIL.
+
+NIL means the built-in 5x7 bitmap font: an empty or missing font is not a shaped
+font, and CF.TEXT falls back to the bitmap anyway when Pango is unavailable."
+  (let ((font (decoration-bar-font decoration)))
+    (and font (plusp (length (string-trim " " font))) font)))
+
 (defun frame-tab-layout (frame decoration x y width height)
   "The tabs FRAME's bar shows, as a list of (CLIENT X Y WIDTH HEIGHT TEXT).
 
 X, Y, WIDTH and HEIGHT are the frame's outer rectangle and DECORATION its values.  A
 frame with fewer than two clients answers NIL: its bar is a title, not a strip.  The tabs
 share the bar's inner width -- each as wide as its natural text size, capped by
-TAB-MAX-WIDTH, or equally narrowed when they would not all fit -- separated by TAB-GAP
-and truncated with an ellipsis to fit.  The same list is what is drawn and what a press
-is tested against, so a tab cannot look one width and be clicked at another."
+TAB-MAX-WIDTH, or equally narrowed when they would not all fit -- separated by TAB-GAP.
+TEXT is the client's title; the tab node bounds it to the space inside the tab and
+ellipsises it when it is drawn.  The same list is what is drawn and what a press is
+tested against, so a tab cannot look one width and be clicked at another."
   (let ((clients (frame-tab-clients frame)))
     (when (and clients (decoration-bar-drawn-p decoration))
       (let* ((bar (frame-bar-rect decoration x y width height))
@@ -269,7 +278,6 @@ is tested against, so a tab cannot look one width and be clicked at another."
                       (* gap (1- count))))
              (natural (floor (max 0 room) count))
              (tab-width (max 1 (min max-width natural)))
-             (text-room (max 0 (- tab-width (* 2 +bar-text-padding+))))
              (bar-y (second bar))
              (bar-height (fourth bar)))
         (loop for client in clients
@@ -277,8 +285,7 @@ is tested against, so a tab cannot look one width and be clicked at another."
               for tab-x = (+ (first bar) +bar-text-padding+
                              (* index (+ tab-width gap)))
               collect (list client tab-x bar-y tab-width bar-height
-                            (font:truncate-text (client-decoration-title client)
-                                                text-room)))))))
+                            (client-decoration-title client)))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; The nodes a frame draws
@@ -446,17 +453,19 @@ FRAME."
       (place-decoration-nodes nodes anchor))
     (dolist (tab tabs)
       (destructuring-bind (client tab-x tab-y tab-width tab-height text) tab
-        (declare (ignore tab-width))
         (multiple-value-bind (node made) (ensure-tab-node nodes client)
           (declare (ignore made))
           (setf (scene:text-node-text node) text
+                (scene:text-node-font node) (decoration-text-font decoration)
+                (scene:text-node-max-width node)
+                (max 0 (- tab-width (* 2 +bar-text-padding+)))
                 (scene:text-node-colour node)
                 (if (and active (eq client shown))
                     (decoration-title-colour-active decoration)
                     (decoration-title-colour-inactive decoration)))
           (scene:set-node-position node (+ tab-x +bar-text-padding+)
                                    (+ tab-y (max 0 (floor (- tab-height
-                                                             (font:text-height))
+                                                             (scene:node-height node))
                                                           2))))
           (setf (scene:node-visible-p node) (and visible (plusp (length text)))))))
     (let ((shown-tab (find shown tabs :key #'first :test #'eq)))
@@ -474,17 +483,21 @@ FRAME."
         (if (and visible bar)
             (let* ((padding +bar-text-padding+)
                    (room (max 0 (- (third bar) (* 2 padding))))
-                   (text (font:truncate-text (frame-title-text frame) room))
                    (colour (if active
                                (decoration-title-colour-active decoration)
                                (decoration-title-colour-inactive decoration))))
-              (setf (scene:text-node-text title) text
+              (setf (scene:text-node-text title) (frame-title-text frame)
+                    (scene:text-node-font title) (decoration-text-font decoration)
+                    (scene:text-node-max-width title) room
                     (scene:text-node-colour title) colour)
               (scene:set-node-position
                title
                (+ (first bar) padding)
-               (+ (second bar) (max 0 (floor (- (fourth bar) (font:text-height)) 2))))
-              (setf (scene:node-visible-p title) (and (plusp (length text)) t)))
+               (+ (second bar) (max 0 (floor (- (fourth bar)
+                                                (scene:node-height title))
+                                             2))))
+              (setf (scene:node-visible-p title)
+                    (and (plusp (length (frame-title-text frame))) t)))
             (progn
               (setf (scene:text-node-text title) ""
                     (scene:node-visible-p title) nil))))

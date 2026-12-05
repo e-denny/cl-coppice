@@ -64,6 +64,7 @@
                              (:file "session")
                              (:file "libinput")
                              (:file "switcher")
+                             (:file "text")
                              (:file "data-device")
                              (:file "tinywl")
                              (:file "coppice")

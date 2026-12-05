@@ -1704,6 +1704,10 @@ them."
   (dolist (binding (compositor-config-bindings compositor))
     (cf:remove-keybinding compositor (car binding) :modifiers (cdr binding)))
   (setf (compositor-config-bindings compositor) nil)
+  ;; A decoration's font may have changed, and the shaped-text cache is keyed by
+  ;; font, so this is memory rather than correctness: the old font's rasters are
+  ;; no longer reachable by any title.
+  (text:clear-cache)
   (install-keybindings compositor)
   (when (and config (or (config-region-tree config) (config-outputs config)))
     (install-region-tree compositor config))

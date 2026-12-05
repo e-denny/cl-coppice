@@ -32,7 +32,7 @@ decomposition is the part worth copying.
 | `cf.render.allocator`, `cf.render.swapchain` | same names | 5 | GPU buffer lifecycle; `cf.render.dmabuf` is not a separate module because the import lives on the buffer and in the renderer (D72) |
 | `cf.scene` | `wlr_scene` | 2, 5, 7 | retained node tree, output layers, hit testing, damage |
 | `cf.font` | (none) | 3i | a 5x7 bitmap font and its rasteriser: wlroots draws no text, so every compositor brings its own (D51); the fallback font and the switcher's |
-| `cf.text` | (none) | 6 | shaped single-line text behind a cached image: Pango lays out and shapes, PangoCairo rasterises, fontconfig/FreeType/HarfBuzz do the rest; the scene composites the image (D164) |
+| `cf.text` | (none) | 6 | shaped single-line text behind a cached image: Pango lays out and shapes, PangoCairo rasterises, fontconfig/FreeType/HarfBuzz do the rest; an ellipsis at a maximum width, the 5x7 bitmap as the no-Pango fallback, and the scene composites the image (D164) |
 | `cf.switcher` | (none) | 3i | the visible Alt+Tab overlay over the focus stack, a picture and a title per row (D51, D52) |
 | `cf.output` | `wlr_output` | 2 | mode/scale/transform state, commit, frame scheduling |
 | `cf.util.output-layout` | `wlr_output_layout` | 2 | arrangement in layout coordinates |
@@ -438,9 +438,9 @@ Node types: `tree` (a group; the root and the overlay are two), `buffer` (a mapp
 by its buffer), `rect` (solid premultiplied colour, with a corner radius and an optional stroked
 outline so a background is a rounded shape and a border is that shape's band), `bitmap`
 (pixels we own: `image`, today the
-cursor, and `snapshot`, a window's picture taken once, D52), and `text` (a string in the 5x7 font,
-D51), with `offscreen` arriving with phase 7's effects. Every node has a position in its parent's
-space, a visibility flag and a parent.
+cursor, and `snapshot`, a window's picture taken once, D52), and `text` (a string drawn by
+`cf.text` or the 5x7 font, D51), with `offscreen` arriving with phase 7's effects. Every
+node has a position in its parent's space, a visibility flag and a parent.
 
 - **Coordinates**: a node's position is in its parent's space; a root child's is therefore
   output-local, which is the space every policy, the renderer and hit testing use. That space is
@@ -536,12 +536,17 @@ space, a visibility flag and a parent.
   `cf.font` holds printable ASCII as 95 glyphs of seven rows of five, validated at load;
   `text-node` measures itself in layout pixels (five cells per glyph plus one of gap) and is
   rasterised at the output's scale, so a glyph at scale 2 is 10x14 device pixels *drawn*
-  rather than a small picture upscaled. The raster is cached on the text, the colour and the
-  scale, so a frame that redraws the same title allocates nothing for it. No shaping, no
-  kerning, no BiDi, one size, and a character outside ASCII draws as `?`. `cf.text` is the
-  other path: a Pango layout shaped once and rendered through cairo into a cached ARGB image,
-  which the scene composites like any image node. Titles and tab strips use `cf.text`; the
-  5x7 font remains the fallback when Pango is missing and the headless tests' reference.
+  rather than a small picture upscaled. The raster is cached on the text, the colour, the
+  font, the maximum width and the scale, so a frame that redraws the same title allocates
+  nothing for it. No shaping, no kerning, no BiDi, one size, and a character outside ASCII
+  draws as `?`. `cf.text` is the other path: Pango lays out and shapes a plain string,
+  PangoCairo rasterises it into an ARGB32 cairo image, and the scene composites that image
+  like any image node. It renders at the output's resolution (a scale-2 title is shaped at
+  192 dpi, so it is sharp rather than resampled), ellipsises at a maximum width instead of
+  wrapping, and caches on (text, font, colour, scale, maximum width). Titles and tab strips
+  use `cf.text` when it is available; the 5x7 font remains the fallback when Pango is
+  missing, and the headless tests bind *PANGO-ENABLED* off so their pixels are the bitmap's
+  and do not depend on the host's fonts.
 - **Rounded rectangles are a renderer primitive** (D163): `FILL-ROUNDED-RECT` and
   `STROKE-ROUNDED-RECT` build or draw an antialiased mask -- cached per size and radius in
   pixman, a signed-distance shader in GLES2 -- and radius 0 takes the existing rectangle path,

@@ -311,5 +311,8 @@ twice finds the work already done."
           (ignore-errors (cf:stop-compositor compositor))
           (ignore-errors (srv:close-display display))))
       (when (eq session *session*) (setf *session* nil))
-      (when (eq compositor *compositor*) (setf *compositor* nil))))
+      (when (eq compositor *compositor*) (setf *compositor* nil))
+      ;; The shaped-text cache is per process and the session that filled it is
+      ;; over; a later session starts with its own titles.
+      (ignore-errors (text:clear-cache))))
   session)

@@ -16,6 +16,7 @@
   (:use #:cl #:rove)
   (:local-nicknames (#:srv #:wayland.server)
                     (#:scene #:cf.scene)
+                    (#:text #:cf.text)
                     (#:xdg #:xdg-shell)
                     (#:ffi #:wayland.ffi))
   (:documentation "Tests for coppice: layouts, workspaces and placement."))
@@ -42,11 +43,14 @@
 
 The session's state file is off, so a test never writes to the person's state.  The
 macro binds the COMPOSITOR, which is what the tests exercise; the session is the
-teardown's business."
+teardown's business.  Shaped text is off for the whole body, so a title is drawn in
+the 5x7 bitmap font and a pixel assertion does not depend on the fonts installed on
+the machine running the tests; the shaped path has its own tests."
   (let ((directory (gensym "DIRECTORY"))
         (session (gensym "SESSION")))
     `(let ((,directory (make-test-directory))
-           (srv:*log-level* :warn))
+           (srv:*log-level* :warn)
+           (text:*pango-enabled* nil))
        (unwind-protect
             (let* ((,session (coppice:start
                               :mode :headless

@@ -646,17 +646,18 @@ Decorations and text
       item below.
 - [x] a frame drawn: border, background and the shown client's title in one bar; content
       inset, focus colours, damage decided by the scene diff (D163).  The title is drawn
-      with the bitmap font until `cf.text` lands.
-- [x] tabs in the bar: several clients in a frame are a strip of equal-width, truncated
-      tabs, the shown one accented, and a press selects the tab it lands on (D163)
+      with shaped text when `cf.text` is present and with the bitmap font otherwise.
+- [x] tabs in the bar: several clients in a frame are a strip of equal-width tabs bounded
+      to the tab's space with an ellipsis, the shown one accented, and a press selects the
+      tab it lands on (D163)
 - [x] `zxdg_decoration_manager_v1` in the server and advertised by the compositor, with
       `:bar :auto` reading the client's answer and laying the frame out again when it
       changes (D163)
 - [x] rounded rectangle primitives in pixman and GLES2, antialiased and cached per size and
       radius, with radius 0 on the existing rectangle path (D163)
-- [ ] `cf.text`: Pango/PangoCairo shaped text as a cached image, at the output's scale, with
-      fontconfig/FreeType/HarfBuzz underneath and the 5x7 bitmap as the no-Pango fallback
-      (D164)
+- [x] `cf.text`: Pango/PangoCairo shaped text as a cached image, at the output's scale, with
+      fontconfig/FreeType/HarfBuzz underneath, an ellipsis at a maximum width, and the 5x7
+      bitmap as the no-Pango fallback (D164)
 
 Session
 - [ ] lock screen flow; idle timeouts; logind sleep/lid; child process supervision
