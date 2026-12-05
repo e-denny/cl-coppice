@@ -290,12 +290,14 @@ follows reads the state the commit just applied."
 `exclusive' means the top and overlay layers keep the keyboard, and the protocol
 leaves the bottom and background layers to normal focus semantics.  `on-demand' is a
 normal focusable surface, which the map path does not focus by itself: the user's
-click does."
-  (declare (ignore compositor))
-  (case (srv:layer-surface-keyboard-interactivity shell)
-    (:exclusive (and (member (srv:layer-surface-layer shell) '(:top :overlay)) t))
-    (:on-demand t)
-    (t nil)))
+click does.  While the session is locked no layer surface takes the keyboard either:
+it is hidden, and the lock client owns the session."
+  (if (compositor-locked-p compositor)
+      nil
+      (case (srv:layer-surface-keyboard-interactivity shell)
+        (:exclusive (and (member (srv:layer-surface-layer shell) '(:top :overlay)) t))
+        (:on-demand t)
+        (t nil))))
 
 (defmethod layer-exclusive-focus-held-p ((compositor headless-compositor))
   "Whether a mapped exclusive layer surface on the top or overlay layer exists."

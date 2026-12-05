@@ -222,6 +222,15 @@ about.")
                 #:zwlr-foreign-toplevel-handle-v1.destroy
                 #:zwlr-foreign-toplevel-handle-v1.set-fullscreen
                 #:zwlr-foreign-toplevel-handle-v1.unset-fullscreen)
+  ;; ext-session-lock, from wayland-protocols/staging.
+  (:import-from #:ext-session-lock-v1
+                #:ext-session-lock-manager-v1.destroy
+                #:ext-session-lock-manager-v1.lock
+                #:ext-session-lock-v1.destroy
+                #:ext-session-lock-v1.get-lock-surface
+                #:ext-session-lock-v1.unlock-and-destroy
+                #:ext-session-lock-surface-v1.ack-configure
+                #:ext-session-lock-surface-v1.destroy)
   ;; wlr-screencopy, from wlr-protocols/unstable.
   (:import-from #:wlr-screencopy-unstable-v1
                 #:zwlr-screencopy-manager-v1.capture-output
@@ -355,6 +364,17 @@ about.")
    #:zwlr-foreign-toplevel-handle-v1.destroy
    #:zwlr-foreign-toplevel-handle-v1.set-fullscreen
    #:zwlr-foreign-toplevel-handle-v1.unset-fullscreen
+   ;; ext-session-lock: the session the client takes over.
+   #:session-lock-manager
+   #:session-lock
+   #:session-lock-surface
+   #:ext-session-lock-manager-v1.destroy
+   #:ext-session-lock-manager-v1.lock
+   #:ext-session-lock-v1.destroy
+   #:ext-session-lock-v1.get-lock-surface
+   #:ext-session-lock-v1.unlock-and-destroy
+   #:ext-session-lock-surface-v1.ack-configure
+   #:ext-session-lock-surface-v1.destroy
    #:proxy-hooks
    #:proxy-destroyed-p
    #:check-live

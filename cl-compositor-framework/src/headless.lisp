@@ -164,6 +164,17 @@ rather than showing the first output's contents."))
                    :accessor compositor-frame-preparer)
    (frame-presenter :initarg :frame-presenter :initform nil
                     :accessor compositor-frame-presenter)
+   ;; The session lock in force, or NIL, and whether the session is hidden.  The
+   ;; lock object says who owns the lock; LOCKED-P is this compositor's own answer,
+   ;; because hiding the session and restoring it must be one decision, taken
+   ;; where the frame is drawn.
+   (session-lock :initform nil :accessor compositor-session-lock)
+   (locked-p :initform nil :accessor compositor-locked-p)
+   ;; What the output is cleared to while locked: opaque black, so a screenshot of a
+   ;; locked session shows nothing of what is behind it.
+   (session-lock-background :initarg :session-lock-background
+                            :initform #xFF000000
+                            :reader compositor-session-lock-background)
    ;; In commit order, which is also draw order: back to front.
    (surfaces :initform nil :accessor compositor-surfaces)
    ;; The xdg_wm_base globals this compositor created, one per client that bound it,
@@ -509,6 +520,10 @@ global stays at version 3 rather than naming a device that does not exist."
                                     :scene (scene:make-scene width height :scale scale)
                                     :target (render:make-render-target
                                              renderer (* width scale) (* height scale)))))
+    ;; The display's policy object.  A session lock names no surface, so its
+    ;; request reaches the compositor through this link rather than through
+    ;; SURFACE-OWNER.
+    (setf (srv:display-compositor display) compositor)
     ;; wl_compositor version 3: weston's window.c clients bind 3 unconditionally, so v3
     ;; is the lowest version that lets a real pointer-using client connect.  v3 adds one
     ;; request, set_buffer_scale, and it is honoured: the output advertises the same
@@ -610,6 +625,11 @@ global stays at version 3 rather than naming a device that does not exist."
     ;; and requests to activate, close, fullscreen, maximize or minimize one.  The
     ;; objects are the server's FOREIGN-TOPLEVEL.LISP; what a request does is here.
     (srv:add-foreign-toplevel-manager-global display)
+    ;; The session lock: a privileged client asks to take the session over, hides
+    ;; everything but its own surfaces, and decides when to unlock.  The state
+    ;; machine is the server's SESSION-LOCK.LISP; blanking, drawing and focus are
+    ;; this framework's policy, in SESSION-LOCK.LISP here.
+    (srv:add-session-lock-manager-global display)
     ;; The seat is advertised at version 4: capabilities and name, keymap and
     ;; repeat_info, pointer and keyboard events.  The keymap is generated from the
     ;; framework's own table, so nothing here links libxkbcommon.
@@ -725,6 +745,21 @@ the surface and the pruning when the surface goes away.")
                        (srv:resource-id surface)
                        (srv:layer-surface-layer layer-surface)
                        (srv:zwlr-layer-surface-v1-namespace layer-surface))
+      node)))
+
+(defgeneric on-new-lock-surface (compositor surface lock-surface)
+  (:documentation
+   "SURFACE has just mapped as LOCK-SURFACE: give it a node and return that node.
+
+A lock surface covers an output, so the default places its node at the scene
+origin; the policy that covers the output's rectangle and draws it above everything
+is in SESSION-LOCK.LISP.  The framework still owns the node, its record on the
+surface, and the pruning when the surface goes away.")
+  (:method ((compositor headless-compositor) surface lock-surface)
+    (declare (ignore lock-surface))
+    (let ((node (scene:scene-add-node (compositor-scene compositor)
+                                      (scene:make-buffer-node surface))))
+      (setf (surface-scene-node surface) node)
       node)))
 
 ;;; ---------------------------------------------------------------------------
@@ -946,6 +981,10 @@ cursor surface gets no node at all (CURSOR-SURFACE-P, SURFACE-POINTER-IMAGE-P)."
                   ;; from the cascade.
                   ((typep shell 'srv:zwlr-layer-surface-v1)
                    (on-new-layer-surface compositor surface shell))
+                  ;; A lock surface covers an output rather than sitting in the
+                  ;; window stack; its place is the locked session's policy.
+                  ((typep shell 'srv:ext-session-lock-surface-v1)
+                   (on-new-lock-surface compositor surface shell))
                   ;; A window is placed by policy; a popup is placed by the
                   ;; protocol's own answer (ON-NEW-POPUP); a bare surface is
                   ;; where its attach offset says.
@@ -1039,7 +1078,14 @@ follows has nothing to draw.  Returns SURFACE."
         (when (and first-map
                    (shell-takes-keyboard-focus
                     compositor (srv:surface-shell-surface surface)))
-          (focus-surface compositor surface))))
+          (focus-surface compositor surface)))
+      ;; A surface that maps while the session is locked is not shown: only the lock
+      ;; client's own surfaces are, and they are placed by SESSION-LOCK.LISP.
+      (when (and (compositor-locked-p compositor)
+                 (not (typep (srv:surface-shell-surface surface)
+                             'srv:ext-session-lock-surface-v1)))
+        (let ((node (surface-scene-node surface)))
+          (when node (setf (scene:node-visible-p node) nil)))))
     ;; A resize from the top or left edge keeps the *opposite* edge still, and what
     ;; decides where the node goes is the size the client actually came back with, so
     ;; this is the moment to place it.
@@ -1309,8 +1355,11 @@ in LAYER-SHELL.LISP reads the surface's keyboard interactivity.")
         ;; A menu takes the keyboard while it is up, whatever layer it belongs to.
         ((eq role :popup) t)
         ;; A window does not take the keyboard from an exclusive layer surface: a
-        ;; lock screen or a password prompt is exactly what that rule is for.
-        ((eq role :toplevel) (not (layer-exclusive-focus-held-p compositor)))
+        ;; lock screen or a password prompt is exactly what that rule is for.  While
+        ;; the session is locked no window takes it at all.
+        ((eq role :toplevel)
+         (and (not (compositor-locked-p compositor))
+              (not (layer-exclusive-focus-held-p compositor))))
         (t nil)))))
 
 (defun window-title (surface)
@@ -1884,7 +1933,9 @@ message about an object it no longer has."
           (if (srv:resource-destroyed-p surface)
               (setf (srv:seat-keyboard-focus seat) nil)
               (srv:set-keyboard-focus seat nil))
-          (let ((next (find-if #'focusable-window-p (compositor-focus-stack compositor))))
+          (let ((next (and (not (compositor-locked-p compositor))
+                           (find-if #'focusable-window-p
+                                    (compositor-focus-stack compositor)))))
             (when next (focus-surface compositor next)))))
       (when (eq surface (srv:seat-pointer-focus seat))
         (if (srv:resource-destroyed-p surface)
@@ -2101,7 +2152,10 @@ those are answers to clients rather than to pixels."
                     (render:region-bounds background))
               (unless (render:region-empty-p background)
                 (render:target-set-clip target background)
-                (render:fill-target target (compositor-background compositor))
+                (render:fill-target target
+                                    (if (compositor-locked-p compositor)
+                                        (compositor-session-lock-background compositor)
+                                        (compositor-background compositor)))
                 (render:target-clear-clip target))))
           ;; Even an empty frame walks the items: no pixel is touched, but every mapped
           ;; surface comes back in DRAWN, so its buffer is released and its frame callback

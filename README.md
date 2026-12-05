@@ -199,7 +199,11 @@ What exists:
   only for a serial the server issued -- so a launched program can raise itself, and
   `wlr-foreign-toplevel` lets a taskbar list the windows and ask for one to be activated,
   closed or made fullscreen; `scripts/toplevels.sh` is that bar's smallest form.  A click
-  now focuses *and* raises the window it lands on (D172).  A session is
+  now focuses *and* raises the window it lands on (D172).  `ext-session-lock` lets a
+  privileged client take the session over: the compositor hides every window, clears the
+  output and draws the client's lock surfaces above everything until the client unlocks,
+  and a lock client that dies while locked leaves the session locked rather than open
+  (D173).  A session is
   headless, nested inside another compositor,
   or on a VT:
   `coppice:main` nests by default when WAYLAND_DISPLAY names a live compositor, and

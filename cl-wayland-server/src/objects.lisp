@@ -138,6 +138,14 @@ function allowed to free per-client state (docs/architecture.md §7)."))
                               :accessor display-foreign-toplevel-managers)
    (foreign-toplevel-toplevels :initform nil
                                :accessor display-foreign-toplevel-toplevels)
+   ;; The compositor serving this display, when there is one.  A display is
+   ;; created before the compositor object that drives it, so the link is filled
+   ;; in afterwards; it exists so a protocol request that names no surface -- a
+   ;; session lock, a screen capture -- can still reach the policy object.
+   (compositor :initform nil :accessor display-compositor)
+   ;; The session lock that is currently in force, or NIL.  One lock at a time
+   ;; is the compositor's decision, and this slot is where it is recorded.
+   (session-lock :initform nil :accessor display-session-lock)
    (closed-p :initform nil :accessor display-closed-p))
   (:documentation
    "The server: a listening socket, the clients connected to it, the globals it
@@ -1291,6 +1299,84 @@ state array is computed from what the compositor has configured.  A handle whose
 window is gone keeps its id until the client destroys it, and its requests become
 no-ops."))
 
+;;; ---------------------------------------------------------------------------
+;;; The session lock
+;;;
+;;; A lock is a client's claim that the session should be locked, and a lock
+;;; surface is one output's picture of the locked session.  The lock object owns
+;;; the surfaces and outlives them; the display remembers the lock in force so a
+;;; second client's request can be refused.  What a lock means -- blanking, what
+;;; is drawn, who has the keyboard -- is the compositor's, through the hooks in
+;;; SESSION-LOCK.LISP.
+;;; ---------------------------------------------------------------------------
+
+(defclass ext-session-lock-manager-v1 (resource)
+  ()
+  (:documentation
+   "ext_session_lock_manager_v1: the global a lock client binds.
+
+The manager holds no state: a session lock is an object of its own, and
+destroying the manager leaves the locks it made valid."))
+
+(defclass ext-session-lock-v1 (resource)
+  ((manager :initarg :manager :initform nil :accessor ext-session-lock-v1-manager)
+   ;; The compositor the request was answered by, kept so the unlock hook can
+   ;; reach the same policy object without another lookup.
+   (compositor :initform nil :accessor ext-session-lock-v1-compositor)
+   ;; The lock surfaces this lock made, newest first.  Destroying a lock does not
+   ;; destroy them: the client still owns their ids.
+   (surfaces :initform nil :accessor ext-session-lock-v1-surfaces)
+   ;; LOCKED-P is true once the locked event has been sent, and it is what makes
+   ;; unlock_and_destroy legal and destroy a protocol error.
+   (locked-p :initform nil :accessor ext-session-lock-v1-locked-p)
+   ;; FINISHED-P is true once the finished event has been sent, which is the
+   ;; compositor's refusal: the lock will never be in force.
+   (finished-p :initform nil :accessor ext-session-lock-v1-finished-p))
+  (:documentation
+   "ext_session_lock_v1: one client's attempt to lock the session.
+
+A lock is answered with exactly one of locked or finished.  While LOCKED-P is
+true the session is locked and the client owns what is drawn; FINISHED-P says the
+compositor refused, and the client destroys the object."))
+
+(defclass ext-session-lock-surface-v1 (resource)
+  ((lock :initarg :lock :initform nil :accessor ext-session-lock-surface-v1-lock)
+   (surface :initarg :surface :initform nil
+            :accessor ext-session-lock-surface-v1-surface)
+   (output :initarg :output :initform nil
+           :accessor ext-session-lock-surface-v1-output)
+   ;; The configure/ack handshake.  A lock surface is configured once when it is
+   ;; made and may be configured again when the output changes; every serial sent
+   ;; is kept until an ack consumes it.
+   (configure-serial :initform nil
+                     :accessor ext-session-lock-surface-v1-configure-serial)
+   (configure-width :initform 0
+                    :accessor ext-session-lock-surface-v1-configure-width)
+   (configure-height :initform 0
+                     :accessor ext-session-lock-surface-v1-configure-height)
+   (configure-count :initform 0
+                    :accessor ext-session-lock-surface-v1-configure-count)
+   (pending-serials :initform nil
+                    :accessor ext-session-lock-surface-v1-pending-serials)
+   (last-acked-serial :initform nil
+                      :accessor ext-session-lock-surface-v1-last-acked-serial)
+   (acknowledged-p :initform nil
+                   :accessor ext-session-lock-surface-v1-acknowledged-p)
+   ;; The size the client acknowledged, which the next commit's buffer must
+   ;; match; zero before the first ack.
+   (acked-width :initform 0 :accessor ext-session-lock-surface-v1-acked-width)
+   (acked-height :initform 0 :accessor ext-session-lock-surface-v1-acked-height)
+   (mapped-p :initform nil :accessor ext-session-lock-surface-v1-mapped-p)
+   ;; NIL once the wl_surface it was made for is gone.
+   (live-p :initform t :accessor ext-session-lock-surface-v1-live-p))
+  (:documentation
+   "ext_session_lock_surface_v1: one output's surface while the session is locked.
+
+OUTPUT is the wl_output the surface covers, and the configure names the exact
+size it must be.  A commit before the first ack_configure is a protocol error, and
+so is a commit with a null buffer or a buffer of the wrong size.  MAPPED-P follows
+the wl_surface's buffer, and LIVE-P is false once the wl_surface is gone."))
+
 ;;; A role object that is not an xdg_surface has no xdg role.  The framework asks
 ;;; every surface's role object whether it is a window, and a layer surface is a
 ;;; role object too: the answer is no, rather than a type error on the commit path.
@@ -1303,6 +1389,8 @@ no-ops."))
 ;;; client gets for trying to give a second role to a surface: "already has the NIL
 ;;; role" would be true but useless.
 (defmethod xdg-surface-role-name ((shell zwlr-layer-surface-v1)) :layer-surface)
+(defmethod xdg-surface-role-name ((shell ext-session-lock-surface-v1))
+  :session-lock-surface)
 
 (defgeneric popup-parent-surface (popup)
   (:documentation

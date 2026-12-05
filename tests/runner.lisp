@@ -58,6 +58,7 @@
     wayland.test.viewporter
     wayland.test.screencopy
     wayland.test.activation-toplevels
+    wayland.test.session-lock
     wayland.test.tinywl
     wayland.test.coppice
     wayland.test.windows

@@ -1412,6 +1412,15 @@ the INJECT-* calls stand in for an input device.")
    #:on-new-toplevel
    #:on-new-popup
    #:on-new-layer-surface
+   #:on-new-lock-surface
+   #:hide-session-for-lock
+   #:show-session-after-unlock
+   #:forget-lock-surfaces
+   #:lock-surface-p
+   #:lock-surface-node-visible-p
+   #:compositor-session-lock
+   #:compositor-locked-p
+   #:compositor-session-lock-background
    #:arrange-layer-surfaces
    #:layer-surface-placement
    #:layer-usable-area
@@ -1743,7 +1752,15 @@ START-SWITCHER; ADVANCE-SWITCHER lets its own policy move the selection.")
                 #:compositor-placement-y
                 #:on-new-toplevel
                 #:on-new-popup
-                #:on-new-layer-surface
+                #:on-new-lock-surface
+                #:hide-session-for-lock
+                #:show-session-after-unlock
+                #:forget-lock-surfaces
+                #:lock-surface-p
+                #:lock-surface-node-visible-p
+                #:compositor-session-lock
+                #:compositor-locked-p
+                #:compositor-session-lock-background
                 #:arrange-layer-surfaces
                 #:layer-surface-placement
                 #:layer-usable-area
@@ -1925,7 +1942,15 @@ defines it.")
    #:compositor-placement-y
    #:on-new-toplevel
    #:on-new-popup
-   #:on-new-layer-surface
+                   #:on-new-lock-surface
+                #:hide-session-for-lock
+                #:show-session-after-unlock
+                #:forget-lock-surfaces
+                #:lock-surface-p
+                #:lock-surface-node-visible-p
+                #:compositor-session-lock
+                #:compositor-locked-p
+                #:compositor-session-lock-background
    #:arrange-layer-surfaces
    #:layer-surface-placement
    #:layer-usable-area

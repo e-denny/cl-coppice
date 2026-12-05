@@ -74,6 +74,7 @@
                              (:file "viewporter")
                              (:file "screencopy")
                              (:file "activation-toplevels")
+                             (:file "session-lock")
                              (:file "tinywl")
                              (:file "coppice")
                              (:file "windows")

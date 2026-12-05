@@ -35,6 +35,8 @@ system is written by hand."
           :components ((:wayland-protocol "cursor-shape-v1")))
          (:module "fractional-scale"
           :components ((:wayland-protocol "fractional-scale-v1")))
+         (:module "ext-session-lock"
+          :components ((:wayland-protocol "ext-session-lock-v1")))
          (:module "xdg-activation"
           :components ((:wayland-protocol "xdg-activation-v1")))))
        (:module "unstable"

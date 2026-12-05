@@ -562,6 +562,32 @@ transitions and error replies the protocol requires.")
                 #:+zwlr-foreign-toplevel-handle-v1-state-activated+
                 #:+zwlr-foreign-toplevel-handle-v1-state-fullscreen+
                 #:+zwlr-foreign-toplevel-handle-v1-error-invalid-rectangle+)
+  ;; The session lock.  The objects are in OBJECTS.LISP and the state machine in
+  ;; SESSION-LOCK.LISP; what locking hides, draws and focuses is a compositor
+  ;; answer.
+  (:import-from #:ext-session-lock-v1
+                #:ext-session-lock-manager-v1.destroy
+                #:ext-session-lock-manager-v1.lock
+                #:ext-session-lock-v1.destroy
+                #:ext-session-lock-v1.get-lock-surface
+                #:ext-session-lock-v1.unlock-and-destroy
+                #:ext-session-lock-v1.locked
+                #:ext-session-lock-v1.finished
+                #:ext-session-lock-surface-v1.ack-configure
+                #:ext-session-lock-surface-v1.destroy
+                #:ext-session-lock-surface-v1.configure
+                #:+ext-session-lock-v1-locked+
+                #:+ext-session-lock-v1-finished+
+                #:+ext-session-lock-surface-v1-configure+
+                #:+ext-session-lock-v1-error-invalid-destroy+
+                #:+ext-session-lock-v1-error-invalid-unlock+
+                #:+ext-session-lock-v1-error-role+
+                #:+ext-session-lock-v1-error-duplicate-output+
+                #:+ext-session-lock-v1-error-already-constructed+
+                #:+ext-session-lock-surface-v1-error-commit-before-first-ack+
+                #:+ext-session-lock-surface-v1-error-null-buffer+
+                #:+ext-session-lock-surface-v1-error-dimensions-mismatch+
+                #:+ext-session-lock-surface-v1-error-invalid-serial+)
   ;; xdg-shell has its own protocol XML, so its requests live in a generated
   ;; package of their own.  This server implements version 1 of it; see
   ;; XDG-SHELL.LISP for the state machine and the objects.
@@ -707,6 +733,7 @@ transitions and error replies the protocol requires.")
    #:display-next-serial
    #:display-valid-serial-p
    #:display-recent-serials
+   #:display-compositor
    #:flush-all
    ;; A client: its socket and peer credentials, its object table, its input
    ;; and output buffers, and the resources it owns.
@@ -1003,6 +1030,39 @@ transitions and error replies the protocol requires.")
    #:display-foreign-toplevel-toplevels
    #:display-activation-tokens
    #:+foreign-toplevel-version+
+   ;; The session lock: the manager, the lock, the lock surface, the compositor's
+   ;; questions about each, and the global a compositor offers.
+   #:ext-session-lock-manager-v1
+   #:ext-session-lock-v1
+   #:ext-session-lock-surface-v1
+   #:ext-session-lock-v1-manager
+   #:ext-session-lock-v1-compositor
+   #:ext-session-lock-v1-surfaces
+   #:ext-session-lock-v1-locked-p
+   #:ext-session-lock-v1-finished-p
+   #:ext-session-lock-surface-v1-lock
+   #:ext-session-lock-surface-v1-surface
+   #:ext-session-lock-surface-v1-output
+   #:ext-session-lock-surface-v1-configure-serial
+   #:ext-session-lock-surface-v1-configure-width
+   #:ext-session-lock-surface-v1-configure-height
+   #:ext-session-lock-surface-v1-configure-count
+   #:ext-session-lock-surface-v1-pending-serials
+   #:ext-session-lock-surface-v1-last-acked-serial
+   #:ext-session-lock-surface-v1-acknowledged-p
+   #:ext-session-lock-surface-v1-acked-width
+   #:ext-session-lock-surface-v1-acked-height
+   #:ext-session-lock-surface-v1-mapped-p
+   #:ext-session-lock-surface-v1-live-p
+   #:add-session-lock-manager-global
+   #:configure-session-lock-surface
+   #:session-lock-requested
+   #:session-lock-surface-size
+   #:session-lock-surface-committed
+   #:session-lock-surface-closed
+   #:session-lock-unlocked
+   #:display-session-lock
+   #:+session-lock-version+
    #:+presentation-version+
    #:+presentation-clock-id+
    ;; Popups and positioners: where a popup goes, and when it is dismissed.

@@ -517,3 +517,22 @@ reaching the wire."
 (defmethod zwlr-foreign-toplevel-handle-v1.parent
     ((handle zwlr-foreign-toplevel-handle-v1) parent)
   (send-event handle +zwlr-foreign-toplevel-handle-v1-parent+ parent))
+
+
+;;; ---------------------------------------------------------------------------
+;;; ext-session-lock
+;;;
+;;; A lock answers exactly one of locked or finished; a lock surface receives a
+;;; configure carrying the size it must be and the serial its ack names.
+;;; ---------------------------------------------------------------------------
+
+(defmethod ext-session-lock-v1.locked ((lock ext-session-lock-v1))
+  (send-event lock +ext-session-lock-v1-locked+))
+
+(defmethod ext-session-lock-v1.finished ((lock ext-session-lock-v1))
+  (send-event lock +ext-session-lock-v1-finished+))
+
+(defmethod ext-session-lock-surface-v1.configure
+    ((lock-surface ext-session-lock-surface-v1) serial width height)
+  (send-event lock-surface +ext-session-lock-surface-v1-configure+
+              serial width height))

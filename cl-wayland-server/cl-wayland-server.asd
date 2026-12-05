@@ -34,6 +34,7 @@ Not a libwayland-server binding: the wire format and the object model are ours."
                (:file "src/wlr-screencopy")
                (:file "src/xdg-activation")
                (:file "src/foreign-toplevel")
+               (:file "src/session-lock")
                (:file "src/surface-teardown")
                (:file "src/cursor-shape")
                (:file "src/seat")

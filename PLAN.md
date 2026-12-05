@@ -994,6 +994,14 @@ gone; the control surface is exported functions plus a small eval channel.
   app-id, output, state and parent events, and activate / close / fullscreen requests
   (maximize and minimize are hooks with no layout behind them); `scripts/toplevels.sh`
   is the consumer, and a click now focuses and raises.
+  *Landed (D173):* `ext-session-lock` v1 -- the manager, the lock answered with exactly one
+  of `locked` or `finished`, and one lock surface per output with the exact configure size,
+  the ack rules and the protocol's four surface errors.  The compositor's hooks are the
+  decision (true only after the locked frame has been presented), the size, the committed
+  surface and the unlock; the framework hides the session, draws the lock surface above
+  everything in the overlay, gives the lock client the keyboard and restores the windows on
+  unlock.  The lock flow -- idle trigger, blanking delay, logind, unlock restore -- is the
+  session item below.
 - **Data device:** clipboard, primary selection, drag and drop with serial validation.
   *Landed early (D64):* `wl_data_device_manager` v3 -- the selection, offers and DnD -- because
   GDK refuses to bind a seat without it, which cost every GTK client its keyboard.

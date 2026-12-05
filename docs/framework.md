@@ -45,7 +45,7 @@ decomposition is the part worth copying.
 | `cf.types.data-device` | `wlr_data_device_manager` | 6 | the v3 protocol (selection + DnD) lives in `cl-wayland-server/src/data-device.lisp` and is published by the compositor (D64); primary selection and data-control are beside it in `primary-selection.lisp` and `data-control.lisp` (D165), sharing one source interface; a drawn drag icon is still phase 6 |
 | `cf.types.decoration` | `wlr_xdg_decoration` | 6 | server-side decoration negotiation |
 | `cf.types.screencopy` | `wlr_screencopy` | 6 | capture, portals |
-| `cf.types.session-lock` | `wlr_session_lock` | 6 | lock screens |
+| `cf.types.session-lock` | `wlr_session_lock` | 6 | lock screens; the state machine is `cl-wayland-server/src/session-lock.lisp`, the policy `cf.backend.headless`'s `src/session-lock.lisp` (D173); the idle trigger and the rest of the flow are still to come |
 | `cf.types.activation`, `.foreign-toplevel`, `.output-management`, `.idle-inhibit`, `.shortcuts-inhibit` | same | 6 | desktop integration |
 | `cf.types.pointer-constraints`, `.relative-pointer`, `.tablet`, `.gestures`, `.ime`, `.syncobj`, `.color` | same | 7 | |
 | `cf.util` | `wlr_util` | 2 | box, region, matrix, edges, time, log, xcursor |
@@ -873,9 +873,36 @@ awkward part — offers must be created on the target client's connection, not t
 **decoration**: negotiate server-side vs client-side per toplevel, and if server-side, draw
 borders in a scene node (not in the renderer).
 
-**session-lock**: while locked, only the lock surface receives input; outputs are covered;
-a crashed locker must not leave the session unlocked or wedged (ext-session-lock has specific
-rules for this).
+**session-lock**: a privileged client asks to take the session over, and while the lock is
+in force the compositor shows nothing but the client's lock surfaces.  The state machine is
+`cl-wayland-server/src/session-lock.lisp`: one manager, one lock answered with exactly one
+of `locked` or `finished`, and one lock surface per output, configured with the exact size
+it must be.  The protocol's locked event may not be sent until a frame that hides the
+unlocked session has been presented, so the compositor's decision and its frame are one
+act: `session-lock-requested` returns true only after drawing that frame, and the server
+then sends `locked`.  The framework's policy is `cl-compositor-framework/src/session-lock.lisp`:
+
+- `session-lock-surface-size` answers the output's layout rectangle; there is no
+  "you choose" value, which is what makes the three commit errors checkable -- a commit
+  before the first ack, a null buffer, and a buffer of another size;
+- the framework hides every surface that is not a lock surface by visibility, clears the
+  output to opaque black, and presents the frame inside the lock request; a surface that
+  maps while locked is hidden the same way;
+- a lock surface is drawn through a node in the scene's overlay at the output's origin, so
+  it is above every window without being in the window stack or the layer arrangement;
+- the keyboard is cleared when the lock is accepted and given to the lock surface when it
+  maps, through `shell-takes-keyboard-focus`; no window and no layer surface takes it while
+  the session is locked;
+- `unlock_and_destroy` shows the windows again, takes the lock surfaces' pictures out of the
+  scene, and clears the keyboard.  Choosing who should have it next is the session flow's
+  decision, not the protocol's.
+
+A second client's lock request is answered `finished` while a lock is in force, and a lock
+client that dies while locked leaves the session locked: the display keeps naming the dead
+lock and refuses every later request, which the protocol permits and which is the only safe
+default.  The lock *flow* -- an idle timeout that asks for a lock, a blanking delay, logind
+sleep and lid, and the unlock restore -- is the session roadmap item; this slice leaves the
+hooks and takes no part in the session's lifecycle.
 
 ## 7. Declaring globals
 
@@ -901,6 +928,7 @@ ranges, initial events and the protocol set to compile:
    (wlr-screencopy    :version 3)
    (xdg-activation    :version 1)
    (wlr-foreign-toplevel :version 3)
+   (ext-session-lock  :version 1)
    (xdg-decoration    :version 1)
    …))
 ```

@@ -21,7 +21,8 @@
                (:file "src/xdg-shell")
                (:file "src/screencopy")
                (:file "src/activation")
-               (:file "src/foreign-toplevel")))
+               (:file "src/foreign-toplevel")
+               (:file "src/session-lock")))
 
 (defsystem "cl-wayland-client/demo"
   :description "demo-globals: print the globals of the session this process is

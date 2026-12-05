@@ -674,7 +674,14 @@ Protocols (PLAN §6 "phase 6" rows)
       Activate and close are real; the maximize and minimize hooks are no-ops because no
       layout stands behind them, and `set_rectangle` is stored and unused.
       `scripts/toplevels.sh` is the list/activate/close consumer
-- [ ] `ext-session-lock`
+- [x] `ext-session-lock` (D173): the manager, the lock and the lock surface state
+      machines; one lock at a time; the configure/ack handshake with the exact output
+      size and the protocol's four surface errors; compositor hooks for the decision,
+      the size, the committed surface and the unlock; and a framework policy that
+      hides the session, draws the lock surface in the overlay above everything, gives
+      the lock client the keyboard and restores the windows on unlock.  The lock *flow*
+      (idle trigger, blanking delay, logind, who holds the keyboard after unlocking)
+      is the Session item below
 - [ ] `wl_touch` if a touch device is available
 
 Decorations and text
