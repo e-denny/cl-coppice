@@ -117,15 +117,28 @@ function's."
              (setf (compositor-lock-process compositor) nil)
              nil)))))))
 
-(defmethod srv:session-lock-requested :after ((compositor coppice-compositor) lock)
-  "Remember that the client this compositor started did get the lock.
+(defun release-sleep-hold (compositor)
+  "Let a sleep that has been waiting for COMPOSITOR's locked frame proceed.
 
-The protocol hook is the one moment that knows it, and the supervisor's log line
-is the one place the answer is used: a client that locks and then unlocks has
-succeeded, and must not be reported as having exited without locking."
+Returns true when a waiting sleep was released.  The framework's monitor owns the
+descriptor and decides nothing; a sleep is only waiting while PREPARE-FOR-SLEEP said a
+frame was coming, so a lock taken for its own sake releases nothing and leaves the hold
+for the next sleep."
+  (let ((monitor (compositor-logind-monitor compositor)))
+    (and monitor (cf:release-sleep-inhibitor monitor))))
+
+(defmethod srv:session-lock-requested :after ((compositor coppice-compositor) lock)
+  "Remember that the client this compositor started did get the lock, and let a waiting
+sleep proceed.
+
+The protocol hook is the one moment that knows the locked frame is on screen, so it is
+also where a sleep logind is holding stops waiting.  The reason the supervisor's log line
+gets the answer it does: a client that locks and then unlocks has succeeded, and must not
+be reported as having exited without locking."
   (declare (ignore lock))
   (when (compositor-lock-process compositor)
     (setf (compositor-lock-process-locked-p compositor) t))
+  (release-sleep-hold compositor)
   nil)
 
 (defun lock-now (&optional (compositor *compositor*))

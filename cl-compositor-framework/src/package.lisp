@@ -1365,6 +1365,7 @@ uses are implemented; anything else raises DBUS-ERROR naming it.")
    #:message-destination
    #:message-sender
    #:message-signature
+   #:message-fds
    #:message-reader
    #:message-body-start
    #:message-body-end
@@ -1375,10 +1376,12 @@ uses are implemented; anything else raises DBUS-ERROR naming it.")
    #:reader-signature
    #:reader-uint32
    #:reader-boolean
+   #:reader-fd
    ;; the connection
    #:dbus-connection
    #:connection-fd
    #:connection-unique-name
+   #:connection-unix-fd-p
    #:next-serial
    #:send-octets
    #:drain-messages
@@ -1516,9 +1519,13 @@ the INJECT-* calls stand in for an input device.")
    #:logind-monitor-compositor
    #:logind-monitor-session-path
    #:logind-monitor-disabled-p
+   #:logind-monitor-inhibit-fd
+   #:logind-monitor-sleep-held-until
    #:open-logind-monitor
    #:poll-logind-monitor
    #:close-logind-monitor
+   #:release-sleep-inhibitor
+   #:*sleep-inhibitor-grace-seconds*
    #:prepare-for-sleep
    #:logind-session-lock-requested
    #:logind-session-unlock-requested
@@ -1883,9 +1890,13 @@ START-SWITCHER; ADVANCE-SWITCHER lets its own policy move the selection.")
                 #:logind-monitor-compositor
                 #:logind-monitor-session-path
                 #:logind-monitor-disabled-p
+                #:logind-monitor-inhibit-fd
+                #:logind-monitor-sleep-held-until
                 #:open-logind-monitor
                 #:poll-logind-monitor
                 #:close-logind-monitor
+                #:release-sleep-inhibitor
+                #:*sleep-inhibitor-grace-seconds*
                 #:prepare-for-sleep
                 #:logind-session-lock-requested
                 #:logind-session-unlock-requested
@@ -2100,9 +2111,13 @@ defines it.")
                 #:logind-monitor-compositor
                 #:logind-monitor-session-path
                 #:logind-monitor-disabled-p
+                #:logind-monitor-inhibit-fd
+                #:logind-monitor-sleep-held-until
                 #:open-logind-monitor
                 #:poll-logind-monitor
                 #:close-logind-monitor
+                #:release-sleep-inhibitor
+                #:*sleep-inhibitor-grace-seconds*
                 #:prepare-for-sleep
                 #:logind-session-lock-requested
                 #:logind-session-unlock-requested

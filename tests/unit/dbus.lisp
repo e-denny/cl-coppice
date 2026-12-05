@@ -22,6 +22,7 @@
                     (#:wire #:wayland.wire))
   (:export
    #:auth-ok
+   #:agree-unix-fd
    #:reply-message
    #:signal-message
    #:write-octets
@@ -63,6 +64,10 @@
 (defun auth-ok (&optional (guid "0123456789abcdef0123456789abcdef"))
   "The broker's answer to the EXTERNAL handshake, as octets."
   (wire:string-to-utf8 (format nil "OK ~A~C~C" guid #\Return #\Linefeed)))
+
+(defun agree-unix-fd ()
+  "The broker's answer to NEGOTIATE_UNIX_FD, as octets."
+  (wire:string-to-utf8 (format nil "AGREE_UNIX_FD~C~C" #\Return #\Linefeed)))
 
 (defun reply-message (serial reply-serial &key signature arguments (type dbus:+method-return+)
                                                 error-name)
@@ -267,4 +272,120 @@
            (write-octets broker (auth-ok))
            (ffi:close-fd broker)
            (ok (signals (dbus:connect-fd client) 'dbus:dbus-connection-error)))
+      (ignore-errors (ffi:close-fd broker)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Descriptors
+;;;
+;;; Descriptor passing is a handshake step and a separate write, so the tests are about
+;;; the three places it can go wrong: an unnegotiated connection, a body whose index names
+;;; nothing, and a message that names more descriptors than arrived.
+
+(deftest a-message-that-names-a-descriptor-round-trips
+  (multiple-value-bind (an-end another-end) (ffi:make-socket-pair)
+    (unwind-protect
+         (multiple-value-bind (octets fds)
+             (dbus:encode-message dbus:+method-return+ 4
+                                  :reply-serial 2 :signature "h"
+                                  :arguments (list an-end))
+           (ok (equal (list an-end) fds)
+               "the descriptor the body indexes is returned with the octets")
+           (let ((reader (dbus:message-reader (dbus:decode-message octets :fds fds))))
+             (ok (= an-end (dbus:reader-fd reader))
+                 "and the body names it by index")))
+      (ignore-errors (ffi:close-fd an-end))
+      (ignore-errors (ffi:close-fd another-end)))))
+
+(deftest a-descriptor-index-with-no-descriptors-is-an-error
+  (multiple-value-bind (octets fds)
+      (dbus:encode-message dbus:+method-return+ 4 :reply-serial 2
+                           :signature "h" :arguments (list 0))
+    (declare (ignore fds))
+    (ok (signals (dbus:reader-fd (dbus:message-reader (dbus:decode-message octets)))
+                 'dbus:dbus-error)
+        "a message decoded without its descriptors cannot invent one")))
+
+(deftest the-handshake-negotiates-descriptor-passing
+  (multiple-value-bind (client broker) (ffi:make-socket-pair)
+    (unwind-protect
+         (progn
+           (write-octets broker (concatenate '(vector (unsigned-byte 8))
+                                             (auth-ok) (agree-unix-fd)
+                                             (reply-message 1 1 :signature "s"
+                                                                  :arguments '(":1.41"))))
+           (let ((connection (dbus:connect-fd client :unix-fd t)))
+             (ok (dbus:connection-unix-fd-p connection)
+                 "AGREE_UNIX_FD is the answer that turns descriptor passing on")))
+      (ignore-errors (ffi:close-fd broker)))))
+
+(deftest a-bus-that-refuses-descriptors-still-connects
+  (multiple-value-bind (client broker) (ffi:make-socket-pair)
+    (unwind-protect
+         (progn
+           (write-octets broker
+                         (concatenate '(vector (unsigned-byte 8))
+                                      (auth-ok)
+                                      (wire:string-to-utf8
+                                       (format nil "ERROR \"no fds here\"~C~C"
+                                               #\Return #\Linefeed))
+                                      (reply-message 1 1 :signature "s"
+                                                           :arguments '(":1.42"))))
+           (let ((connection (dbus:connect-fd client :unix-fd t)))
+             (ok (not (dbus:connection-unix-fd-p connection))
+                 "an ERROR answer leaves the connection usable without descriptors")))
+      (ignore-errors (ffi:close-fd broker)))))
+
+(deftest a-descriptor-on-an-unnegotiated-connection-is-refused
+  (with-scripted-bus (connection (auth-ok)
+                                 (reply-message 1 1 :signature "s" :arguments '(":1.43")))
+    (ok (not (dbus:connection-unix-fd-p connection)))
+    (ok (signals (dbus:send-octets connection (make-array 1 :element-type '(unsigned-byte 8))
+                                   :fds (list 1))
+                 'dbus:dbus-error)
+        "a descriptor cannot be announced to a bus that never agreed to carry one")))
+
+(deftest descriptors-arrive-with-the-message-that-names-them
+  (multiple-value-bind (client broker) (ffi:make-socket-pair)
+    (multiple-value-bind (held held-other) (ffi:make-socket-pair)
+      (unwind-protect
+           (let ((connection nil))
+             (write-octets broker (concatenate '(vector (unsigned-byte 8))
+                                               (auth-ok) (agree-unix-fd)
+                                               (reply-message 1 1 :signature "s"
+                                                                    :arguments '(":1.44"))))
+             (setf connection (dbus:connect-fd client :unix-fd t))
+             (let ((reply (reply-message 2 2 :signature "h" :arguments '(0))))
+               (ffi:send-with-ancillary broker reply 0 (length reply) (list held)))
+             (let* ((message (dbus:call connection "/org/freedesktop/login1"
+                                        "org.freedesktop.login1.Manager" "Inhibit"
+                                        :destination "org.freedesktop.login1"
+                                        :signature "ssss"
+                                        :arguments (list "sleep" "a" "b" "delay")))
+                    (fd (dbus:reader-fd (dbus:message-reader message))))
+               (ok (ffi:fd-open-p fd) "the reply carries an open descriptor")
+               (ok (not (= fd held))
+                   "which is the receiver's own number, not the sender's")
+               (ignore-errors (ffi:close-fd fd))))
+        (ignore-errors (ffi:close-fd broker))
+        (ignore-errors (ffi:close-fd held))
+        (ignore-errors (ffi:close-fd held-other))))))
+
+(deftest a-message-naming-more-descriptors-than-arrived-breaks-the-connection
+  (multiple-value-bind (client broker) (ffi:make-socket-pair)
+    (unwind-protect
+         (let ((connection nil))
+           (write-octets broker (concatenate '(vector (unsigned-byte 8))
+                                             (auth-ok) (agree-unix-fd)
+                                             (reply-message 1 1 :signature "s"
+                                                                  :arguments '(":1.45"))
+                                             (reply-message 2 2 :signature "h"
+                                                                  :arguments '(0))))
+           (setf connection (dbus:connect-fd client :unix-fd t))
+           (ok (signals (dbus:call connection "/org/freedesktop/login1"
+                                   "org.freedesktop.login1.Manager" "Inhibit"
+                                   :destination "org.freedesktop.login1"
+                                   :signature "ssss"
+                                   :arguments (list "sleep" "a" "b" "delay"))
+                        'dbus:dbus-connection-error)
+               "a body that indexes a descriptor the peer never sent is not guessed at"))
       (ignore-errors (ffi:close-fd broker)))))

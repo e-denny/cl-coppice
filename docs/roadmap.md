@@ -719,9 +719,13 @@ Session
       (`src/dbus.lisp`) and the subscription to logind's `PrepareForSleep` and the
       session's `Lock`/`Unlock` (`src/logind.lisp`); coppice locks on sleep and on a
       lock request through the same path, and leaves the unlock to the lock client.
-      *Remaining:* no delay inhibitor, so the machine is not held for the lock frame;
-      a product lock client that authenticates (PAM); the lid is not read directly,
-      because logind reports it as a sleep or a lock request
+      *Landed (D176):* a delay inhibitor for sleep -- `NEGOTIATE_UNIX_FD` and
+      `SCM_RIGHTS` in the D-Bus client, the descriptor taken when the monitor opens,
+      released when the lock protocol reports the locked frame presented, taken again
+      on wake, and given up after four seconds so a client that never paints cannot
+      hold the machine.  *Remaining:* a product lock client that authenticates (PAM);
+      the lid is not read directly, because logind reports it as a sleep or a lock
+      request; the hold has not been exercised against a real suspend
 - [x] screenshot tool: `scripts/screenshot.lisp` on `wayland.client`, run by
       `scripts/screenshot.sh`, writing a PNG of the first output or a region, with
       `scripts/screenshot-gate.sh` driving it as a separate process and checking the pixels

@@ -21,10 +21,15 @@
 ;;;;   4. A reply is matched by serial.  The bus pushes NameAcquired as an ordinary signal
 ;;;;      as soon as Hello returns, so the next message on the socket is not the reply.
 ;;;;
+;;;; Descriptor passing is a separate handshake step and a separate write: the connection
+;;;; asks for it before BEGIN, and a message that names a descriptor carries it as
+;;;; SCM_RIGHTS ancillary data on the first octets that go out.  The body holds only an
+;;;; index into the descriptors the message arrived with.
+;;;;
 ;;;; This is not a general D-Bus binding.  It speaks little-endian, the EXTERNAL
 ;;;; authentication a local socket needs, the four message types, and the argument types
-;;;; a logind subscription uses: string, object path, signature, uint32 and boolean.  Any
-;;;; other type raises an error naming it rather than being guessed at.
+;;;; a logind subscription uses: string, object path, signature, uint32, boolean and Unix
+;;;; descriptor.  Any other type raises an error naming it rather than being guessed at.
 
 (in-package #:cf.dbus)
 
@@ -99,7 +104,8 @@ the bus's way of refusing to guess what was meant."))
 ;; needed and is copied out when the message is complete.
 
 (defstruct (octet-writer (:constructor %make-octet-writer (octets)))
-  (octets nil))
+  (octets nil)
+  (fds nil))
 
 (defun make-octet-writer (&optional (capacity 128))
   "A writer with room for CAPACITY octets, growing as more are added."
@@ -163,17 +169,29 @@ the bus's way of refusing to guess what was meant."))
     (writer-byte writer 0))
   writer)
 
+(defun writer-fd (writer fd)
+  "Append FD to WRITER's descriptor list and write the index that names it.
+
+The body carries an index rather than a descriptor; the descriptor itself travels as
+SCM_RIGHTS ancillary data, and the peer pairs them up by order."
+  (writer-uint32 writer (length (octet-writer-fds writer)))
+  (setf (octet-writer-fds writer)
+        (nconc (octet-writer-fds writer) (list fd)))
+  writer)
+
 (defun write-argument (writer signature value)
   "Append VALUE to WRITER as the single type named by SIGNATURE.
 
-Supported are \"s\" (string), \"o\" (object path), \"g\" (signature), \"u\" (uint32)
-and \"b\" (boolean).  Anything else is an error rather than a guess."
+Supported are \"s\" (string), \"o\" (object path), \"g\" (signature), \"u\" (uint32),
+\"b\" (boolean) and \"h\" (Unix descriptor).  For \"h\", VALUE is the descriptor and
+WRITER collects it for the send; anything else is an error rather than a guess."
   (cond
     ((string= signature "s") (writer-string writer value))
     ((string= signature "o") (writer-string writer value))
     ((string= signature "g") (writer-signature writer value))
     ((string= signature "u") (writer-uint32 writer value))
     ((string= signature "b") (writer-uint32 writer (if value 1 0)))
+    ((string= signature "h") (writer-fd writer value))
     (t (error 'dbus-error :operation 'encode
                           :detail (format nil "argument type ~S is not implemented"
                                           signature))))
@@ -206,14 +224,15 @@ and \"b\" (boolean).  Anything else is an error rather than a guess."
 
 (defun encode-message (type serial &key path interface member error-name reply-serial
                                         destination signature arguments)
-  "Encode one message and return its octets.
+  "Encode one message and return its octets and any descriptors it carries.
 
 TYPE is one of the four message-type constants and SERIAL is the sender's sequence
 number.  PATH, INTERFACE, MEMBER and DESTINATION are names; ERROR-NAME and REPLY-SERIAL
 belong to an error or a reply.  SIGNATURE is a D-Bus signature and ARGUMENTS its values,
 one per signature character, encoded by WRITE-ARGUMENT.  The returned vector is the
 message exactly as it goes on the wire: header, 8-byte padding, body, and no padding
-after the body."
+after the body.  The second value is the list of descriptors an \"h\" argument named, in
+argument order; the caller sends them with the octets and owns them until it does."
   (let ((writer (make-octet-writer 128)))
     (writer-byte writer +little-endian+)
     (writer-byte writer type)
@@ -244,15 +263,16 @@ after the body."
           (let ((octets (octet-writer-octets writer)))
             (set-uint32 octets 4 (- (writer-position writer) body-start))
             (set-uint32 octets 12 field-length)))))
-    (writer-octets writer)))
+    (values (writer-octets writer) (octet-writer-fds writer))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Reading octets
 ;;; ---------------------------------------------------------------------------
 
-(defstruct (octet-reader (:constructor make-octet-reader (octets position)))
+(defstruct (octet-reader (:constructor make-octet-reader (octets position &key fds)))
   (octets nil)
-  (position 0 :type fixnum))
+  (position 0 :type fixnum)
+  (fds nil))
 
 (defun reader-align (reader boundary)
   "Move READER to the next BOUNDARY-aligned offset."
@@ -301,6 +321,24 @@ after the body."
   "Read a D-Bus boolean from READER, answering true for any non-zero octet."
   (not (zerop (reader-uint32 reader))))
 
+(defun reader-fd (reader)
+  "Read a D-Bus Unix descriptor from READER and return the descriptor.
+
+The body holds an index into the descriptors the message arrived with, so a reader with
+no descriptors -- a decoded message that carried none -- signals an error rather than
+inventing a descriptor number."
+  (let* ((index (reader-uint32 reader))
+         (fds (octet-reader-fds reader)))
+    (unless (< index (length fds))
+      (error 'dbus-error :operation 'decode
+                         :detail (format nil "descriptor index ~D with ~D descriptor~:P in the message"
+                                          index (length fds))))
+    (nth index fds)))
+
+(defun signature-fd-count (signature)
+  "How many Unix descriptors SIGNATURE names."
+  (if signature (count #\h signature) 0))
+
 (defun read-variant-value (reader signature)
   "Read a variant's value from READER according to its SIGNATURE."
   (cond
@@ -322,6 +360,7 @@ after the body."
   (flags 0 :type (unsigned-byte 8) :read-only t)
   (serial 0 :type (unsigned-byte 32) :read-only t)
   (fields nil :read-only t)
+  (fds nil)
   (octets nil :read-only t)
   (body-start 0 :type fixnum :read-only t)
   (body-end 0 :type fixnum :read-only t))
@@ -340,8 +379,9 @@ after the body."
 (defun message-signature (message) (message-field message +field-signature+))
 
 (defun message-reader (message)
-  "A reader positioned at MESSAGE's first argument."
-  (make-octet-reader (message-octets message) (message-body-start message)))
+  "A reader positioned at MESSAGE's first argument, holding its descriptors."
+  (make-octet-reader (message-octets message) (message-body-start message)
+                     :fds (message-fds message)))
 
 (defun message-error-text (message)
   "The first string argument of an error MESSAGE, or NIL when it has none."
@@ -362,11 +402,12 @@ after the body."
           (message-interface message)
           (message-member message)))
 
-(defun decode-message (octets)
+(defun decode-message (octets &key fds)
   "Decode OCTETS, one complete message, and return a DBUS-MESSAGE.
 
-Signals an error for a message shorter than its header, an unknown endianness, or a body
-that runs past the octets it came in."
+FDS are the descriptors that arrived with the message, in order, and are attached to it
+for READER-FD to read by index.  Signals an error for a message shorter than its header,
+an unknown endianness, or a body that runs past the octets it came in."
   (when (< (length octets) +fixed-header-size+)
     (error 'dbus-error :operation 'decode :detail "a message is shorter than its header"))
   (unless (= (aref octets 0) +little-endian+)
@@ -393,6 +434,7 @@ that runs past the octets it came in."
                     (value (read-variant-value reader signature)))
                (push (cons code value) fields)))
     (make-dbus-message :type type :flags flags :serial serial :fields (nreverse fields)
+                       :fds fds
                        :octets octets :body-start body-start :body-end body-end)))
 
 ;;; ---------------------------------------------------------------------------
@@ -403,16 +445,20 @@ that runs past the octets it came in."
   ((fd :initarg :fd :reader connection-fd)
    (serial :initform 0 :accessor connection-serial)
    (unique-name :initform nil :accessor connection-unique-name)
+   (unix-fd-p :initform nil :accessor connection-unix-fd-p)
    (input :initform (make-array 1024 :element-type '(unsigned-byte 8)
                                 :adjustable t :fill-pointer 0)
           :reader connection-input)
+   (pending-fds :initform nil :accessor connection-pending-fds)
    (queued :initform nil :accessor connection-queued-messages)
    (closed :initform nil :accessor connection-closed-p))
   (:documentation
    "One authenticated connection to a bus.
 
 FD is the socket, SERIAL the next number a message this side sends will carry, and
-UNIQUE-NAME the bus name Hello assigned.  INPUT holds octets read but not yet framed, and
+UNIQUE-NAME the bus name Hello assigned.  UNIX-FD-P records whether the handshake agreed
+to descriptor passing.  INPUT holds octets read but not yet framed, PENDING-FDS the
+descriptors that arrived with those octets and are not yet attached to a message, and
 QUEUED messages arrived while a synchronous CALL was waiting for its own reply -- signals,
 normally -- so they are not lost.  CLOSED is set once the socket has been given back."))
 
@@ -424,8 +470,13 @@ normally -- so they are not lost.  CLOSED is set once the socket has been given 
     (setf (connection-serial connection) serial)
     serial))
 
-(defun send-octets (connection octets)
+(defun send-octets (connection octets &key fds)
   "Write OCTETS to CONNECTION completely, waiting when the socket is full.
+
+FDS, when given, travel with the octets as SCM_RIGHTS ancillary data on the first write
+that puts octets on the socket, which is the write the peer associates them with.  The
+connection must have negotiated descriptor passing, and the descriptors are the peer's
+once they travel; one that does not travel is still the caller's.
 
 OCTETS is copied into a simple array first: CFFI needs a vector with no fill pointer and
 no adjustability, and the vectors this file builds are both.  A socket that has failed
@@ -434,26 +485,38 @@ the same answer to it: the connection is finished."
   (when (connection-closed-p connection)
     (error 'dbus-connection-closed :operation 'send
                                    :detail "the connection has already been closed"))
-  (let ((octets (coerce octets '(simple-array (unsigned-byte 8) (*)))))
+  (when (and fds (not (connection-unix-fd-p connection)))
+    (error 'dbus-error :operation 'send
+                       :detail "this connection did not negotiate descriptor passing"))
+  (let ((octets (coerce octets '(simple-array (unsigned-byte 8) (*))))
+        (attached fds))
     (handler-case
-        (cffi:with-pointer-to-vector-data (data octets)
-          (let ((offset 0)
-                (length (length octets)))
-            (loop while (< offset length)
-                  do (let ((written (ffi:write-from-pointer
-                                     (connection-fd connection)
-                                     (cffi:inc-pointer data offset)
-                                     (- length offset))))
-                       (cond
-                         ((plusp written) (incf offset written))
-                         (t
-                          (case (ffi:poll-fd (connection-fd connection)
-                                             :events :write :timeout-ms 5000)
-                            (:write nil)
-                            (:timeout (error 'dbus-connection-error :operation 'send
-                                                                       :detail "the socket stayed full"))
-                            (t (error 'dbus-connection-closed :operation 'send
-                                                                 :detail "the bus closed the socket")))))))))
+        (let ((offset 0)
+              (length (length octets)))
+          (loop while (< offset length)
+                do (let ((written
+                           (if attached
+                               (ffi:send-with-ancillary (connection-fd connection)
+                                                         octets offset length attached)
+                               (cffi:with-pointer-to-vector-data (data octets)
+                                 (ffi:write-from-pointer
+                                  (connection-fd connection)
+                                  (cffi:inc-pointer data offset)
+                                  (- length offset))))))
+                     (cond
+                       ((plusp written)
+                        (incf offset written)
+                        ;; The descriptors went with the first octets; a later write in
+                        ;; this message must not announce them a second time.
+                        (setf attached nil))
+                       (t
+                        (case (ffi:poll-fd (connection-fd connection)
+                                           :events :write :timeout-ms 5000)
+                          (:write nil)
+                          (:timeout (error 'dbus-connection-error :operation 'send
+                                                                     :detail "the socket stayed full"))
+                          (t (error 'dbus-connection-closed :operation 'send
+                                                             :detail "the bus closed the socket"))))))))
       (ffi:io-error (condition)
         (error 'dbus-connection-error :operation 'send
                                       :detail (princ-to-string condition)))))
@@ -462,8 +525,11 @@ the same answer to it: the connection is finished."
 (defun fill-input (connection timeout-ms)
   "Read whatever CONNECTION's socket has into its input buffer.
 
-Returns :DATA when octets arrived, :TIMEOUT when none did within TIMEOUT-MS, and :CLOSED
-when the peer has gone.  Nothing is framed here; EXTRACT-MESSAGE is the only reader."
+Descriptors the peer sent along are added to the connection's pending list for
+EXTRACT-MESSAGE to attach to the message whose signature names them.  Returns :DATA when
+octets arrived, :TIMEOUT when none did within TIMEOUT-MS, :AGAIN for a socket that was
+readable with nothing to give, and :CLOSED when the peer has gone.  Nothing is framed
+here; EXTRACT-MESSAGE is the only reader."
   (when (connection-closed-p connection)
     (return-from fill-input :closed))
   (handler-case
@@ -472,12 +538,27 @@ when the peer has gone.  Nothing is framed here; EXTRACT-MESSAGE is the only rea
         ((:hung-up :error :invalid) :closed)
         (:read
          (let ((scratch (make-array 4096 :element-type '(unsigned-byte 8))))
-           (multiple-value-bind (count eof)
-               (ffi:read-into (connection-fd connection) scratch 0 (length scratch))
+           (multiple-value-bind (count fds truncated eof)
+               (ffi:receive-with-ancillary (connection-fd connection) scratch 0
+                                           (length scratch))
              (cond
+               (truncated
+                ;; The kernel dropped descriptors that cannot be recovered, so a message
+                ;; that named them would be wrong; the descriptors that did arrive are
+                ;; still ours to close before the connection goes.
+                (dolist (fd fds) (ignore-errors (ffi:close-fd fd)))
+                (error 'dbus-connection-error
+                       :operation 'receive
+                       :detail "the kernel dropped descriptors from a message"))
                (eof :closed)
                ((zerop count) :again)
                (t
+                ;; Descriptors are collected here and matched to a message when it is
+                ;; framed, because the octets of several messages can arrive in one read
+                ;; and the negotiation's answer is itself read here during the handshake.
+                (when fds
+                  (setf (connection-pending-fds connection)
+                        (nconc (connection-pending-fds connection) fds)))
                 (let ((input (connection-input connection)))
                   (loop for index from 0 below count
                         do (vector-push-extend (aref scratch index) input)))
@@ -495,7 +576,9 @@ when the peer has gone.  Nothing is framed here; EXTRACT-MESSAGE is the only rea
   "Frame and decode the next complete message in CONNECTION's buffer, or NIL.
 
 A message's total length is its header, the padding before the body, and the declared
-body: the body is not padded after itself, which is what the bus enforces."
+body: the body is not padded after itself, which is what the bus enforces.  A descriptor
+message takes its descriptors from the front of the connection's pending list, in the
+order the peer sent them."
   (let ((input (connection-input connection)))
     (when (>= (fill-pointer input) +fixed-header-size+)
       (let* ((body-length (get-uint32 input 4))
@@ -506,9 +589,28 @@ body: the body is not padded after itself, which is what the bus enforces."
           (error 'dbus-connection-error :operation 'receive
                                         :detail (format nil "a ~D-octet message is too large" total)))
         (when (>= (fill-pointer input) total)
-          (let ((octets (subseq input 0 total)))
+          (let* ((octets (subseq input 0 total))
+                 (message (decode-message octets))
+                 (wanted (signature-fd-count (message-signature message))))
             (consume-input connection total)
-            (decode-message octets)))))))
+            (when (plusp wanted)
+              (unless (connection-unix-fd-p connection)
+                (dolist (fd (connection-pending-fds connection))
+                  (ignore-errors (ffi:close-fd fd)))
+                (setf (connection-pending-fds connection) nil)
+                (error 'dbus-connection-error
+                       :operation 'receive
+                       :detail "the bus sent a descriptor that was never negotiated"))
+              (unless (<= wanted (length (connection-pending-fds connection)))
+                (error 'dbus-connection-error
+                       :operation 'receive
+                       :detail (format nil "a message names ~D descriptor~:P but ~D arrived"
+                                       wanted (length (connection-pending-fds connection)))))
+              (setf (message-fds message)
+                    (subseq (connection-pending-fds connection) 0 wanted)
+                    (connection-pending-fds connection)
+                    (nthcdr wanted (connection-pending-fds connection))))
+            message))))))
 
 (defun wait-for-message (connection timeout-ms)
   "The next message from CONNECTION's socket, or NIL on TIMEOUT-MS expiry.
@@ -542,18 +644,24 @@ NIL when TIMEOUT-MS passed with nothing to read."
   (or (pop (connection-queued-messages connection))
       (wait-for-message connection timeout-ms)))
 
-(defun drain-messages (connection &key (timeout-ms 0))
+(defun drain-messages (connection &key (timeout-ms 0) each)
   "Every message that has arrived, waiting up to TIMEOUT-MS for the first, as a list.
 
 The wait applies once; after the first octets arrive the function drains what is there
-and returns, so a session loop calls this with zero and never blocks."
+and returns, so a session loop calls this with zero and never blocks.  EACH, when given,
+is called with each message as it is framed, before the next one is read, so a handler
+that makes its own call on CONNECTION finds the reply it is waiting for rather than
+leaving it for a later pass of this loop."
   (let ((messages (nreverse (prog1 (connection-queued-messages connection)
                               (setf (connection-queued-messages connection) nil))))
         (wait timeout-ms))
     (loop
       (let ((message (extract-message connection)))
         (if message
-            (progn (push message messages) (setf wait 0))
+            (progn
+              (when each (funcall each message))
+              (push message messages)
+              (setf wait 0))
             (case (fill-input connection wait)
               (:data (setf wait 0))
               ;; A socket that wakes readable and then reads nothing is polled again next
@@ -572,16 +680,18 @@ and returns, so a session loop calls this with zero and never blocks."
   "Make one method call on CONNECTION and return its reply message.
 
 PATH, INTERFACE and MEMBER name the method and DESTINATION the service that answers it.
-SIGNATURE and ARGUMENTS are the body, as in ENCODE-MESSAGE.  The reply is matched by
-serial: anything else that arrives meanwhile is queued for DRAIN-MESSAGES.  Signals
-DBUS-CALL-ERROR when the service answers with an error, and DBUS-ERROR when no reply
-arrives within TIMEOUT-MS."
-  (let* ((serial (next-serial connection))
-         (octets (encode-message +method-call+ serial
-                                 :path path :interface interface :member member
-                                 :destination destination :signature signature
-                                 :arguments arguments)))
-    (send-octets connection octets)
+SIGNATURE and ARGUMENTS are the body, as in ENCODE-MESSAGE, and a \"h\" argument's
+descriptor travels with the call.  The reply is matched by serial: anything else that
+arrives meanwhile is queued for DRAIN-MESSAGES.  A reply that carries descriptors has
+them attached to the message it returns.  Signals DBUS-CALL-ERROR when the service
+answers with an error, and DBUS-ERROR when no reply arrives within TIMEOUT-MS."
+  (let ((serial (next-serial connection)))
+    (multiple-value-bind (octets fds)
+        (encode-message +method-call+ serial
+                        :path path :interface interface :member member
+                        :destination destination :signature signature
+                        :arguments arguments)
+      (send-octets connection octets :fds fds))
     (loop
       (let ((message (wait-for-message connection timeout-ms)))
         (unless message
@@ -617,21 +727,32 @@ RULE is the bus's own match-rule syntax, for example
     (loop for octet across octets
           do (format stream "~2,'0X" octet))))
 
-(defun authenticate (connection)
+(defun authenticate (connection &key unix-fd)
   "Run the EXTERNAL handshake on CONNECTION and leave it ready for messages.
 
 The identity is this process's effective uid, which a Unix-socket bus verifies from the
 peer credentials rather than trusting the claim.  A REJECTED answer raises DBUS-ERROR
-with the bus's own reason."
+with the bus's own reason.
+
+UNIX-FD asks the bus for descriptor passing before the connection is used for messages;
+the request can only be made during the handshake, so it is one extra round trip here
+rather than a later upgrade.  A bus that answers ERROR leaves the connection usable
+without descriptors, and CONNECTION-UNIX-FD-P records which answer arrived."
   (let ((uid (hex-encode-octets (wire:string-to-utf8 (princ-to-string (effective-user-id))))))
     (send-octets connection (wire:string-to-utf8 (format nil "~CAUTH EXTERNAL ~A~C~C"
                                                          (code-char 0) uid #\Return #\Linefeed))))
   (let ((line (read-auth-line connection)))
     (unless (and (>= (length line) 3) (string= line "OK " :end1 3 :end2 3))
       (error 'dbus-error :operation 'authenticate
-                         :detail (format nil "the bus answered ~S" line)))
-    (send-octets connection (wire:string-to-utf8 (format nil "BEGIN~C~C" #\Return #\Linefeed)))
-    connection))
+                         :detail (format nil "the bus answered ~S" line))))
+  (when unix-fd
+    (send-octets connection (wire:string-to-utf8 (format nil "NEGOTIATE_UNIX_FD~C~C"
+                                                         #\Return #\Linefeed)))
+    (let ((answer (read-auth-line connection)))
+      (when (string= answer "AGREE_UNIX_FD")
+        (setf (connection-unix-fd-p connection) t))))
+  (send-octets connection (wire:string-to-utf8 (format nil "BEGIN~C~C" #\Return #\Linefeed)))
+  connection)
 
 (defun read-auth-line (connection)
   "Read one CRLF-terminated line from CONNECTION during the handshake, and return it."
@@ -652,15 +773,16 @@ with the bus's own reason."
          (error 'dbus-error :operation 'authenticate
                             :detail "the bus did not answer the handshake"))))))
 
-(defun connect-fd (fd)
+(defun connect-fd (fd &key unix-fd)
   "Authenticate FD, say Hello, and return an open DBUS-CONNECTION.
 
-Used by CONNECT after connecting the socket and by a test that stands a scripted bus in
-its place; the caller owns FD either way and gives it back with DISCONNECT."
+UNIX-FD asks for descriptor passing during the handshake, as AUTHENTICATE does.  Used by
+CONNECT after connecting the socket and by a test that stands a scripted bus in its place;
+the caller owns FD either way and gives it back with DISCONNECT."
   (let ((connection (make-instance 'dbus-connection :fd fd)))
     (handler-case
         (progn
-          (authenticate connection)
+          (authenticate connection :unix-fd unix-fd)
           (let ((reply (call connection "/org/freedesktop/DBus" "org.freedesktop.DBus" "Hello"
                              :destination "org.freedesktop.DBus")))
             (setf (connection-unique-name connection)
@@ -671,9 +793,19 @@ its place; the caller owns FD either way and gives it back with DISCONNECT."
         (error condition)))))
 
 (defun disconnect (connection)
-  "Close CONNECTION's socket and mark it closed; returns CONNECTION."
+  "Close CONNECTION's socket and mark it closed; returns CONNECTION.
+
+Descriptors the connection already received and has not handed to a caller go with it,
+because nobody else can reach them."
   (unless (connection-closed-p connection)
     (setf (connection-closed-p connection) t)
+    (dolist (fd (connection-pending-fds connection))
+      (ignore-errors (ffi:close-fd fd)))
+    (setf (connection-pending-fds connection) nil)
+    (dolist (message (connection-queued-messages connection))
+      (dolist (fd (message-fds message))
+        (ignore-errors (ffi:close-fd fd))))
+    (setf (connection-queued-messages connection) nil)
     (ignore-errors (ffi:close-fd (connection-fd connection))))
   connection)
 
@@ -709,10 +841,11 @@ other transport is an error naming it rather than a connection to the wrong plac
                          :detail (format nil "address ~S names no socket path" address)))
     path))
 
-(defun connect (&key (address (system-bus-address)))
+(defun connect (&key (address (system-bus-address)) unix-fd)
   "Connect and authenticate to the bus at ADDRESS, and return a DBUS-CONNECTION.
 
-ADDRESS defaults to SYSTEM-BUS-ADDRESS.  Signals IO-ERROR when the socket cannot be
-reached and DBUS-ERROR when the handshake or Hello fails."
+ADDRESS defaults to SYSTEM-BUS-ADDRESS.  UNIX-FD asks for descriptor passing during the
+handshake.  Signals IO-ERROR when the socket cannot be reached and DBUS-ERROR when the
+handshake or Hello fails."
   (let ((fd (ffi:connect-unix-socket (parse-address address))))
-    (connect-fd fd)))
+    (connect-fd fd :unix-fd unix-fd)))

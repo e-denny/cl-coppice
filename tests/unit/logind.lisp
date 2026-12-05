@@ -20,6 +20,7 @@
                     (#:dbus #:cf.dbus)
                     (#:ffi #:wayland.ffi))
   (:import-from #:wayland.test.dbus
+                #:agree-unix-fd
                 #:auth-ok
                 #:reply-message
                 #:signal-message
@@ -36,7 +37,8 @@
 (defclass recording-compositor (cf:headless-compositor)
   ((sleeps :initform nil :accessor recording-sleeps)
    (locks :initform 0 :accessor recording-locks)
-   (unlocks :initform 0 :accessor recording-unlocks))
+   (unlocks :initform 0 :accessor recording-unlocks)
+   (prepares :initform nil :accessor recording-prepares))
   (:documentation
    "A compositor whose three logind hooks are recorded instead of performed.
 
@@ -45,7 +47,8 @@ made with a NIL display rather than through MAKE-HEADLESS-COMPOSITOR, which woul
 socket for a subject that never uses one."))
 
 (defmethod cf:prepare-for-sleep ((compositor recording-compositor) starting-p)
-  (push starting-p (recording-sleeps compositor)))
+  (push starting-p (recording-sleeps compositor))
+  (and starting-p (recording-prepares compositor)))
 
 (defmethod cf:logind-session-lock-requested ((compositor recording-compositor))
   (incf (recording-locks compositor)))
@@ -71,17 +74,63 @@ socket for a subject that never uses one."))
 
 (defparameter *session-path* "/org/freedesktop/login1/session/_9")
 
+(defun logind-head (&key unix-fd)
+  "The broker's answers to the handshake, Hello, GetSession and the three AddMatch calls."
+  (concatenate '(vector (unsigned-byte 8))
+               (auth-ok)
+               (if unix-fd
+                   (agree-unix-fd)
+                   (make-array 0 :element-type '(unsigned-byte 8)))
+               (reply-message 1 1 :signature "s" :arguments '(":1.30"))
+               (reply-message 2 2 :signature "o" :arguments (list *session-path*))
+               (reply-message 3 3)
+               (reply-message 4 4)
+               (reply-message 5 5)))
+
+(defun inhibit-reply (serial)
+  "The broker's answer to the SERIAL-th Inhibit call.
+
+The body names descriptor zero; the descriptor itself is written with the octets by
+WRITE-MESSAGE-WITH-FDS, because a message's control data is not part of its encoding."
+  (reply-message serial serial :signature "h" :arguments '(0)))
+
+(defun write-message-with-fds (fd octets fds)
+  "Write OCTETS to FD, carrying FDS as ancillary data when there are any."
+  (if fds
+      (ffi:send-with-ancillary fd octets 0 (length octets) fds)
+      (write-octets fd octets)))
+
+(defmacro with-holding-logind ((monitor compositor hold &rest extra) &body body)
+  "A monitor on a broker that passes descriptors, holding HOLD as its sleep inhibitor.
+
+The broker negotiates descriptor passing and answers the Inhibit call with HOLD, a socket
+pair's end the caller owns.  EXTRA is written after that reply, so a test names only the
+signals it is about.  The connection, the broker and both pair ends are closed on the way
+out."
+  (let ((other (gensym "HOLD-OTHER")))
+    `(multiple-value-bind (client broker) (ffi:make-socket-pair)
+       (multiple-value-bind (,hold ,other) (ffi:make-socket-pair)
+         (unwind-protect
+              (let ((connection nil) (,monitor nil))
+                (write-octets broker (logind-head :unix-fd t))
+                (write-message-with-fds broker (inhibit-reply 6) (list ,hold))
+                ,@(when extra
+                    `((write-octets broker
+                                    (concatenate '(vector (unsigned-byte 8)) ,@extra))))
+                (setf connection (dbus:connect-fd client :unix-fd t))
+                (let ((,compositor (make-instance 'recording-compositor
+                                                  :display nil :width 100 :height 80)))
+                  (setf ,monitor (cf:open-logind-monitor ,compositor :connection connection))
+                  (unwind-protect (locally ,@body)
+                    (when ,monitor (cf:close-logind-monitor ,monitor)))))
+           (ignore-errors (ffi:close-fd broker))
+           (ignore-errors (ffi:close-fd ,hold))
+           (ignore-errors (ffi:close-fd ,other)))))))
+
 (defun logind-script (&rest extra)
   "The broker's answers to the handshake, Hello, GetSession and three AddMatch calls,
 followed by EXTRA."
-  (apply #'concatenate '(vector (unsigned-byte 8))
-         (append (list (auth-ok)
-                       (reply-message 1 1 :signature "s" :arguments '(":1.30"))
-                       (reply-message 2 2 :signature "o" :arguments (list *session-path*))
-                       (reply-message 3 3)
-                       (reply-message 4 4)
-                       (reply-message 5 5))
-                 extra)))
+  (apply #'concatenate '(vector (unsigned-byte 8)) (logind-head) extra))
 
 (defmacro with-scripted-logind ((monitor compositor &rest extra) &body body)
   "Open a monitor on a scripted bus around a RECORDING-COMPOSITOR.
@@ -113,7 +162,9 @@ the way out."
           "the session id in XDG_SESSION_ID is the one asked about")
       (ok (eq compositor (cf:logind-monitor-compositor monitor)))
       (ok (not (cf:logind-monitor-disabled-p monitor))
-          "and the connection is live"))))
+          "and the connection is live")
+      (ok (null (cf:logind-monitor-inhibit-fd monitor))
+          "a bus that never negotiated descriptors holds no sleep"))))
 
 (deftest a-process-with-no-session-gets-no-monitor
   (with-session-id (nil)
@@ -141,12 +192,12 @@ the way out."
   (with-session-id ("9")
     (multiple-value-bind (client broker) (ffi:make-socket-pair)
       (unwind-protect
-           (let ((connection nil) (asked :none))
+           (let ((connection nil) (asked :none) (asked-fds :none))
              (write-octets broker (logind-script))
              (setf connection (dbus:connect-fd client))
              (let ((cf.backend.headless:*logind-connector*
-                     (lambda (&key address)
-                       (setf asked address)
+                     (lambda (&key address unix-fd)
+                       (setf asked address asked-fds unix-fd)
                        connection)))
                (let ((monitor (cf:open-logind-monitor
                                (make-instance 'recording-compositor
@@ -154,6 +205,8 @@ the way out."
                  (ok (not (eq :none asked)) "the connector was asked for a bus")
                  (ok (string= (dbus:system-bus-address) asked)
                      "with the address SYSTEM-BUS-ADDRESS names, not NIL")
+                 (ok (eq t asked-fds)
+                     "and asked for descriptor passing, which the sleep hold needs")
                  (ok monitor "and the monitor uses the connection it answered with")
                  (when monitor (cf:close-logind-monitor monitor)))))
         (ignore-errors (ffi:close-fd broker))))))
@@ -243,3 +296,133 @@ the way out."
       (ok (cf:logind-monitor-disabled-p monitor) "the first close disables it")
       (ok (eq monitor (cf:close-logind-monitor monitor))
           "and a second close finds the work already done"))))
+
+;;; ---------------------------------------------------------------------------
+;;; The sleep hold
+;;;
+;;; A delay inhibitor is a descriptor logind hands back; while it is open the machine
+;;; waits.  The monitor takes one when it opens because a hold has to exist before the
+;;; sleep starts, so these tests are about when it is closed: a lock that is coming keeps
+;;; it, a lock that is already there or that cannot start does not, the locked frame
+;;; releases it, and a frame that never arrives is given up on.
+
+(deftest a-monitor-holds-a-sleep-from-the-moment-it-opens
+  (with-session-id ("9")
+    (with-holding-logind (monitor compositor hold)
+      (let ((held (cf:logind-monitor-inhibit-fd monitor)))
+        (ok (integerp held) "the monitor holds a descriptor")
+        (ok (ffi:fd-open-p held) "and it is open")
+        (ok (not (= held hold))
+            "as this process's own duplicate of the broker's descriptor")
+        (ok (null (cf:logind-monitor-sleep-held-until monitor))
+            "while no sleep is waiting")))))
+
+(deftest a-sleep-waits-while-a-frame-is-coming
+  (with-session-id ("9")
+    (with-holding-logind
+        (monitor compositor hold
+         (signal-message 7 "/org/freedesktop/login1"
+                         "org.freedesktop.login1.Manager" "PrepareForSleep"
+                         :signature "b" :arguments '(t)))
+      (setf (recording-prepares compositor) t)
+      (cf:poll-logind-monitor monitor)
+      (let ((held (cf:logind-monitor-inhibit-fd monitor)))
+        (ok held "the sleep is held")
+        (ok (ffi:fd-open-p held) "with the descriptor still open")
+        (ok (cf:logind-monitor-sleep-held-until monitor)
+            "and a deadline, so a frame that never comes does not hold for ever")))))
+
+(deftest a-locked-frame-lets-the-sleep-go
+  (with-session-id ("9")
+    (with-holding-logind
+        (monitor compositor hold
+         (signal-message 7 "/org/freedesktop/login1"
+                         "org.freedesktop.login1.Manager" "PrepareForSleep"
+                         :signature "b" :arguments '(t)))
+      (setf (recording-prepares compositor) t)
+      (cf:poll-logind-monitor monitor)
+      (let ((held (cf:logind-monitor-inhibit-fd monitor)))
+        (ok (cf:release-sleep-inhibitor monitor)
+            "the moment the locked frame is presented releases the sleep")
+        (ok (not (ffi:fd-open-p held)) "and closes the descriptor")
+        (ok (null (cf:logind-monitor-inhibit-fd monitor)))
+        (ok (not (cf:release-sleep-inhibitor monitor))
+            "releasing a second time finds nothing to release")))))
+
+(deftest a-sleep-with-nothing-coming-is-not-held
+  (with-session-id ("9")
+    (with-holding-logind
+        (monitor compositor hold
+         (signal-message 7 "/org/freedesktop/login1"
+                         "org.freedesktop.login1.Manager" "PrepareForSleep"
+                         :signature "b" :arguments '(t)))
+      ;; The recording compositor answers NIL for the start: nothing is going to lock.
+      (let ((held (cf:logind-monitor-inhibit-fd monitor)))
+        (cf:poll-logind-monitor monitor)
+        (ok (not (ffi:fd-open-p held))
+            "a descriptor that waits for no frame would delay the sleep for nothing")
+        (ok (null (cf:logind-monitor-inhibit-fd monitor)))))))
+
+(deftest a-hold-that-waits-too-long-is-given-up
+  (with-session-id ("9")
+    (with-holding-logind
+        (monitor compositor hold
+         (signal-message 7 "/org/freedesktop/login1"
+                         "org.freedesktop.login1.Manager" "PrepareForSleep"
+                         :signature "b" :arguments '(t)))
+      (setf (recording-prepares compositor) t)
+      (let ((cf.backend.headless:*sleep-inhibitor-grace-seconds* 0.0)
+            (held (cf:logind-monitor-inhibit-fd monitor)))
+        (cf:poll-logind-monitor monitor)
+        (ok (ffi:fd-open-p held) "the frame has until the deadline to arrive")
+        (cf:poll-logind-monitor monitor)
+        (ok (not (ffi:fd-open-p held))
+            "a frame that never arrives does not keep the machine awake")))))
+
+(deftest waking-takes-a-new-descriptor-for-the-next-sleep
+  (with-session-id ("9")
+    (multiple-value-bind (client broker) (ffi:make-socket-pair)
+      (multiple-value-bind (first-hold first-other) (ffi:make-socket-pair)
+        (multiple-value-bind (second-hold second-other) (ffi:make-socket-pair)
+          (unwind-protect
+               (let ((connection nil) (monitor nil))
+                 (write-octets broker (logind-head :unix-fd t))
+                 (write-message-with-fds broker (inhibit-reply 6) (list first-hold))
+                 (write-octets broker
+                               (concatenate '(vector (unsigned-byte 8))
+                                            (signal-message 7 "/org/freedesktop/login1"
+                                                            "org.freedesktop.login1.Manager"
+                                                            "PrepareForSleep"
+                                                            :signature "b" :arguments '(t))
+                                            (signal-message 8 "/org/freedesktop/login1"
+                                                            "org.freedesktop.login1.Manager"
+                                                            "PrepareForSleep"
+                                                            :signature "b" :arguments '(nil))))
+                 (write-message-with-fds broker (inhibit-reply 7) (list second-hold))
+                 (setf connection (dbus:connect-fd client :unix-fd t))
+                 (let ((compositor (make-instance 'recording-compositor
+                                                  :display nil :width 100 :height 80)))
+                   (setf monitor (cf:open-logind-monitor compositor :connection connection))
+                   (let ((first-held (cf:logind-monitor-inhibit-fd monitor)))
+                     (cf:poll-logind-monitor monitor)
+                     (let ((second-held (cf:logind-monitor-inhibit-fd monitor)))
+                       (ok (and second-held (ffi:fd-open-p second-held))
+                           "waking takes a descriptor for the next sleep")
+                       (ok (not (eql first-held second-held))
+                           "a new one, because the first was closed for the sleep")
+                       (ok (equal '(nil t) (recording-sleeps compositor))
+                           "and the waking hook ran"))))
+                 (when monitor (cf:close-logind-monitor monitor)))
+            (ignore-errors (ffi:close-fd broker))
+            (ignore-errors (ffi:close-fd first-hold))
+            (ignore-errors (ffi:close-fd first-other))
+            (ignore-errors (ffi:close-fd second-hold))
+            (ignore-errors (ffi:close-fd second-other))))))))
+
+(deftest closing-a-monitor-lets-go-of-the-sleep
+  (with-session-id ("9")
+    (with-holding-logind (monitor compositor hold)
+      (let ((held (cf:logind-monitor-inhibit-fd monitor)))
+        (cf:close-logind-monitor monitor)
+        (ok (not (ffi:fd-open-p held))
+            "a compositor that stops must not keep the machine awake")))))

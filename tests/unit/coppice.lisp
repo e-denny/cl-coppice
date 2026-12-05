@@ -2711,6 +2711,53 @@ in the process table."))
       (ok (equal '(("swaylock")) launched)
           "and waking starts nothing more"))))
 
+(deftest a-sleep-is-only-held-when-a-lock-is-coming
+  (with-coppice (compositor)
+    (ok (null (cf:prepare-for-sleep compositor t))
+        "a session with no lock command cannot become ready, so nothing waits")
+    (let ((process (make-instance 'fake-lock-process)))
+      (setf (coppice:compositor-lock-command compositor) '("swaylock")
+            (coppice:compositor-lock-launcher compositor)
+            (lambda (&rest arguments)
+              (declare (ignore arguments))
+              process))
+      (ok (cf:prepare-for-sleep compositor t)
+          "a client that starts will present a frame, so the sleep waits for it")
+      (ok (cf:prepare-for-sleep compositor t)
+          "and a client that is already starting is waited for too")
+      (setf (cf:compositor-locked-p compositor) t)
+      (ok (null (cf:prepare-for-sleep compositor t))
+          "a session that is already locked needs no frame"))))
+
+(deftest a-locked-frame-releases-a-waiting-sleep
+  (with-coppice (compositor)
+    (multiple-value-bind (held held-other) (ffi:make-socket-pair)
+      (unwind-protect
+           (let ((monitor (make-instance 'cf:logind-monitor
+                                         :connection nil :compositor compositor)))
+             (setf (cf:logind-monitor-inhibit-fd monitor) held
+                   (cf:logind-monitor-sleep-held-until monitor)
+                   (+ (ffi:monotonic-seconds) 10)
+                   (coppice:compositor-logind-monitor compositor) monitor)
+             (ok (coppice:release-sleep-hold compositor) "a waiting sleep is released")
+             (ok (not (ffi:fd-open-p held)) "with its descriptor closed"))
+        (ignore-errors (ffi:close-fd held-other))))))
+
+(deftest a-lock-taken-for-its-own-sake-leaves-the-hold-alone
+  (with-coppice (compositor)
+    (multiple-value-bind (held held-other) (ffi:make-socket-pair)
+      (unwind-protect
+           (let ((monitor (make-instance 'cf:logind-monitor
+                                         :connection nil :compositor compositor)))
+             (setf (cf:logind-monitor-inhibit-fd monitor) held
+                   (coppice:compositor-logind-monitor compositor) monitor)
+             (ok (null (coppice:release-sleep-hold compositor))
+                 "a lock taken because the session was left alone releases nothing")
+             (ok (ffi:fd-open-p held)
+                 "and the descriptor stays for the next sleep"))
+        (ignore-errors (ffi:close-fd held))
+        (ignore-errors (ffi:close-fd held-other))))))
+
 (deftest a-logind-lock-request-uses-the-idle-lock-path
   (with-coppice (compositor)
     (let ((launched 0))

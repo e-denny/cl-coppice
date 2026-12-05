@@ -1005,7 +1005,9 @@ gone; the control surface is exported functions plus a small eval channel.
   input policy; `scripts/lock-demo.sh` drives it end to end.  *Landed (D175):* logind --
   a D-Bus client spoken over the socket, the `PrepareForSleep` and session `Lock`/`Unlock`
   subscription, and coppice's policy that locks on sleep and on a lock request and leaves
-  the unlock to the lock client.
+  the unlock to the lock client.  *Landed (D176):* the logind delay inhibitor -- descriptor
+  passing on the D-Bus client, the hold taken at monitor open, released when the locked
+  frame is presented, re-taken on wake and bounded by a four-second grace.
 - **Data device:** clipboard, primary selection, drag and drop with serial validation.
   *Landed early (D64):* `wl_data_device_manager` v3 -- the selection, offers and DnD -- because
   GDK refuses to bind a seat without it, which cost every GTK client its keyboard.
@@ -1013,7 +1015,8 @@ gone; the control surface is exported functions plus a small eval channel.
   selections through one source interface; a clipboard manager sees both and may set
   either, and a normal client sees what the manager set.
 - **Session:** lock screen path, idle handling, child process supervision, logind
-  integration (sleep/lid -- D175), output hotplug with re-layout.
+  integration (sleep/lid, and a delay inhibitor that holds a sleep for the lock frame --
+  D175, D176), output hotplug with re-layout.
 
 ### The window model (D142-D157)
 

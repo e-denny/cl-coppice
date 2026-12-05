@@ -15,6 +15,12 @@
 ;;;; session lock itself belongs to the client that takes it; a compositor cannot
 ;;;; release it, so Unlock is noted and handed back to the client.
 ;;;;
+;;;; A sleep that logind is holding waits for the locked frame.  The framework's monitor
+;;;; owns the delaying descriptor, and PREPARE-FOR-SLEEP answers whether a frame is coming
+;;;; at all; the lock protocol's own moment (lock.lisp's SESSION-LOCK-REQUESTED) is what
+;;;; releases the hold.  A lock taken for any other reason releases nothing, because no
+;;;; sleep is waiting.
+;;;;
 ;;;; Starting the monitor is best-effort and belongs to the program rather than to
 ;;;; START: a session built by a test, a --check-config run and a container with no system
 ;;;; bus all keep working with no monitor at all.
@@ -67,16 +73,26 @@ Idempotent, because a session that stops twice must not close a descriptor twice
 (defmethod cf:prepare-for-sleep ((compositor coppice-compositor) starting-p)
   "Lock the session before the machine sleeps, and say what state it woke into.
 
-There is no delay inhibitor here, so the lock is requested but the machine is not held
-until the lock frame is painted; the request is made before the sleep and the resume
-repaints, which is why the session is locked when it comes back.  A session with no lock
-command cannot lock, and REQUEST-SESSION-LOCK says so in the log."
+Returns true when the sleep is worth holding: a lock client was started, or one is
+already on its way and will present its frame.  A session that is already locked is
+ready as it stands, and a session with no lock command cannot become ready, so both
+answer NIL and the machine is not held for a frame that will not come.  The waking
+signal starts nothing and answers NIL; the framework takes a new hold afterwards."
   (if starting-p
+      (cond
+        ((cf:compositor-locked-p compositor)
+         (srv:log-message :info "logind: the machine is going to sleep, and the session is locked")
+         nil)
+        (t
+         (srv:log-message :info "logind: the machine is going to sleep, locking the session")
+         (or (lock-now compositor)
+             ;; A client that was already starting will lock when it connects, so the
+             ;; sleep should wait for it even though nothing new was started here.
+             (and (compositor-lock-process compositor) t))))
       (progn
-        (srv:log-message :info "logind: the machine is going to sleep, locking the session")
-        (lock-now compositor))
-      (srv:log-message :info "logind: the machine woke, and the session is ~:[unlocked~;locked~]"
-                       (cf:compositor-locked-p compositor))))
+        (srv:log-message :info "logind: the machine woke, and the session is ~:[unlocked~;locked~]"
+                         (cf:compositor-locked-p compositor))
+        nil)))
 
 (defmethod cf:logind-session-lock-requested ((compositor coppice-compositor))
   "Lock the session because logind asked it to, through the idle timeout's own path."

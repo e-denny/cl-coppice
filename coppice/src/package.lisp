@@ -163,6 +163,7 @@ on a VT -- and START/STOP own the lifetime of both.")
    ;; the lock client: the program that holds the session, and starting it
    #:lock-now
    #:supervise-lock-client
+   #:release-sleep-hold
    #:launch-lock-client
    #:lock-client-environment
    #:lock-client-alive-p

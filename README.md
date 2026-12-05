@@ -130,7 +130,8 @@ What exists:
   buffer scale and the eight buffer
   transforms, and culls what an opaque window hides. `cf.dbus` is a D-Bus client spoken
   over the socket rather than linked, and the headless backend's `logind.lisp` uses it to
-  subscribe to logind's `PrepareForSleep` and the session's `Lock`/`Unlock` (D175). What is
+  subscribe to logind's `PrepareForSleep` and the session's `Lock`/`Unlock`, including the
+  delay inhibitor that makes a sleep wait for the locked frame (D175, D176). What is
   left of phase 4 is tinywl on DRM and a cursor in the scanout buffer (4d); GPU rendering is
   phase 5.
 - `coppice` — the daily-driver compositor's first slices: a `coppice-compositor` over the
@@ -214,7 +215,9 @@ What exists:
   `scripts/lock-demo.sh` is the demonstration client that drives it.  logind's sleep
   and session lock signals arrive through a D-Bus client the tree speaks itself, so a
   suspend or a `loginctl lock-session` locks through the same path, and a session with
-  no system bus simply has fewer signals (D175).  A session is
+  no system bus simply has fewer signals (D175).  A sleep is also held by logind until
+  the locked frame is on screen, so the machine does not race the lock client (D176).
+  A session is
   headless, nested inside another compositor,
   or on a VT:
   `coppice:main` nests by default when WAYLAND_DISPLAY names a live compositor, and

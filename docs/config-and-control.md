@@ -825,9 +825,11 @@ a tab out of a frame, and rich text in a title.
   noted in the log and left to the lock client, because the session lock is the client's to
   release.  The subscription is best-effort: a container with no system bus, or a session
   with no logind session, starts with no sleep signals and says so once at info level.  The
-  session is identified by `XDG_SESSION_ID`, falling back to this process's id.  There is no
-  delay inhibitor, so the session is locked before the sleep and is still locked when it
-  wakes, but the machine is not held for the lock frame.
+  session is identified by `XDG_SESSION_ID`, falling back to this process's id.  logind is
+  also asked for a delay inhibitor, a descriptor it hands back, so the machine waits for the
+  locked frame instead of racing it; the hold is released the moment the lock protocol
+  reports the frame presented, taken again when the machine wakes, and given up after four
+  seconds if no frame arrives (D176).  A lock taken for its own sake releases nothing.
 - **`(lock)`** is a command a key may be bound to: `(bind "Super+l" (lock))` locks now, as
   the timeout would.  While the session is locked no binding, grab or switcher runs, keys and
   clicks go to the lock client, and the pointer is hidden; unlocking returns the keyboard to

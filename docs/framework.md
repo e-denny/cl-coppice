@@ -46,7 +46,7 @@ decomposition is the part worth copying.
 | `cf.types.decoration` | `wlr_xdg_decoration` | 6 | server-side decoration negotiation |
 | `cf.types.screencopy` | `wlr_screencopy` | 6 | capture, portals |
 | `cf.types.session-lock` | `wlr_session_lock` | 6 | lock screens; the state machine is `cl-wayland-server/src/session-lock.lisp`, the policy `cf.backend.headless`'s `src/session-lock.lisp` (D173), and the flow -- idle clock, blank, lock request, child supervision, unlock restore -- is `src/idle.lisp` and coppice's `src/lock.lisp` (D174); logind's sleep and session lock signals arrive through `src/dbus.lisp` and `src/logind.lisp` (D175) |
-| `cf.dbus` | (none) | 6 | the D-Bus wire protocol, spoken rather than linked: authenticate, call, and listen for logind's signals (D175) |
+| `cf.dbus` | (none) | 6 | the D-Bus wire protocol, spoken rather than linked: authenticate, negotiate descriptor passing, call, and listen for logind's signals (D175, D176) |
 | `cf.types.activation`, `.foreign-toplevel`, `.output-management`, `.idle-inhibit`, `.shortcuts-inhibit` | same | 6 | desktop integration |
 | `cf.types.pointer-constraints`, `.relative-pointer`, `.tablet`, `.gestures`, `.ime`, `.syncobj`, `.color` | same | 7 | |
 | `cf.util` | `wlr_util` | 2 | box, region, matrix, edges, time, log, xcursor |
@@ -929,8 +929,19 @@ answers the sleep and the lock through the idle timeout's own path, and leaves t
 the lock client, because D173 makes the release the client's.  The monitor is best-effort:
 no system bus and no logind session are a session with fewer signals, said once in the log,
 not a failure to start.  The session is found by `XDG_SESSION_ID`, with `GetSessionByPID` as
-the fallback.  There is no delay inhibitor, so the machine is not held until the lock frame
-is on screen: the request is made before the sleep and the resume repaints.
+the fallback.
+
+**The sleep hold** (D176).  A monitor also asks logind for a *delay inhibitor* for sleep:
+`Inhibit("sleep", …)` answers with a descriptor, and the machine waits while it is open.  The
+descriptor is taken when the monitor opens, because a hold has to exist before the sleep
+starts; `prepare-for-sleep` answers whether a frame is coming, and the lock protocol's own
+moment -- the locked frame presented -- releases the hold.  A session that is already locked,
+or that has no lock program, answers NIL and the sleep is not held at all; waking takes a new
+descriptor for the next one.  The hold is bounded by `*sleep-inhibitor-grace-seconds*` (four
+seconds, below logind's own five), so a lock client that never paints cannot keep the machine
+awake.  The descriptor rides the bus as `SCM_RIGHTS` ancillary data, which is why the
+handshake negotiates `NEGOTIATE_UNIX_FD`; a bus that refuses leaves the monitor without a
+hold, and everything else works as it did before D176.
 
 ## 7. Declaring globals
 
