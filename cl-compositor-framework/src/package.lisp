@@ -1522,6 +1522,7 @@ the INJECT-* calls stand in for an input device.")
    #:prepare-for-sleep
    #:logind-session-lock-requested
    #:logind-session-unlock-requested
+   #:*logind-connector*
    #:arrange-layer-surfaces
    #:layer-surface-placement
    #:layer-usable-area
@@ -1888,6 +1889,7 @@ START-SWITCHER; ADVANCE-SWITCHER lets its own policy move the selection.")
                 #:prepare-for-sleep
                 #:logind-session-lock-requested
                 #:logind-session-unlock-requested
+   #:*logind-connector*
                 #:arrange-layer-surfaces
                 #:layer-surface-placement
                 #:layer-usable-area
@@ -2104,6 +2106,7 @@ defines it.")
                 #:prepare-for-sleep
                 #:logind-session-lock-requested
                 #:logind-session-unlock-requested
+   #:*logind-connector*
    #:arrange-layer-surfaces
    #:layer-surface-placement
    #:layer-usable-area

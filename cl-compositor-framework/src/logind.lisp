@@ -71,6 +71,13 @@ that client's business, not this hook's.")
 ;;; The monitor
 ;;; ---------------------------------------------------------------------------
 
+(defvar *logind-connector* #'dbus:connect
+  "How a monitor reaches the bus: a function of :ADDRESS returning a connection.
+
+The default connects.  A test binds this to a scripted connection so that the call path
+which chooses the address is exercised without a system bus; it is the same kind of seam
+as coppice's lock launcher, and for the same reason.")
+
 (defparameter *prepare-for-sleep-rule*
   "type='signal',sender='org.freedesktop.login1',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'"
   "The match rule for the sleep signal, which is the manager's rather than a session's.")
@@ -117,7 +124,7 @@ has no answer at all, which is not an error."
         (logind-session-object connection "org.freedesktop.login1.Manager"
                                "GetSessionByPID" "u" (list (ffi:process-id))))))
 
-(defun open-logind-monitor (compositor &key address connection)
+(defun open-logind-monitor (compositor &key (address (dbus:system-bus-address)) connection)
   "Subscribe COMPOSITOR to logind's sleep and session lock signals, and return a monitor.
 
 ADDRESS is the system bus, taken from the environment by default.  CONNECTION is an
@@ -128,7 +135,7 @@ unreachable, the handshake fails, or this process belongs to no logind session: 
 compositor without sleep signals is a compositor with less policy, not a compositor that
 cannot start."
   (handler-case
-      (let* ((connection (or connection (dbus:connect :address address)))
+      (let* ((connection (or connection (funcall *logind-connector* :address address)))
              (session (logind-session-path connection)))
         (if (null session)
             (progn

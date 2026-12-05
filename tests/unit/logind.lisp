@@ -137,6 +137,27 @@ the way out."
                    "and the connection the monitor would have owned is closed")))
         (ignore-errors (ffi:close-fd broker))))))
 
+(deftest the-monitor-asks-for-the-address-the-environment-names
+  (with-session-id ("9")
+    (multiple-value-bind (client broker) (ffi:make-socket-pair)
+      (unwind-protect
+           (let ((connection nil) (asked :none))
+             (write-octets broker (logind-script))
+             (setf connection (dbus:connect-fd client))
+             (let ((cf.backend.headless:*logind-connector*
+                     (lambda (&key address)
+                       (setf asked address)
+                       connection)))
+               (let ((monitor (cf:open-logind-monitor
+                               (make-instance 'recording-compositor
+                                              :display nil :width 100 :height 80))))
+                 (ok (not (eq :none asked)) "the connector was asked for a bus")
+                 (ok (string= (dbus:system-bus-address) asked)
+                     "with the address SYSTEM-BUS-ADDRESS names, not NIL")
+                 (ok monitor "and the monitor uses the connection it answered with")
+                 (when monitor (cf:close-logind-monitor monitor)))))
+        (ignore-errors (ffi:close-fd broker))))))
+
 (deftest an-unreachable-bus-is-not-an-error
   (with-session-id ("9")
     (let* ((compositor (make-instance 'recording-compositor

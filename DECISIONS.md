@@ -11090,17 +11090,21 @@ decision here (D174's demo authenticates nothing).
 
 **Landed.**  `cf.dbus` is the protocol and `cf.backend.headless`'s `logind.lisp` is the
 subscription and the hooks; coppice's `src/logind.lisp` is the policy, with
-`start-logind-monitor`, `poll-logind-monitor` and `stop-logind-monitor`.  Twenty-six tests
+`start-logind-monitor`, `poll-logind-monitor` and `stop-logind-monitor`.  Twenty-seven tests
 are new: thirteen for the wire and a connection scripted over a socket pair (the decoder
 against messages captured from `busctl`, the encoder's framing and body length, serial
 matching across an intervening signal, an error reply's name and text, a refused handshake,
-a hung-up socket, and address parsing), nine for the monitor (the session from the
-environment, an error reply from logind, an unreachable bus, the three signals, an
-unrelated signal, a closed connection disabling the monitor once, and an idempotent
-close), and four for coppice's policy (sleep locks, waking does not, a logind lock uses the
-idle path, an unlock signal leaves the client alone, and a session with no monitor still
-runs).  The full suite is **36 suites and 1098 tests**, all passing, and `check-loads.sh`
-and `purity-check.sh` stay green.
+a hung-up socket, and address parsing), ten for the monitor (the session from the
+environment, the address the connector is asked for, an error reply from logind, an
+unreachable bus, the three signals, an unrelated signal, a closed connection disabling the
+monitor once, and an idempotent close), and four for coppice's policy (sleep locks, waking
+does not, a logind lock uses the idle path, an unlock signal leaves the client alone, and a
+session with no monitor still runs).  The full suite is **36 suites and 1099 tests**, all
+passing, and `check-loads.sh` and `purity-check.sh` stay green.  The connector seam exists
+because the test suite did not catch the one bug this slice shipped and fixed within the
+same session: the keyword default that names the system bus was dropped when the
+`:CONNECTION` seam was added, so every unit test passed while a real run asked for address
+NIL and disabled the monitor.  A live re-run at the commit found it.
 
 **Evidence, live and end to end.**  A headless coppice with
 `(idle :timeout 600 :blank 900 :lock-command ("scripts/lock-demo.sh" "--unlock-after" "6"
